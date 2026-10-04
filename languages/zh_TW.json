@@ -78,6 +78,9 @@
   "settings.width.narrow": "窄",
   "settings.width.medium": "中",
   "settings.width.unlimited": "不限",
+  "settings.animations": "動畫",
+  "settings.animations.chip": "介面動畫",
+  "settings.animations.hint": "開新分頁時，分頁從「＋」底下滑出。關掉就直接出現。",
 
   "settings.watch": "檔案監看",
   "settings.watch.chip": "自動重載",

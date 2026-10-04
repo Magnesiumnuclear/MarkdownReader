@@ -358,6 +358,9 @@ class MarkdownViewer(QWidget):
         self._restore_tabs = self._settings.value(
             config.KEY_RESTORE_TABS, config.DEFAULT_RESTORE_TABS, type=bool
         )
+        self._animations = self._settings.value(
+            config.KEY_ANIMATIONS, config.DEFAULT_ANIMATIONS, type=bool
+        )
         # 搜尋列的比對選項。和語言一樣要在 _build_ui 之前讀好：搜尋列一建出來
         # 就要把兩顆按鈕的勾選狀態擺對，不然開 Ctrl+F 的第一眼會是全部沒亮，
         # 按下去才「跳」成上次的設定。
@@ -429,6 +432,7 @@ class MarkdownViewer(QWidget):
         self.title_bar.set_pinned(self._always_on_top)
         self.title_bar.set_capture_excluded(self._exclude_capture)
         self.tab_bar.exclude_from_capture = self._exclude_capture
+        self.tab_bar.animations_enabled = self._animations
         self.status_bar.setVisible(self._status_visible)
         self._sync_settings_panel()
 
@@ -811,6 +815,7 @@ class MarkdownViewer(QWidget):
         self._add_tab(DocumentTab(), activate=True)
         self._show_welcome()
         self._sync_tab_bar()
+        self.tab_bar.slide_in_last_tab()
 
     def paste_markdown(self) -> None:
         """把剪貼簿裡的 Markdown 原始碼貼進目前分頁並渲染。
@@ -1156,6 +1161,13 @@ class MarkdownViewer(QWidget):
         self.activateWindow()
         win32.force_foreground(int(self.winId()))
 
+    def set_animations(self, enabled: bool) -> None:
+        """介面動畫開關。只影響這個視窗；其他已開的視窗下次啟動才讀到新值。"""
+        self._animations = bool(enabled)
+        self._settings.setValue(config.KEY_ANIMATIONS, self._animations)
+        self.tab_bar.animations_enabled = self._animations
+        self._sync_settings_panel()
+
     # -- 分頁狀態保存 --------------------------------------------------------
     def set_restore_tabs(self, enabled: bool) -> None:
         self._restore_tabs = bool(enabled)
@@ -1268,6 +1280,7 @@ class MarkdownViewer(QWidget):
         self.settings_panel.statusBarChanged.connect(self.set_status_bar_visible)
         self.settings_panel.confirmLinksChanged.connect(self.set_confirm_links)
         self.settings_panel.restoreTabsChanged.connect(self.set_restore_tabs)
+        self.settings_panel.animationsChanged.connect(self.set_animations)
         self.settings_panel.resetRequested.connect(self.reset_settings)
         self.settings_panel.font_minus.clicked.connect(self.zoom_out)
         self.settings_panel.font_plus.clicked.connect(self.zoom_in)
@@ -1576,6 +1589,7 @@ class MarkdownViewer(QWidget):
             status_bar=self._status_visible,
             confirm_links=self._confirm_links,
             restore_tabs=self._restore_tabs,
+            animations=self._animations,
         )
 
     def reset_settings(self) -> None:
@@ -1586,6 +1600,8 @@ class MarkdownViewer(QWidget):
         self._auto_reload = config.DEFAULT_AUTO_RELOAD
         self._confirm_links = config.DEFAULT_CONFIRM_LINKS
         self._restore_tabs = config.DEFAULT_RESTORE_TABS
+        self._animations = config.DEFAULT_ANIMATIONS
+        self.tab_bar.animations_enabled = self._animations
         self._find_case_sensitive = config.DEFAULT_FIND_CASE_SENSITIVE
         self._find_whole_words = config.DEFAULT_FIND_WHOLE_WORDS
         self._find_bar_corner = config.DEFAULT_FIND_BAR_CORNER
@@ -1605,6 +1621,7 @@ class MarkdownViewer(QWidget):
             (config.KEY_AUTO_RELOAD, self._auto_reload),
             (config.KEY_CONFIRM_LINKS, self._confirm_links),
             (config.KEY_RESTORE_TABS, self._restore_tabs),
+            (config.KEY_ANIMATIONS, self._animations),
             (config.KEY_STATUS_VISIBLE, self._status_visible),
             (config.KEY_FIND_CASE_SENSITIVE, self._find_case_sensitive),
             (config.KEY_FIND_WHOLE_WORDS, self._find_whole_words),

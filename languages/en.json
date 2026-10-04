@@ -78,6 +78,9 @@
   "settings.width.narrow": "Narrow",
   "settings.width.medium": "Medium",
   "settings.width.unlimited": "Unlimited",
+  "settings.animations": "Animations",
+  "settings.animations.chip": "Interface animations",
+  "settings.animations.hint": "New tabs slide out from under the + button. Turn off to make them appear instantly.",
 
   "settings.watch": "File watching",
   "settings.watch.chip": "Auto reload",

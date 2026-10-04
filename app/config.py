@@ -134,6 +134,7 @@ KEY_CONTENT_WIDTH = "view/contentWidth"
 KEY_ALWAYS_ON_TOP = "window/alwaysOnTop"
 KEY_EXCLUDE_FROM_CAPTURE = "window/excludeFromCapture"   # 錄影／截圖擷取不到視窗
 KEY_STATUS_VISIBLE = "view/statusBarVisible"
+KEY_ANIMATIONS = "view/animations"     # 介面動畫（目前只有新分頁滑入）
 KEY_AUTO_RELOAD = "behavior/autoReload"
 KEY_CONFIRM_LINKS = "behavior/confirmExternalLinks"
 KEY_LANGUAGE_MODE = "view/languageMode"
@@ -143,6 +144,7 @@ KEY_FIND_WHOLE_WORDS = "find/wholeWords"
 DEFAULT_THEME = "light"          # 系統偵測失敗時的保底值
 DEFAULT_AUTO_RELOAD = True
 DEFAULT_CONFIRM_LINKS = False
+DEFAULT_ANIMATIONS = True
 
 # --- 文件內搜尋的比對選項 ---------------------------------------------------
 # 兩個都預設關閉：不區分大小寫、不限全字，是「隨手找一下」最不會落空的組合。
@@ -196,6 +198,7 @@ TAB_INSERT_CAP_SIZE = 13      # 線上下兩端的三角帽邊長；也決定指
 TAB_MAX_WIDTH = 190
 TAB_MIN_WIDTH = 92
 TAB_LABEL_WIDTH = 130            # 檔名可用寬度，超過就中間省略
+TAB_SLIDE_IN_MS = 200            # 新分頁從「＋」底下滑出的時間；0 = 不做動畫
 # 關閉鈕是「疊在檔名上」的覆蓋層，不進版面——滑鼠移進移出不會改變分頁寬度。
 # 底下鋪一條與分頁同色的襯底（右段實色、左段漸層淡出），字才不會和叉叉糊在一起。
 TAB_CLOSE_SIZE = 18              # 關閉鈕邊長

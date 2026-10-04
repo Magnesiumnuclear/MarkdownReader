@@ -34,7 +34,9 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QPoint, QRect, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import (
+    QEasingCurve, QPoint, QPropertyAnimation, QRect, QSize, Qt, pyqtSignal,
+)
 from PyQt6.QtGui import QFontMetrics, QMouseEvent
 from PyQt6.QtWidgets import (
     QApplication,
@@ -470,6 +472,10 @@ class TabBar(QFrame):
         # 自己那條插入指示線，別的視窗上的要靠視窗層去清——少了這個通知，
         # 「拖去 B 畫了線、拖回自己列上放開」會讓 B 的指示線永久殘留。
         self.drag_ended = None
+        # 設定面板的「動畫」開關，由視窗層同步
+        self.animations_enabled = True
+        # 新分頁滑入動畫進行中：(動畫, 截圖, 被藏起來的那顆分頁)，平常是 None
+        self._slide: tuple[QPropertyAnimation, QLabel, TabButton] | None = None
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -525,6 +531,9 @@ class TabBar(QFrame):
                 button.set_active(index == active)
         else:
             self._cancel_drag()
+            # 滑入途中整列重建（例如動畫還沒跑完就 Ctrl+W）：先收尾，
+            # 不然截圖會留在分頁條上，而它指著的按鈕馬上就要被刪掉
+            self._finish_slide_in()
             for button in self._buttons:
                 button.setParent(None)
                 button.deleteLater()
@@ -540,6 +549,79 @@ class TabBar(QFrame):
         self.setVisible(len(entries) > 0)
         if 0 <= active < len(self._buttons):
             self._scroll.ensureWidgetVisible(self._buttons[active], 40, 0)
+
+    # -- 新分頁滑入動畫 -------------------------------------------------------
+    def slide_in_last_tab(self) -> None:
+        """讓最後一個分頁從「＋」底下往左滑到自己的槽位。
+
+        只給「＋」鈕與 Ctrl+T 用（viewer.new_tab），開檔產生的分頁不走這裡。
+        呼叫前 set_tabs 已經把新分頁排進版面，所以終點就是它現在的槽位。
+
+        做法是拿分頁的截圖去滑，真的那顆先藏起來（保留版面位置）：直接挪真
+        按鈕的話，任何一次重新排版都會把它拉回槽位，動畫會被打斷。起點是
+        分頁捲動區的右緣——「＋」就緊貼在那條邊外面，捲動區會把超出的部分
+        裁掉，看起來就是從「＋」底下鑽出來。
+        """
+        self._finish_slide_in()
+        if (not self.animations_enabled or config.TAB_SLIDE_IN_MS <= 0
+                or not self._buttons or not self.isVisible()):
+            return
+        button = self._buttons[-1]
+        # 剛 insertWidget 的按鈕要等下一個事件回合才會被 show，在那之前版面
+        # 把它們當空項目跳過——而分頁數一變，set_tabs 是整列重建，所以**舊的
+        # 分頁也全是新按鈕**。不先 show 掉它們，新分頁會被排到 x=0，終點就錯了。
+        for other in self._buttons[:-1]:
+            other.show()
+        # 新分頁本身先藏、而且要「藏了也保留位置」，它才分得到槽位
+        policy = button.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        button.setSizePolicy(policy)
+        button.hide()
+        self._row.invalidate()
+        self._row.activate()
+        end = button.pos()
+        viewport = self._scroll.viewport()
+        start_x = self._strip.mapFrom(viewport, QPoint(viewport.width(), 0)).x()
+        if start_x <= end.x():
+            self._restore_slid_button(button)
+            return
+
+        button.ensurePolished()
+        snapshot = QLabel(self._strip)
+        snapshot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        snapshot.setPixmap(button.grab())
+        snapshot.resize(button.size())
+        snapshot.move(start_x, end.y())
+        snapshot.raise_()
+        snapshot.show()
+
+        animation = QPropertyAnimation(snapshot, b"pos", self)
+        animation.setDuration(config.TAB_SLIDE_IN_MS)
+        animation.setStartValue(QPoint(start_x, end.y()))
+        animation.setEndValue(end)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.finished.connect(self._finish_slide_in)
+        self._slide = (animation, snapshot, button)
+        animation.start()
+
+    def _finish_slide_in(self) -> None:
+        """收掉截圖、換回真的分頁。動畫跑完或被打斷都走這裡，重複呼叫無害。"""
+        if self._slide is None:
+            return
+        animation, snapshot, button = self._slide
+        self._slide = None
+        animation.stop()
+        animation.deleteLater()
+        snapshot.hide()
+        snapshot.deleteLater()
+        self._restore_slid_button(button)
+
+    @staticmethod
+    def _restore_slid_button(button: TabButton) -> None:
+        policy = button.sizePolicy()
+        policy.setRetainSizeWhenHidden(False)
+        button.setSizePolicy(policy)
+        button.show()
 
     def _connect_button(self, button: TabButton) -> None:
         # 不用 lambda 捕捉索引：拖曳重排後索引會變，改成每次以「目前位置」回報
