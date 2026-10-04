@@ -34,10 +34,12 @@
 
 from __future__ import annotations
 
+import math
+
 from PyQt6.QtCore import (
-    QEasingCurve, QPoint, QPropertyAnimation, QRect, QSize, Qt, pyqtSignal,
+    QPoint, QRect, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal,
 )
-from PyQt6.QtGui import QFontMetrics, QMouseEvent
+from PyQt6.QtGui import QColor, QFontMetrics, QMouseEvent, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -60,6 +62,95 @@ TEAR_OFF_MARGIN = 48
 # 要讓開它們，否則會蓋掉作用中分頁頂端那條強調色，以及分頁之間的分隔線。
 _TAB_BORDER_TOP = 2
 _TAB_BORDER_RIGHT = 1
+
+# 回正段（臨界阻尼）要跑幾個 1/ω 才算停住：殘差是 過衝量 × (1+u)·e^-u，
+# u=6 時約 1.7%，12px 的過衝只剩 0.2px，最後一幀直接對齊看不出跳動
+_SETTLE = 6.0
+# 不過衝的情況（左邊沒有分頁可擠）整段都是臨界阻尼，要從整段距離收到
+# 半個像素以內，u 得放大：(1+10)·e^-10 ≈ 0.05%
+_SETTLE_NO_OVERSHOOT = 10.0
+
+
+def slide_offset(elapsed: float, distance: float, duration: float,
+                 overshoot: float) -> float:
+    """新分頁滑入時，elapsed 秒的「離終點還差多少」。正值在終點右邊，負值是衝過頭。
+
+    運動是彈簧＋阻尼（PD 控制）：從靜止起步被終點拉過去，前段是欠阻尼，
+    衝過頭的最大量剛好等於 overshoot；到達過衝頂點（速度歸零）那一刻
+    切成臨界阻尼，從那裡以越來越慢的速度退回終點，不會再二次越過。
+
+    兩段用同一個 ω（剛性），只有阻尼在過衝頂點變大。阻尼比 ζ 由「過衝量／
+    距離」反推：欠阻尼二階系統從靜止出發的過衝比例是 exp(-πζ/√(1-ζ²))。
+    ω 再由「兩段加起來剛好 duration」反推，所以不論距離多遠，總時間固定。
+    """
+    if distance <= 0 or elapsed >= duration:
+        return 0.0
+    if overshoot <= 0 or distance <= overshoot:
+        u = _SETTLE_NO_OVERSHOOT * elapsed / duration
+        return distance * (1 + u) * math.exp(-u)
+    log_ratio = math.log(overshoot / distance)
+    zeta = -log_ratio / math.sqrt(math.pi ** 2 + log_ratio ** 2)
+    root = math.sqrt(1 - zeta ** 2)
+    omega = (math.pi / root + _SETTLE) / duration
+    damped = omega * root
+    t_peak = math.pi / damped
+    if elapsed < t_peak:
+        decay = math.exp(-zeta * omega * elapsed)
+        return distance * decay * (
+            math.cos(damped * elapsed) + zeta / root * math.sin(damped * elapsed)
+        )
+    u = omega * (elapsed - t_peak)
+    return -overshoot * (1 + u) * math.exp(-u)
+
+
+class _SqueezeOverlay(QWidget):
+    """新分頁衝過頭時，左邊那些分頁被壓扁的樣子。
+
+    開始滑入時把左邊整段拍成一張圖（先鋪分頁列底色——分頁和分頁條都是
+    透明底，不鋪的話底下真的分頁會從透明處透出來），之後每幀把每個分頁的
+    那一片各自水平壓縮：衝過頭的像素平均分給每一個分頁。壓縮後空出來的
+    右端正好被新分頁的截圖蓋住，所以不必另外補色。
+    """
+
+    def __init__(self, strip: QWidget, slices: list[QRect], colour: str) -> None:
+        super().__init__(strip)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._slices = slices
+        self._squeeze = 0.0
+        area = QRect(0, 0, slices[-1].right() + 1, strip.height())
+        grabbed = strip.grab(area)
+        self._dpr = grabbed.devicePixelRatio()
+        self._pixmap = QPixmap(grabbed.size())
+        self._pixmap.setDevicePixelRatio(self._dpr)
+        self._pixmap.fill(QColor(colour))
+        painter = QPainter(self._pixmap)
+        painter.drawPixmap(0, 0, grabbed)
+        painter.end()
+        self.setGeometry(area)
+        self.hide()
+
+    def set_squeeze(self, pixels: float) -> None:
+        """壓掉的總像素；0 就收起來，讓真的分頁露出來。"""
+        self._squeeze = max(0.0, pixels)
+        self.setVisible(self._squeeze > 0)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        share = self._squeeze / len(self._slices)
+        x = float(self._slices[0].x())
+        for rect in self._slices:
+            width = max(1.0, rect.width() - share)
+            source = QRectF(
+                rect.x() * self._dpr, rect.y() * self._dpr,
+                rect.width() * self._dpr, rect.height() * self._dpr,
+            )
+            painter.drawPixmap(
+                QRectF(x, rect.y(), width, rect.height()), self._pixmap, source
+            )
+            x += width
+        painter.end()
 
 
 class DragGhost(QWidget):
@@ -474,8 +565,11 @@ class TabBar(QFrame):
         self.drag_ended = None
         # 設定面板的「動畫」開關，由視窗層同步
         self.animations_enabled = True
-        # 新分頁滑入動畫進行中：(動畫, 截圖, 被藏起來的那顆分頁)，平常是 None
-        self._slide: tuple[QPropertyAnimation, QLabel, TabButton] | None = None
+        # 新分頁滑入動畫進行中：(動畫, 截圖, 壓扁覆蓋層或 None, 被藏起來的那顆
+        # 分頁)，平常是 None
+        self._slide: (
+            tuple[QVariantAnimation, QLabel, _SqueezeOverlay | None, TabButton] | None
+        ) = None
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -552,7 +646,7 @@ class TabBar(QFrame):
 
     # -- 新分頁滑入動畫 -------------------------------------------------------
     def slide_in_last_tab(self) -> None:
-        """讓最後一個分頁從「＋」底下往左滑到自己的槽位。
+        """讓最後一個分頁從「＋」底下往左滑到自己的槽位，衝過頭一點再回正。
 
         只給「＋」鈕與 Ctrl+T 用（viewer.new_tab），開檔產生的分頁不走這裡。
         呼叫前 set_tabs 已經把新分頁排進版面，所以終點就是它現在的槽位。
@@ -560,7 +654,8 @@ class TabBar(QFrame):
         做法是拿分頁的截圖去滑，真的那顆先藏起來（保留版面位置）：直接挪真
         按鈕的話，任何一次重新排版都會把它拉回槽位，動畫會被打斷。起點是
         分頁捲動區的右緣——「＋」就緊貼在那條邊外面，捲動區會把超出的部分
-        裁掉，看起來就是從「＋」底下鑽出來。
+        裁掉，看起來就是從「＋」底下鑽出來。位置由 slide_offset 逐幀算；
+        衝過頭的那段，左邊的分頁由 _SqueezeOverlay 畫成被壓扁的樣子。
         """
         self._finish_slide_in()
         if (not self.animations_enabled or config.TAB_SLIDE_IN_MS <= 0
@@ -586,34 +681,59 @@ class TabBar(QFrame):
             self._restore_slid_button(button)
             return
 
+        # 左邊沒有分頁就沒有東西可擠，也就不過衝（衝過頭只會被捲動區左緣裁掉）
+        others = self._buttons[:-1]
+        squeeze = None
+        overshoot = 0.0
+        if others:
+            squeeze = _SqueezeOverlay(
+                self._strip,
+                [other.geometry() for other in others],
+                styles.palette(self._theme)["surface"],
+            )
+            overshoot = float(config.TAB_SLIDE_OVERSHOOT)
+
         button.ensurePolished()
         snapshot = QLabel(self._strip)
         snapshot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         snapshot.setPixmap(button.grab())
         snapshot.resize(button.size())
         snapshot.move(start_x, end.y())
+        # 疊放：壓扁層蓋住真的分頁，新分頁的截圖再蓋在壓扁層上
         snapshot.raise_()
         snapshot.show()
 
-        animation = QPropertyAnimation(snapshot, b"pos", self)
+        distance = float(start_x - end.x())
+        duration = config.TAB_SLIDE_IN_MS / 1000.0
+
+        def step(progress) -> None:
+            offset = slide_offset(progress * duration, distance, duration, overshoot)
+            snapshot.move(round(end.x() + offset), end.y())
+            if squeeze is not None:
+                squeeze.set_squeeze(-offset)
+
+        # 值域 0→1、線性：真正的運動曲線在 step 裡算，動畫物件只負責按幀推時間
+        animation = QVariantAnimation(self)
         animation.setDuration(config.TAB_SLIDE_IN_MS)
-        animation.setStartValue(QPoint(start_x, end.y()))
-        animation.setEndValue(end)
-        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.setStartValue(0.0)
+        animation.setEndValue(1.0)
+        animation.valueChanged.connect(step)
         animation.finished.connect(self._finish_slide_in)
-        self._slide = (animation, snapshot, button)
+        self._slide = (animation, snapshot, squeeze, button)
         animation.start()
 
     def _finish_slide_in(self) -> None:
-        """收掉截圖、換回真的分頁。動畫跑完或被打斷都走這裡，重複呼叫無害。"""
+        """收掉截圖與壓扁層、換回真的分頁。動畫跑完或被打斷都走這裡，重複呼叫無害。"""
         if self._slide is None:
             return
-        animation, snapshot, button = self._slide
+        animation, snapshot, squeeze, button = self._slide
         self._slide = None
         animation.stop()
         animation.deleteLater()
-        snapshot.hide()
-        snapshot.deleteLater()
+        for overlay in (snapshot, squeeze):
+            if overlay is not None:
+                overlay.hide()
+                overlay.deleteLater()
         self._restore_slid_button(button)
 
     @staticmethod
