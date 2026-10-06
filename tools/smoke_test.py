@@ -7484,6 +7484,124 @@ def section_tab_animation(args) -> None:
           not slot_errors, str(slot_errors[:3]))
 
 
+# ===========================================================================
+# 區塊：分頁列捲動
+# ===========================================================================
+def section_tab_scroll(args) -> None:
+    """分頁滿出來時的捲動：沒有捲軸，滾輪左右捲，整排不會上下動。
+
+    以前分頁滿出來會冒出一條 6px 的橫向捲軸，可視區剩 28px、分頁條卻是 34px，
+    多出 6px 的直向捲動範圍：滾輪把整排分頁上下推，ensureWidgetVisible 還會
+    順手往下捲 2px，作用中分頁頂端那條強調色線被切掉。這裡驗它不再發生，以及
+    滾輪改成左右捲之後的方向、步距、觸控板與左右撥的滾輪。
+    """
+    from PyQt6.QtCore import QEventLoop, QPoint, QPointF, Qt, QTimer
+    from PyQt6.QtGui import QColor, QWheelEvent
+    from PyQt6.QtWidgets import QApplication
+
+    from app import styles
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    step = config.TAB_MIN_WIDTH
+
+    def wheel(viewport, angle=(0, 0), pixels=(0, 0)):
+        """送一個滾輪事件到分頁列可視區，回傳事件有沒有被吃掉。"""
+        pos = QPointF(viewport.width() / 2, viewport.height() / 2)
+        event = QWheelEvent(pos, QPointF(viewport.mapToGlobal(pos.toPoint())),
+                            QPoint(*pixels), QPoint(*angle), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        handled = QApplication.sendEvent(viewport, event)
+        pump(20)
+        return handled
+
+    settings = _settings_handle()
+    v = MarkdownViewer(SAMPLE)
+    try:
+        v.resize(1040, 500)
+        v.show()
+        pump(300)
+        v.set_animations(False)
+        bar = v.tab_bar
+        sa = bar._scroll
+        hs, vs = sa.horizontalScrollBar(), sa.verticalScrollBar()
+        viewport = sa.viewport()
+
+        wheel(viewport, angle=(0, -120))
+        wheel(viewport, angle=(-120, 0))
+        check("分頁放得下時：上下滾、左右撥都什麼都不捲",
+              hs.maximum() == 0 and hs.value() == 0 and vs.value() == 0,
+              f"H={hs.value()}/{hs.maximum()} V={vs.value()}")
+
+        # 捲動範圍要至少四格寬：剛好滿出來就停的話範圍只有幾 px，
+        # 量「一格捲多少」會撞到盡頭被夾掉（固定次數上限，不會因為「＋」壞掉而卡死）
+        for _ in range(60):
+            if hs.maximum() >= 4 * step:
+                break
+            bar.new_button.click()
+            pump(20)
+        pump(100)
+        active = bar._buttons[v._active]
+        top = active.mapTo(viewport, QPoint(0, 0)).y()
+        check("分頁滿出來：沒有捲軸，可視區就是整個分頁高度，沒有直向捲動範圍",
+              hs.maximum() > 0 and not hs.isVisible() and not vs.isVisible()
+              and viewport.height() == bar._strip.height() == config.TAB_HEIGHT
+              and vs.maximum() == 0,
+              f"H={hs.value()}/{hs.maximum()} viewport={viewport.height()} "
+              f"strip={bar._strip.height()} V={vs.value()}/{vs.maximum()}")
+        image = bar.grab().toImage()
+        accent = QColor(styles.palette(v._theme)["accent"])
+        centre = active.mapTo(bar, QPoint(active.width() // 2, 0))
+        line = [image.pixelColor(centre.x(), centre.y() + dy) for dy in (0, 1)]
+        check("分頁滿出來：作用中分頁貼齊頂端，頂端那條強調色線完整露出（沒被往上捲掉）",
+              top == 0 and all(c.name() == accent.name() for c in line),
+              f"top={top} line={[c.name() for c in line]} accent={accent.name()}")
+
+        hs.setValue(hs.maximum() // 2)
+        start = hs.value()
+        wheel(viewport, angle=(0, -120))
+        down = hs.value() - start
+        wheel(viewport, angle=(0, 120))
+        up = hs.value() - start
+        check(f"滾輪往下一格往右捲 {step}px（一個分頁的最小寬度），往上一格捲回來；直向不動",
+              down == step and up == 0 and vs.value() == 0,
+              f"down={down} back={up} V={vs.value()}")
+        start = hs.value()
+        wheel(viewport, angle=(0, -15))
+        fine = hs.value() - start
+        check("高解析滾輪的小刻度照比例捲（1/8 格）",
+              fine == round(15 / 120 * step), f"moved={fine}")
+        start = hs.value()
+        wheel(viewport, angle=(-120, 0))
+        tilt = hs.value() - start
+        start = hs.value()
+        wheel(viewport, angle=(-120, 0), pixels=(-30, 0))
+        swipe = hs.value() - start
+        check("可以左右撥的滾輪也左右捲；觸控板（帶像素量）照實際移動量捲",
+              tilt == step and swipe == 30, f"tilt={tilt} swipe={swipe}")
+
+        hs.setValue(0)
+        bar.new_button.click()
+        pump(150)
+        last = bar._buttons[-1]
+        check("捲到最左之後按「＋」：照樣捲回最右，新分頁完整露出、貼齊「＋」",
+              hs.value() == hs.maximum()
+              and last.x() + last.width() - hs.value() == viewport.width(),
+              f"H={hs.value()}/{hs.maximum()}")
+    finally:
+        v.close()
+        pump(150)
+        settings.remove(config.KEY_ANIMATIONS)
+
+
 SECTIONS = [
     ("渲染與閱讀", section_rendering),
     ("渲染快取", section_render_cache),
@@ -7498,6 +7616,7 @@ SECTIONS = [
     ("錄影擷取排除", section_capture_exclusion),
     ("分頁快速鍵", section_tab_shortcuts),
     ("新分頁動畫", section_tab_animation),
+    ("分頁列捲動", section_tab_scroll),
     ("檔案監看", section_watch),
     ("可攜版", section_portable),
     ("安裝檔", section_installer),

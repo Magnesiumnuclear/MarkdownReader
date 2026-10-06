@@ -304,29 +304,7 @@ QFrame#tabCloseBackdrop {
     border-radius: 1px;
 }
 #tabInsertCap { background: transparent; border: none; }
-
-#tabScroll QScrollBar:horizontal {
-    background: transparent;
-    height: 6px;
-    margin: 0px;
-    border: none;
-}
-#tabScroll QScrollBar::handle:horizontal {
-    background-color: $scrollbar;
-    border-radius: 3px;
-    min-width: 30px;
-    margin: 1px;
-}
-#tabScroll QScrollBar::add-line:horizontal,
-#tabScroll QScrollBar::sub-line:horizontal {
-    width: 0px;
-    background: transparent;
-    border: none;
-}
-#tabScroll QScrollBar::add-page:horizontal,
-#tabScroll QScrollBar::sub-page:horizontal {
-    background: transparent;
-}
+/* 分頁列不顯示捲軸（理由見 tab_bar.TabBar.__init__），所以這裡沒有 #tabScroll 的捲軸規則 */
 
 /* ---------- 內容顯示區 ---------- */
 #contentView {

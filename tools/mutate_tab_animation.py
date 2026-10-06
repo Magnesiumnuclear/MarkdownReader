@@ -1,7 +1,8 @@
-"""「新分頁動畫」測試區塊的突變驗證。
+"""「新分頁動畫」與「分頁列捲動」兩個測試區塊的突變驗證。
 
-用途：改了 smoke_test.py 的 section_tab_animation，或改了它測的程式（tab_bar 的
-滑入動畫、viewer 的入口與設定）之後跑一次，確認每一條檢查仍然「抓得到它該抓的錯」。
+用途：改了 smoke_test.py 的 section_tab_animation／section_tab_scroll，或改了它們
+測的程式（tab_bar 的滑入動畫與滾輪捲動、viewer 的入口與設定）之後跑一次，確認
+每一條檢查仍然「抓得到它該抓的錯」。
 
     py -3.13 tools/mutate_tab_animation.py                        # 全部突變
     py -3.13 tools/mutate_tab_animation.py no-round end-shifted   # 只跑指定的
@@ -11,7 +12,8 @@
 基準（不改）全過、而且每個突變都讓「預期會紅的那一條」紅，才回傳 0。
 
 【怎麼做的】每個突變把專案複製一份到暫存目錄，只改那份副本，再在副本裡跑
-`smoke_test.py --only 新分頁動畫`，收集 [FAIL] 行。工作目錄裡的原始碼從頭到尾
+`smoke_test.py --only <該突變針對的區塊>`，收集 [FAIL] 行；基準是每個用到的區塊
+各跑一次不改的版本。工作目錄裡的原始碼從頭到尾
 不碰——直接改真檔再還原，一旦中途被打斷就會留下壞掉的程式碼。副本跑完即刪。
 smoke_test 的測試隔離（專屬 settings.ini、專屬管道）每個副本各自一份，可以並行。
 
@@ -36,7 +38,8 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SECTION = "新分頁動畫"
+SECTION = "新分頁動畫"           # 突變沒另外指定區塊時用這個
+SCROLL = "分頁列捲動"
 # 副本只需要跑得起來這個區塊的東西：程式、圖示、語言檔、素材（sample／README／
 # docs/02-Mermaid.md）與測試本身
 COPY_DIRS = ["app", "assets", "languages", "docs"]
@@ -157,6 +160,25 @@ MUTATIONS = [
      "", "恢復預設值把介面動畫打開"),
     ("en-hint-missing", "languages/en.json", '  "settings.animations.hint":', '  "settings.animations.hintX":',
      "兩種語言"),
+    # --- 分頁列捲動（第六欄指定區塊）---
+    ("scrollbar-shown", TB,
+     "        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)\n",
+     "        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)\n",
+     "沒有捲軸", SCROLL),
+    ("no-wheel-filter", TB, "        self._viewport.installEventFilter(self)\n", "",
+     "滾輪往下一格", SCROLL),
+    ("wheel-reversed", TB, "        bar.setValue(bar.value() - round(step))\n",
+     "        bar.setValue(bar.value() + round(step))\n", "滾輪往下一格", SCROLL),
+    ("wheel-step-small", TB, "            step = notch / 120 * config.TAB_MIN_WIDTH\n",
+     "            step = notch / 120 * 20\n", "滾輪往下一格", SCROLL),
+    ("wheel-ignores-pixels", TB, "        if not pixels.isNull():\n", "        if False:\n",
+     "觸控板", SCROLL),
+    ("wheel-vertical-only", TB,
+     "            notch = angle.y() if abs(angle.y()) >= abs(angle.x()) else angle.x()\n",
+     "            notch = angle.y()\n", "左右撥", SCROLL),
+    # 不吃掉事件：捲動區照它預設的方式再捲一次，左右撥的滾輪會捲兩次
+    ("wheel-passed-on", TB, "            self._wheel_scroll(event)\n            return True\n",
+     "            self._wheel_scroll(event)\n            return False\n", "左右撥", SCROLL),
 ]
 
 
@@ -187,12 +209,17 @@ def _apply(dest: str, rel: str, old: str, new: str) -> None:
         handle.write(text.encode("utf-8"))
 
 
-def _run(dest: str):
+def _section(spec) -> str:
+    """突變的第六欄是區塊名稱；沒寫就是 SECTION。"""
+    return spec[5] if len(spec) > 5 else SECTION
+
+
+def _run(dest: str, section: str):
     # 拿掉外層可能帶進來的隔離變數，讓每個副本的 smoke_test 自己開一組
     env = {k: v for k, v in os.environ.items() if not k.startswith("MDREADER_")}
     env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.run(
-        [sys.executable, "-u", os.path.join(dest, "tools", "smoke_test.py"), "--only", SECTION],
+        [sys.executable, "-u", os.path.join(dest, "tools", "smoke_test.py"), "--only", section],
         cwd=dest, capture_output=True, text=True, encoding="utf-8", errors="replace",
         env=env, timeout=600,
     )
@@ -202,12 +229,12 @@ def _run(dest: str):
 
 
 def _job(work: str, spec):
-    name, rel, old, new, expect = spec
+    name, rel, old, new, expect = spec[:5]
     try:
         dest = _prepare(work, name)
         if rel is not None:
             _apply(dest, rel, old, new)
-        code, fails, summary, err = _run(dest)
+        code, fails, summary, err = _run(dest, _section(spec))
     except subprocess.TimeoutExpired:
         return name, expect, "TIMEOUT", [], None, "超過 600 秒（多半是測試卡在等不會發生的條件）"
     except Exception as exc:
@@ -218,15 +245,16 @@ def _job(work: str, spec):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="「新分頁動畫」測試區塊的突變驗證")
+    parser = argparse.ArgumentParser(description="「新分頁動畫」「分頁列捲動」測試區塊的突變驗證")
     parser.add_argument("names", nargs="*", help="只跑這些突變（不給就全跑）")
     parser.add_argument("--list", action="store_true", help="列出所有突變與預期會紅的檢查")
     parser.add_argument("--jobs", type=int, default=6, help="同時跑幾個副本（預設 6）")
     args = parser.parse_args()
 
     if args.list:
-        for name, rel, _old, _new, expect in MUTATIONS:
-            print(f"  {name:24s} {rel:20s} →「{expect}」")
+        for spec in MUTATIONS:
+            name, rel, _old, _new, expect = spec[:5]
+            print(f"  {name:24s} {_section(spec):6s} {rel:20s} →「{expect}」")
         return 0
     known = {m[0] for m in MUTATIONS}
     unknown = [n for n in args.names if n not in known]
@@ -237,18 +265,23 @@ def main() -> int:
 
     work = tempfile.mkdtemp(prefix="mdreader-mutate-")
     try:
-        specs = [("baseline", None, None, None, None)] + chosen
+        # 每個用到的區塊各一個基準：區塊本身不改就紅的話，突變結果不能信
+        sections = sorted({_section(m) for m in chosen})
+        # 名稱會變成資料夾名：Windows 路徑不能有冒號
+        baselines = [(f"baseline-{sec}", None, None, None, None, sec) for sec in sections]
+        specs = baselines + chosen
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             results = list(pool.map(lambda spec: _job(work, spec), specs))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
     killed = 0
-    baseline_ok = False
+    baseline_ok = True
     for name, expect, code, fails, summary, err in results:
         if expect is None:
-            baseline_ok = code == 0 and not fails
-            status = "基準通過" if baseline_ok else "基準失敗"
+            this_ok = code == 0 and not fails
+            baseline_ok = baseline_ok and this_ok
+            status = "基準通過" if this_ok else "基準失敗"
         elif code in ("PATCHERR", "TIMEOUT"):
             status = code
         elif any(expect in f for f in fails):
@@ -265,7 +298,7 @@ def main() -> int:
             if summary is None:
                 tail = err.strip().splitlines()[-1:] if err.strip() else []
                 print(f"         {tail[0] if tail else '（stderr 是空的）'}")
-        if expect is None and not baseline_ok:
+        if expect is None and status == "基準失敗":
             for line in fails:
                 print(f"         - {line}")
 

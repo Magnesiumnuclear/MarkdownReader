@@ -37,7 +37,7 @@ from __future__ import annotations
 import math
 
 from PyQt6.QtCore import (
-    QPoint, QRect, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal,
+    QEvent, QPoint, QRect, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal,
 )
 from PyQt6.QtGui import QColor, QFontMetrics, QMouseEvent, QPainter, QPixmap
 from PyQt6.QtWidgets import (
@@ -588,8 +588,14 @@ class TabBar(QFrame):
         self._scroll.setObjectName("tabScroll")
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # 兩個方向的捲軸都不顯示。以前分頁滿出來時會冒出一條 6px 的橫向捲軸，
+        # 它佔掉可視區底部，可視區剩 28px、分頁條卻還是 34px，多出 6px 的直向
+        # 捲動範圍——直向捲軸雖然藏著，滾輪照樣捲它，整排分頁會上下動；
+        # ensureWidgetVisible 也會順手往下捲 2px，作用中分頁頂端那條強調色線
+        # 就被切掉了。現在可視區永遠是整個分頁高度，左右捲交給滾輪（見
+        # _wheel_scroll）與「切到作用中分頁時自動捲過去」。
         self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         outer.addWidget(self._scroll, 1)
 
         self._strip = QWidget(self._scroll)
@@ -599,6 +605,8 @@ class TabBar(QFrame):
         self._row.setSpacing(0)
         self._row.addStretch(1)
         self._scroll.setWidget(self._strip)
+        self._viewport = self._scroll.viewport()
+        self._viewport.installEventFilter(self)
         # 標示插入位置（列內重排與跨視窗合併共用）。放在分頁條上當覆蓋層
         # （不進版面），否則插入標記會把分頁擠開、每次移動都重新排版。
         self._insert_marker = InsertMarker(self._strip)
@@ -669,6 +677,38 @@ class TabBar(QFrame):
         index = self._active_index
         if 0 <= index < len(self._buttons):
             self._scroll.ensureWidgetVisible(self._buttons[index], 40, 0)
+
+    # -- 滾輪：左右捲分頁 -------------------------------------------------------
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        """分頁列可視區上的滾輪改成左右捲（見 _wheel_scroll）。
+
+        一律吃掉：放行的話捲動區會照它預設的方式再捲一次（左右撥的滾輪就會
+        捲兩次，而且步距是它自己的那一套）。
+        Qt 虛擬函式：裡面拋例外會直接中止行程，所以只做型別判斷與轉交。
+        """
+        if obj is self._viewport and event.type() == QEvent.Type.Wheel:
+            self._wheel_scroll(event)
+            return True
+        return super().eventFilter(obj, event)
+
+    def _wheel_scroll(self, event) -> None:
+        """滾輪往下（往後滾）＝往右捲、看後面的分頁；往上＝往左。
+
+        一般滾輪一格（angleDelta 120）捲一個分頁的最小寬度；觸控板這類帶
+        pixelDelta 的照實際移動量捲。上下與左右取量大的那一軸：滾輪往下推、
+        觸控板橫著滑、滾輪往左撥，都是要分頁左右走。分頁放得下時捲動範圍是 0，
+        setValue 自然不動。
+        """
+        bar = self._scroll.horizontalScrollBar()
+        pixels = event.pixelDelta()
+        if not pixels.isNull():
+            step = float(pixels.y() if abs(pixels.y()) >= abs(pixels.x()) else pixels.x())
+        else:
+            angle = event.angleDelta()
+            notch = angle.y() if abs(angle.y()) >= abs(angle.x()) else angle.x()
+            step = notch / 120 * config.TAB_MIN_WIDTH
+        bar.setValue(bar.value() - round(step))
+        event.accept()
 
     def _settle_strip(self) -> None:
         """整列重建後，當場把版面與分頁條寬度算到位。
