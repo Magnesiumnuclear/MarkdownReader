@@ -6941,6 +6941,549 @@ def section_installer(args) -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ===========================================================================
+# 區塊：新分頁動畫
+# ===========================================================================
+def section_tab_animation(args) -> None:
+    """按「＋」或 Ctrl+T 開新分頁時的滑入動畫（設定面板可關）。
+
+    運動：從「＋」底下靜止起步，彈簧＋阻尼（PD）衝過槽位剛好 TAB_SLIDE_OVERSHOOT
+    像素一次，再以臨界阻尼退回、不二次越過，總長 TAB_SLIDE_IN_MS。衝過頭時左邊
+    看得到的分頁被壓扁（截圖水平壓縮，過衝量平均分攤），回正後復原。分頁多到要
+    捲動時，整列先瞬間捲到最右，新分頁再從「＋」底下滑出自己一個寬度。
+
+    【逐毫秒撥動畫，不靠真實時間取樣】衝到最遠的那一下只有十幾毫秒寬，動畫計時
+    器 16ms 跳一格，機器一忙就整個錯過，「剛好 12px」會時紅時綠。所以幾何那幾條
+    都先把動畫暫停，再用 setCurrentTime 一毫秒一毫秒撥過去、每格記錄；真實時間
+    只用來驗「動畫真的跑滿、會準時結束」那一條。
+
+    【slot 例外】PyQt6 的 slot 裡沒攔到的例外預設直接中止行程（0xC0000409），
+    區塊只會留下「崩潰」兩個字。這裡整段換上自己的 excepthook 記下來，最後一條
+    講清楚是哪個例外；動畫的步進、收尾都是 slot，這類錯最容易出在那裡。
+    """
+    import json
+
+    from PyQt6.QtCore import QElapsedTimer, QEventLoop, QPoint, QRect, Qt, QTimer
+    from PyQt6.QtGui import QColor, QImage, QPalette, QRegion
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication, QLabel, QWidget
+
+    from app.tab_bar import TabBar, _SqueezeOverlay, slide_offset
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=150):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    slot_errors: list[str] = []
+    real_hook = sys.excepthook
+    sys.excepthook = lambda kind, value, tb: slot_errors.append(f"{kind.__name__}: {value}")
+
+    duration_ms = config.TAB_SLIDE_IN_MS
+    duration = duration_ms / 1000.0
+    overshoot = float(config.TAB_SLIDE_OVERSHOOT)
+    tab_w = config.TAB_MIN_WIDTH
+
+    # --- 運動曲線（純函式取樣）---------------------------------------------
+    steps = 3000
+    dt = duration / steps
+    curves = {}
+    for distance in (40.0, 92.0, 400.0, 900.0):
+        curves[distance] = [
+            slide_offset(i * dt, distance, duration, overshoot) for i in range(steps + 1)
+        ]
+
+    def crossings(xs):
+        return sum(1 for a, b in zip(xs, xs[1:]) if (a > 0) != (b > 0) and a != 0)
+
+    check("運動曲線：起點就是整段距離、從靜止起步（起跑速度不到最高速度的 2%）",
+          all(xs[0] == d and (xs[0] - xs[1]) / dt
+              < 0.02 * max(abs(a - b) for a, b in zip(xs, xs[1:])) / dt
+              for d, xs in curves.items()),
+          str({d: round((xs[0] - xs[1]) / dt, 1) for d, xs in curves.items()}))
+    check(f"運動曲線：不論距離多遠，衝過頭的最大量都剛好是 {overshoot:g}px",
+          all(abs(min(xs) + overshoot) < 0.05 for xs in curves.values()),
+          str({d: round(min(xs), 3) for d, xs in curves.items()}))
+    check("運動曲線：只越過終點一次，退回時不再二次越過、一路逼近終點",
+          all(crossings(xs) == 1
+              and all(b >= a - 1e-9 for a, b in
+                      zip(xs[xs.index(min(xs)):], xs[xs.index(min(xs)) + 1:]))
+              for xs in curves.values()),
+          str({d: crossings(xs) for d, xs in curves.items()}))
+    check("運動曲線：最後一幀之前已收到終點半個像素以內",
+          all(abs(xs[-2]) < 0.5 for xs in curves.values()),
+          str({d: round(xs[-2], 3) for d, xs in curves.items()}))
+    peak_at = {d: xs.index(min(xs)) * dt / duration for d, xs in curves.items()}
+    settle_at = {d: max(i for i, x in enumerate(xs) if abs(x) >= 1) * dt / duration
+                 for d, xs in curves.items()}
+    check("運動曲線的時間軸對準 TAB_SLIDE_IN_MS：衝到最遠落在 25%～60%，回正要到一半之後才收完",
+          all(0.25 <= peak_at[d] <= 0.6 and settle_at[d] >= 0.5 for d in curves),
+          f"peak={ {d: round(p, 2) for d, p in peak_at.items()} } "
+          f"settle={ {d: round(s, 2) for d, s in settle_at.items()} }")
+    flat = [slide_offset(i * dt, 900.0, duration, 0.0) for i in range(steps + 1)]
+    check("運動曲線：不過衝的情況（左邊沒分頁可擠）從不越過終點、單調逼近",
+          min(flat) >= 0 and all(b <= a + 1e-9 for a, b in zip(flat, flat[1:]))
+          and flat[-2] < 0.5,
+          f"min={min(flat):.3f} last={flat[-2]:.3f}")
+
+    # --- 壓扁層實際畫出來的像素 ---------------------------------------------
+    # 三片從 x=20 起（左緣不在 0，順便驗截圖的來源座標有扣掉左緣）。第一、三片
+    # 是實色子元件；中間那片什麼都沒有，那裡要看到壓扁層自己鋪的底色。
+    # 分頁條在真的程式裡是透明底（QSS），這裡用透明調色盤的子容器扮演它——
+    # 頂層視窗自己會鋪背景色，拿它當分頁條就驗不到「透明處鋪底色」。
+    probe = QWidget()
+    probe.resize(320, config.TAB_HEIGHT)
+    strip = QWidget(probe)
+    strip.setGeometry(0, 0, 320, config.TAB_HEIGHT)
+    clear = strip.palette()
+    clear.setColor(QPalette.ColorRole.Window, QColor(0, 0, 0, 0))
+    strip.setPalette(clear)
+    left0 = 20
+    for i, colour in enumerate(("#d02020", None, "#2040d0")):
+        if colour is None:
+            continue
+        block = QWidget(strip)
+        block.setGeometry(left0 + i * tab_w, 0, tab_w, config.TAB_HEIGHT)
+        block.setAutoFillBackground(True)
+        pal = block.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(colour))
+        block.setPalette(pal)
+    probe.show()
+    pump(50)
+    overlay = _SqueezeOverlay(
+        strip, [QRect(left0 + i * tab_w, 0, tab_w, config.TAB_HEIGHT) for i in range(3)],
+        "#30a030")
+    hidden_at_zero = not overlay.isVisible()
+    overlay.set_squeeze(overshoot)
+    # 只畫它自己（不鋪元件背景）：和螢幕上一樣，壓掉的那段是透明的
+    image = QImage(overlay.size(), QImage.Format.Format_ARGB32)
+    image.fill(QColor(0, 0, 0, 0))
+    overlay.render(image, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+    mid_y = config.TAB_HEIGHT // 2
+
+    def pixel(x):
+        c = image.pixelColor(x, mid_y)
+        return (c.red(), c.green(), c.blue(), c.alpha())
+
+    each = tab_w - overshoot / 3                     # 每片分到的寬度
+    expect = [(2, (208, 32, 32, 255)), (int(each) - 3, (208, 32, 32, 255)),
+              (int(each) + 3, (48, 160, 48, 255)), (int(2 * each) - 3, (48, 160, 48, 255)),
+              (int(2 * each) + 3, (32, 64, 208, 255)), (int(3 * each) - 3, (32, 64, 208, 255))]
+    tail = [int(3 * each) + 2, 3 * tab_w - 1]        # 壓掉的那段：什麼都不畫
+    got = {x: pixel(x) for x, _ in expect}
+    check("壓扁層的像素：三片各窄過衝量的三分之一、透明處鋪分頁列底色、右端空出過衝量",
+          hidden_at_zero and overlay.isVisible() and overlay.x() == left0
+          and all(got[x] == want for x, want in expect)
+          and all(pixel(x)[3] == 0 for x in tail),
+          f"got={got} tail={[pixel(x) for x in tail]}")
+    overlay.set_squeeze(0)
+    check("壓扁量歸零時壓扁層收起來", not overlay.isVisible())
+    probe.close()
+    probe.deleteLater()
+
+    # --- 真的分頁列 ---------------------------------------------------------
+    def viewport_edge(bar, x):
+        viewport = bar._scroll.viewport()
+        return bar._strip.mapFrom(viewport, QPoint(x, 0)).x()
+
+    def leftovers(bar):
+        # 截圖（QLabel）與壓扁層都是分頁條的直接子元件；平常一個都不該有
+        return [c for c in bar._strip.children()
+                if isinstance(c, (QLabel, _SqueezeOverlay))]
+
+    def painted_right(squeeze):
+        # 與 paintEvent 同一套分攤（那套本身由上面的像素檢查單獨驗過）
+        share = squeeze._squeeze / len(squeeze._slices)
+        return squeeze.x() + sum(max(1.0, r.width() - share) for r in squeeze._slices)
+
+    def record(bar, trigger, realtime=False, mid=None):
+        """觸發開新分頁並記錄到動畫結束；沒有開始滑入就回 None。
+
+        預設逐毫秒撥動畫（見區塊說明）；realtime=True 讓它照真實時間跑。
+        mid=(毫秒, callable)：撥到那一毫秒時插進去做一件事（改視窗寬度之類）。
+        """
+        scroll = bar._scroll.horizontalScrollBar()
+        clock = QElapsedTimer()
+        clock.start()
+        trigger()
+        slide = bar._slide
+        if slide is None:
+            return None
+        anim, snap, squeeze, button = slide
+        rec = {
+            "start": snap.x(), "edge": viewport_edge(bar, bar._scroll.viewport().width()),
+            "vis_left": viewport_edge(bar, 0), "slot": button.x(), "width": button.width(),
+            "hidden_at_start": button.isHidden(), "anim_ms": anim.duration(),
+            "scroll": scroll.value(), "scroll_max": scroll.maximum(),
+            "left_rects": [b.geometry() for b in bar._buttons[:-1]],
+            # 壓扁層在動畫結束時就 deleteLater，事後再問它會碰到已刪除的 C++ 物件
+            "overlay_x": squeeze.x() if squeeze is not None else None,
+            "slices": [QRect(r) for r in squeeze._slices] if squeeze is not None else [],
+            "frames": [],
+        }
+        visible = [b for b in bar._buttons[:-1] if b.geometry().right() >= rec["vis_left"]]
+        rec["sliver"] = (visible[0].geometry().right() + 1 - rec["vis_left"]) if visible else 0
+
+        def sample(t):
+            rec["frames"].append({
+                "t": t, "x": snap.x(), "y": snap.y(),
+                "sq": squeeze._squeeze if squeeze is not None else 0.0,
+                "right": painted_right(squeeze) if squeeze is not None else None,
+                "vis": squeeze.isVisible() if squeeze is not None else False,
+                "ox": squeeze.x() if squeeze is not None else None,
+                "scroll": scroll.value(), "strip_w": bar._strip.width(),
+                "left": [b.geometry() for b in bar._buttons[:-1]],
+            })
+
+        # 只記「這一次」的動畫：被收尾或被另一個動畫頂掉（_slide 換人）就停，
+        # 那時截圖已經 deleteLater，再讀它就是碰已刪除的 C++ 物件
+        if realtime:
+            while bar._slide is slide and clock.elapsed() < 3000:
+                app.processEvents()
+                if bar._slide is slide:
+                    sample(clock.elapsed())
+        else:
+            anim.pause()
+            for ms in range(anim.duration() + 1):
+                if mid is not None and ms == mid[0]:
+                    mid[1]()            # 插進來的動作可能跑事件迴圈，動畫在這裡就可能換人
+                    if bar._slide is not slide:
+                        break
+                anim.setCurrentTime(ms)
+                if bar._slide is not slide:
+                    break
+                sample(ms)
+        rec["finished"] = bar._slide is not slide
+        rec["elapsed"] = clock.elapsed()
+        pump(60)
+        rec["after_slot"] = button.x()
+        rec["after_shown"] = all(b.isVisible() for b in bar._buttons)
+        rec["after_rects"] = [b.geometry() for b in bar._buttons[:-1]]
+        rec["leftovers"] = len(leftovers(bar))
+        rec["retained"] = [b for b in bar._buttons if b.sizePolicy().retainSizeWhenHidden()]
+        return rec
+
+    def gaps(rec):
+        return [round(abs(f["right"] - f["x"]), 3) for f in rec["frames"] if f["sq"] > 0]
+
+    def deepest(rec):
+        return rec["slot"] - min(f["x"] for f in rec["frames"])
+
+    def steady(rec):
+        """滑動途中整列不動：捲動、分頁條寬度、左邊分頁、壓扁層位置、截圖高度。"""
+        first = rec["frames"][0]
+        keys = ("y", "ox", "scroll", "strip_w", "left")
+        return [k for k in keys if any(f[k] != first[k] for f in rec["frames"])]
+
+    def adjacent(rec):
+        """新分頁緊接在上一個分頁右邊；滑動途中最多只壓進它過衝量那麼深。"""
+        if not rec["left_rects"]:
+            return True
+        edge = rec["left_rects"][-1].right() + 1
+        return rec["slot"] == edge and all(f["x"] >= edge - overshoot for f in rec["frames"])
+
+    settings = _settings_handle()
+    settings.remove(config.KEY_ANIMATIONS)
+    windows = []
+    try:
+        v = MarkdownViewer(SAMPLE)
+        windows.append(v)
+        v.resize(1040, 500)
+        v.show()
+        v.activateWindow()
+        pump(300)
+        bar = v.tab_bar
+        count = v.tab_count()
+        v.open_path(README, new_tab=True)
+        started_now = bar._slide is not None
+        pump(100)
+        check("開檔產生的新分頁不做滑入動畫（只有「＋」與 Ctrl+T 才有）",
+              bar.animations_enabled and v.tab_count() == count + 1
+              and not started_now and bar._slide is None and not leftovers(bar),
+              f"tabs={v.tab_count()} vs {count + 1} started_now={started_now} "
+              f"later={bar._slide is not None}")
+        v.open_path(MERMAID_DOC, new_tab=True)
+        pump(150)
+
+        count = v.tab_count()
+        rec = record(bar, bar.new_button.click)
+        check("按「＋」開始滑入：多一個分頁，真分頁先藏起來，截圖起點就是捲動區右緣（整個藏在「＋」底下）",
+              rec is not None and v.tab_count() == count + 1
+              and rec["hidden_at_start"] and rec["start"] == rec["edge"],
+              "沒有開始滑入" if rec is None else f"start={rec['start']} edge={rec['edge']}")
+        if rec is not None:
+            check("前提：分頁還放得下，沒有捲動（下面幾條驗的是不捲動的情況）",
+                  rec["scroll_max"] == 0 and rec["vis_left"] == 0)
+            check("新分頁緊接在上一個分頁右邊，滑動途中最多只壓進它過衝量那麼深（不會蓋上去）",
+                  adjacent(rec),
+                  f"slot={rec['slot']} prev_right={rec['left_rects'][-1].right() if rec['left_rects'] else None}")
+            check(f"截圖衝過槽位剛好 {overshoot:g}px，結束時真分頁停在槽位上",
+                  deepest(rec) == overshoot and rec["after_slot"] == rec["slot"],
+                  f"slot={rec['slot']} deepest={deepest(rec)} after={rec['after_slot']}")
+            peak_ms = min(rec["frames"], key=lambda f: f["x"])["t"]
+            check("動畫的時間軸對準 TAB_SLIDE_IN_MS：衝到最遠落在 25%～60% 之間",
+                  0.25 * duration_ms <= peak_ms <= 0.6 * duration_ms, f"peak at {peak_ms} ms")
+            squeezed = [f for f in rec["frames"] if f["sq"] > 0]
+            check(f"衝過頭時左邊分頁被壓扁：壓掉的量最多 {overshoot:g}px、等於截圖越過槽位的量",
+                  squeezed and max(f["sq"] for f in squeezed) == overshoot
+                  and all(f["sq"] == rec["slot"] - f["x"] for f in squeezed),
+                  f"max={max((f['sq'] for f in squeezed), default=0)}")
+            check("壓扁層畫到的右緣每一幀都貼著截圖左緣（中間沒有縫透出沒壓扁的真分頁）",
+                  max(gaps(rec), default=1) == 0, f"gaps={sorted(set(gaps(rec)))[-3:]}")
+            check("壓扁量與截圖位置用同一個整數（125%／150% 縮放下兩者不會差半像素）",
+                  all(float(f["sq"]).is_integer() for f in rec["frames"]),
+                  str([f["sq"] for f in rec["frames"] if not float(f["sq"]).is_integer()][:3]))
+            check("沒衝過頭的幀，壓扁層收起來、露出真分頁；衝過頭的幀才顯示",
+                  all(not f["vis"] for f in rec["frames"] if f["x"] >= rec["slot"])
+                  and all(f["vis"] for f in rec["frames"] if f["x"] < rec["slot"]))
+            check("滑動途中整列不動：捲動位置、分頁條寬度、左邊分頁、壓扁層位置、截圖高度每一幀都一樣",
+                  not steady(rec), f"變動的項目：{steady(rec)}")
+            check("結束後：真分頁都看得到、左邊分頁寬度復原、截圖與壓扁層清掉、不再保留隱藏位置",
+                  rec["after_shown"] and rec["after_rects"] == rec["left_rects"]
+                  and rec["leftovers"] == 0 and not rec["retained"],
+                  f"shown={rec['after_shown']} leftovers={rec['leftovers']} "
+                  f"retained={len(rec['retained'])}")
+
+        rec = record(bar, bar.new_button.click, realtime=True)
+        check("照真實時間跑：動畫長度就是 TAB_SLIDE_IN_MS，真的跑滿、也會準時結束",
+              rec is not None and rec["anim_ms"] == duration_ms and rec["finished"]
+              and 0.9 * duration_ms <= rec["elapsed"] <= 2 * duration_ms
+              and rec["after_shown"] and rec["leftovers"] == 0,
+              "沒有開始滑入" if rec is None else f"anim={rec['anim_ms']} ms elapsed={rec['elapsed']} ms")
+
+        def ctrl_t():
+            QTest.keyClick(v, Qt.Key.Key_T, Qt.KeyboardModifier.ControlModifier)
+
+        count = v.tab_count()
+        rec = record(bar, ctrl_t)
+        check("真的按 Ctrl+T：多一個分頁，走同一個滑入動畫（衝過頭剛好那麼多），也正常收尾",
+              rec is not None and v.tab_count() == count + 1 and rec["finished"]
+              and deepest(rec) == overshoot and rec["after_shown"] and rec["leftovers"] == 0,
+              f"tabs={v.tab_count()} vs {count + 1}" if rec is None else f"deepest={deepest(rec)}")
+
+        # 中途打斷：滑到一半把分頁關掉、連按兩次「＋」、切主題
+        bar.new_button.click()
+        pump(60)
+        mid_slide = bar._slide is not None
+        v.close_tab_at(v.tab_count() - 1)
+        cut_now = bar._slide is None
+        pump(80)
+        check("滑到一半關掉分頁：動畫立刻收掉，截圖與壓扁層清掉，其餘分頁都看得到",
+              mid_slide and cut_now and not leftovers(bar)
+              and all(b.isVisible() for b in bar._buttons),
+              f"mid={mid_slide} cut={cut_now} leftovers={len(leftovers(bar))}")
+        count = v.tab_count()
+        bar.new_button.click()
+        pump(40)
+        rec = record(bar, bar.new_button.click)
+        check("連按兩次「＋」：第一個動畫收尾、第二個照常跑完，最後兩個新分頁都在、沒有殘留",
+              rec is not None and rec["finished"] and v.tab_count() == count + 2
+              and rec["after_shown"] and rec["leftovers"] == 0 and not rec["retained"],
+              f"tabs={v.tab_count()} vs {count + 2}")
+        theme = v._theme
+        rec = record(bar, bar.new_button.click, mid=(80, v.toggle_theme))
+        check("滑到一半切換主題：動畫照常收尾，沒有殘留",
+              rec is not None and v._theme != theme and rec["finished"]
+              and rec["after_shown"] and rec["leftovers"] == 0)
+        v.toggle_theme()
+        pump(50)
+
+        # 設定開關
+        chip = v.settings_panel.animations_chip
+        initially = chip.isChecked() and bar.animations_enabled
+        chip.click()
+        pump(50)
+        count = v.tab_count()
+        rec = record(bar, bar.new_button.click)
+        pump(50)
+        check("設定面板關掉「介面動畫」：寫進設定；按「＋」照樣多一個分頁，直接出現、是作用中的那個",
+              initially and not v._animations and not bar.animations_enabled
+              and not settings.value(config.KEY_ANIMATIONS, True, type=bool)
+              and rec is None and v.tab_count() == count + 1
+              and v._active == v.tab_count() - 1
+              and bar._buttons[-1].isVisible() and not leftovers(bar),
+              f"initially={initially} key={settings.value(config.KEY_ANIMATIONS)} "
+              f"tabs={v.tab_count()} vs {count + 1}")
+        other = MarkdownViewer()
+        windows.append(other)
+        check("關掉之後新開的視窗也讀到「不做動畫」",
+              not other._animations and not other.tab_bar.animations_enabled)
+        other.close()
+        v.reset_settings()
+        pump(100)
+        check("恢復預設值把介面動畫打開（面板按鈕、分頁列、設定三處一致）",
+              v._animations and bar.animations_enabled and chip.isChecked()
+              and settings.value(config.KEY_ANIMATIONS, False, type=bool))
+        texts = {}
+        for code in ("zh_TW", "en"):
+            with open(os.path.join(PROJECT_ROOT, "languages", f"{code}.json"),
+                      encoding="utf-8") as handle:
+                data = json.load(handle)
+            texts[code] = [data.get(k, "") for k in
+                           ("settings.animations", "settings.animations.chip",
+                            "settings.animations.hint")]
+        check("兩種語言都有「動畫」那列的名稱、按鈕文字與說明",
+              all(all(texts[c]) for c in texts), str(texts))
+
+        # 分頁多到要捲動
+        v.set_animations(False)
+        scroll = bar._scroll.horizontalScrollBar()
+        # 固定次數上限，不用分頁數當條件：「＋」要是壞到不加分頁，條件永遠不成立會卡死
+        for _ in range(40):
+            if scroll.maximum() > 0:
+                break
+            bar.new_button.click()
+            pump(30)
+        v.set_animations(True)
+        rec = record(bar, bar.new_button.click)
+        check("分頁滿出來：整列先捲到最右，新分頁從「＋」底下滑出剛好自己一個寬度",
+              rec is not None and rec["scroll_max"] > 0 and rec["scroll"] == rec["scroll_max"]
+              and rec["start"] == rec["edge"] and rec["start"] - rec["slot"] == rec["width"],
+              "沒有開始滑入" if rec is None else
+              f"scroll={rec['scroll']}/{rec['scroll_max']} dist={rec['start'] - rec['slot']} "
+              f"w={rec['width']}")
+        if rec is not None:
+            check("滿出來時只擠看得到的分頁：壓扁層從畫面左緣起算，捲到畫面外的不算",
+                  rec["overlay_x"] is not None
+                  and rec["vis_left"] <= rec["overlay_x"] <= rec["vis_left"] + overshoot
+                  and all(r.left() >= rec["vis_left"] for r in rec["slices"])
+                  and max(gaps(rec), default=1) == 0,
+                  f"overlay_x={rec['overlay_x']} vis_left={rec['vis_left']} "
+                  f"gaps={max(gaps(rec), default=None)}")
+            check(f"滿出來時一樣衝過頭剛好 {overshoot:g}px、壓扁量也剛好那麼多，新分頁不會蓋上前一個",
+                  deepest(rec) == overshoot and max(f["sq"] for f in rec["frames"]) == overshoot
+                  and adjacent(rec),
+                  f"deepest={deepest(rec)} max_sq={max(f['sq'] for f in rec['frames'])}")
+            check("滿出來時滑動途中整列也不動（捲動位置、分頁條寬度、左邊分頁、壓扁層）",
+                  not steady(rec), f"變動的項目：{steady(rec)}")
+            last = bar._buttons[-1]
+            check("滿出來時結束後新分頁完整露出，右緣貼齊「＋」",
+                  rec["after_shown"]
+                  and last.x() + last.width() - scroll.value() == bar._scroll.viewport().width(),
+                  f"right={last.x() + last.width() - scroll.value()} "
+                  f"viewport={bar._scroll.viewport().width()}")
+        bar.new_button.click()
+        pump(40)
+        rec = record(bar, ctrl_t)
+        check("滿出來時前一個還在滑就按 Ctrl+T：照樣捲到最右、滑出一個寬度、沒有縫、沒有殘留",
+              rec is not None and rec["scroll"] == rec["scroll_max"]
+              and rec["start"] - rec["slot"] == rec["width"]
+              and max(gaps(rec), default=1) == 0 and rec["leftovers"] == 0 and rec["after_shown"])
+
+        # 最左邊只露出一截的分頁：窄到不超過過衝量就不算（份額比它還寬會留縫），
+        # 寬一點的照算、只算露出來的那截
+        chrome = v.width() - bar._scroll.viewport().width()
+        slivers = {}
+        for sliver in (1, 13, 40):
+            v.resize(chrome + tab_w * 5 + sliver, 500)
+            pump(200)
+            slivers[sliver] = record(bar, bar.new_button.click)
+        rec = slivers[1]
+        check("最左邊只露出 1px 的分頁不算進壓扁範圍，壓扁層每一幀仍貼著截圖",
+              rec is not None and rec["sliver"] == 1
+              and rec["slices"] and rec["slices"][0].x() > rec["vis_left"]
+              and max(gaps(rec), default=1) == 0,
+              "沒有開始滑入" if rec is None else
+              f"sliver={rec['sliver']} first={rec['slices'][0].x() if rec['slices'] else None} "
+              f"vis_left={rec['vis_left']}")
+        ok = all(slivers[s] is not None and slivers[s]["sliver"] == s
+                 and slivers[s]["slices"]
+                 and slivers[s]["slices"][0].x() == slivers[s]["vis_left"]
+                 and slivers[s]["slices"][0].width() == s
+                 and max(gaps(slivers[s]), default=1) == 0 for s in (13, 40))
+        check("露出 13px、40px 的分頁照算進壓扁範圍，只算露出來的那截（從畫面左緣起）",
+              ok, str({s: (r["sliver"], (r["slices"][0].x(), r["slices"][0].width()) if r["slices"]
+                           else None, r["vis_left"]) if r else None
+                       for s, r in slivers.items() if s != 1}))
+
+        # 滑到一半改視窗寬度（加寬）：終點是滑動開始時算的，結束時換回真分頁就對了
+        rec = record(bar, bar.new_button.click,
+                     mid=(120, lambda: (v.resize(v.width() + 120, 500), pump(80))))
+        last = bar._buttons[-1]
+        check("滑到一半把視窗拉寬：動畫照常收尾、沒有殘留，新分頁最後完整露出、貼齊「＋」",
+              rec is not None and rec["finished"] and rec["leftovers"] == 0 and rec["after_shown"]
+              and last.x() + last.width() - scroll.value() == bar._scroll.viewport().width())
+
+        # 左邊沒有分頁可擠：不過衝、沒有壓扁層（分頁列單獨拿出來，才做得出「只有一個分頁」）
+        lone = TabBar()
+        lone.resize(600, config.TAB_HEIGHT + 1)
+        lone.set_tabs([("lone.md", None)], 0)
+        lone.show()
+        pump(80)
+        rec = record(lone, lone.slide_in_last_tab)
+        check("左邊沒有分頁時：照樣滑入，但不過衝、沒有壓扁層，收尾乾淨",
+              rec is not None and rec["overlay_x"] is None and not rec["slices"]
+              and min(f["x"] for f in rec["frames"]) >= rec["slot"]
+              and rec["finished"] and rec["leftovers"] == 0 and rec["after_shown"],
+              "沒有開始滑入" if rec is None else
+              f"overlay={rec['overlay_x']} min={min(f['x'] for f in rec['frames'])} slot={rec['slot']}")
+        lone.close()
+        lone.deleteLater()
+
+        # 視窗顯示之前就建好整列（還原上次分頁、拆出新視窗都是這條路）
+        hidden = MarkdownViewer()
+        windows.append(hidden)
+        hidden.resize(1040, 500)
+        for _ in range(14):
+            hidden.new_tab()
+        quiet = hidden.tab_bar._slide is None and not leftovers(hidden.tab_bar)
+        hidden.show()
+        pump(300)
+        hs = hidden.tab_bar._scroll.horizontalScrollBar()
+        check("視窗顯示前就建好的一整列：建的時候不做動畫，顯示出來後捲到作用中的分頁（最後一個）",
+              quiet and hidden._active == hidden.tab_count() - 1 and hs.maximum() > 0
+              and hs.value() == hs.maximum(),
+              f"quiet={quiet} scroll={hs.value()}/{hs.maximum()}")
+        middle = MarkdownViewer()
+        windows.append(middle)
+        middle.resize(1040, 500)
+        for _ in range(14):
+            middle.new_tab()
+        middle.activate_tab(5)
+        middle.show()
+        pump(300)
+        ms_bar = middle.tab_bar
+        mscroll = ms_bar._scroll.horizontalScrollBar()
+        target = ms_bar._buttons[5]
+        inside = (target.x() - mscroll.value() >= 0
+                  and target.x() + target.width() - mscroll.value() <= ms_bar._scroll.viewport().width())
+        check("作用中的分頁在中間時：顯示出來後捲到它（完整露出），而不是一律捲到最右",
+              middle._active == 5 and inside and mscroll.value() != mscroll.maximum(),
+              f"x={target.x()} scroll={mscroll.value()}/{mscroll.maximum()}")
+
+        # 滑到一半關掉整個視窗：步進與收尾都是 slot，碰到已刪除的元件就是例外
+        errors_before = len(slot_errors)
+        doomed = MarkdownViewer(SAMPLE)
+        doomed.resize(800, 400)
+        doomed.show()
+        pump(200)
+        doomed.tab_bar.new_button.click()
+        pump(60)
+        sliding = doomed.tab_bar._slide is not None
+        doomed.close()
+        doomed.deleteLater()
+        pump(500)
+        check("滑到一半關掉整個視窗：不丟例外、不崩潰",
+              sliding and len(slot_errors) == errors_before,
+              f"sliding={sliding} errors={slot_errors[errors_before:][:3]}")
+    finally:
+        for w in windows:
+            try:
+                w.close()
+            except RuntimeError:
+                pass
+        pump(200)
+        settings.remove(config.KEY_ANIMATIONS)
+        sys.excepthook = real_hook
+    check("整個區塊沒有任何 slot 裡的例外（PyQt6 預設會直接中止行程）",
+          not slot_errors, str(slot_errors[:3]))
+
+
 SECTIONS = [
     ("渲染與閱讀", section_rendering),
     ("渲染快取", section_render_cache),
@@ -6954,6 +7497,7 @@ SECTIONS = [
     ("關閉穩定度", section_teardown),
     ("錄影擷取排除", section_capture_exclusion),
     ("分頁快速鍵", section_tab_shortcuts),
+    ("新分頁動畫", section_tab_animation),
     ("檔案監看", section_watch),
     ("可攜版", section_portable),
     ("安裝檔", section_installer),

@@ -110,6 +110,10 @@ class _SqueezeOverlay(QWidget):
     透明底，不鋪的話底下真的分頁會從透明處透出來），之後每幀把每個分頁的
     那一片各自水平壓縮：衝過頭的像素平均分給每一個分頁。壓縮後空出來的
     右端正好被新分頁的截圖蓋住，所以不必另外補色。
+
+    slices 是分頁條座標、由左到右相連的矩形；第一片的左緣就是壓扁時固定
+    不動的那條邊。分頁多到要捲動時，呼叫端只傳畫面上看得到的部分（最左邊
+    那個只露出一截的分頁，傳的是露出來的那截），畫面左緣因此不會跟著動。
     """
 
     def __init__(self, strip: QWidget, slices: list[QRect], colour: str) -> None:
@@ -117,7 +121,9 @@ class _SqueezeOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._slices = slices
         self._squeeze = 0.0
-        area = QRect(0, 0, slices[-1].right() + 1, strip.height())
+        left = slices[0].x()
+        area = QRect(left, 0, slices[-1].right() + 1 - left, strip.height())
+        self._left = left
         grabbed = strip.grab(area)
         self._dpr = grabbed.devicePixelRatio()
         self._pixmap = QPixmap(grabbed.size())
@@ -139,11 +145,12 @@ class _SqueezeOverlay(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         share = self._squeeze / len(self._slices)
-        x = float(self._slices[0].x())
+        # 畫在覆蓋層自己的座標裡：覆蓋層的左緣就是第一片的左緣，截圖也是從那裡拍起
+        x = 0.0
         for rect in self._slices:
             width = max(1.0, rect.width() - share)
             source = QRectF(
-                rect.x() * self._dpr, rect.y() * self._dpr,
+                (rect.x() - self._left) * self._dpr, rect.y() * self._dpr,
                 rect.width() * self._dpr, rect.height() * self._dpr,
             )
             painter.drawPixmap(
@@ -570,6 +577,8 @@ class TabBar(QFrame):
         self._slide: (
             tuple[QVariantAnimation, QLabel, _SqueezeOverlay | None, TabButton] | None
         ) = None
+        # 最近一次 set_tabs 的作用中索引；showEvent 要用它補捲（見 showEvent）
+        self._active_index = -1
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -637,12 +646,48 @@ class TabBar(QFrame):
                 self._connect_button(button)
                 self._row.insertWidget(index, button)
                 self._buttons.append(button)
+            self._settle_strip()
 
         # 永遠顯示（比照瀏覽器）。原本單分頁時隱藏，但那樣「單開一個 .md」
         # 就沒有分頁可以抓，永遠拖不去別的視窗合併。
         self.setVisible(len(entries) > 0)
+        self._active_index = active
         if 0 <= active < len(self._buttons):
             self._scroll.ensureWidgetVisible(self._buttons[active], 40, 0)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        """分頁列第一次真的顯示出來時，補捲到作用中的分頁。
+
+        還原上次分頁、拆出新視窗這些路徑，set_tabs 是在視窗 show 之前跑的：
+        那時對隱藏的分頁條 resize 只會記一筆「待送的 Resize」，捲動區收不到、
+        捲軸範圍停在 0，set_tabs 結尾那次 ensureWidgetVisible 等於沒捲。
+        到這裡子元件的待送 Resize 都已經送出，捲軸範圍與視窗寬度才是真的。
+
+        Qt 虛擬函式：裡面拋例外會直接中止行程，所以只做有索引守衛的那一步。
+        """
+        super().showEvent(event)
+        index = self._active_index
+        if 0 <= index < len(self._buttons):
+            self._scroll.ensureWidgetVisible(self._buttons[index], 40, 0)
+
+    def _settle_strip(self) -> None:
+        """整列重建後，當場把版面與分頁條寬度算到位。
+
+        不做的話，下面的 ensureWidgetVisible 看到的是舊幾何：剛 insertWidget
+        的按鈕要等下一個事件回合才會 show，版面把它們當空項目跳過；分頁條
+        也要等捲動區處理 LayoutRequest 才會變寬。分頁多到要捲動時，捲軸
+        範圍還是 0，於是不會捲到新分頁，它有一截被切在「＋」底下。
+        按鈕都是剛建的，現在 show 和下一回合 show 是同一件事。
+        """
+        for button in self._buttons:
+            button.show()
+        self._row.activate()
+        needed = self._row.minimumSize().width()
+        width = max(self._scroll.viewport().width(), needed)
+        if width != self._strip.width():
+            # 捲動區靠分頁條的 Resize 事件更新捲軸範圍。分頁列看得到時 resize
+            # 當場就送出那個事件；還沒顯示時事件要等 show 才送，由 showEvent 補捲
+            self._strip.resize(width, self._strip.height())
 
     # -- 新分頁滑入動畫 -------------------------------------------------------
     def slide_in_last_tab(self) -> None:
@@ -656,6 +701,10 @@ class TabBar(QFrame):
         分頁捲動區的右緣——「＋」就緊貼在那條邊外面，捲動區會把超出的部分
         裁掉，看起來就是從「＋」底下鑽出來。位置由 slide_offset 逐幀算；
         衝過頭的那段，左邊的分頁由 _SqueezeOverlay 畫成被壓扁的樣子。
+
+        分頁多到要捲動時：set_tabs 已經把整列捲到最右（整列瞬間往左跳，空出
+        「＋」左邊那一格），這裡照常從「＋」底下滑出，距離就是新分頁自己的
+        寬度；只擠畫面上看得到的分頁（使用者指定），畫面左緣不動。
         """
         self._finish_slide_in()
         if (not self.animations_enabled or config.TAB_SLIDE_IN_MS <= 0
@@ -681,15 +730,31 @@ class TabBar(QFrame):
             self._restore_slid_button(button)
             return
 
-        # 左邊沒有分頁就沒有東西可擠，也就不過衝（衝過頭只會被捲動區左緣裁掉）
-        others = self._buttons[:-1]
+        # 要擠的是畫面上看得到的左邊分頁：捲到畫面外的不算，最左邊只露出
+        # 一截的那個只算露出來的那截。左邊一個都看不到就沒有東西可擠，
+        # 也就不過衝（衝過頭只會被捲動區左緣裁掉）。
+        #
+        # 露出的那截窄到不超過過衝量時乾脆不算：它分到的份額（過衝量／片數）
+        # 可能比它自己還寬，壓不下去的差額就會在新分頁左邊留一條縫，底下沒被
+        # 壓扁的真分頁從縫裡透出來。那一小截照舊由真按鈕畫，它在壓扁層固定
+        # 不動的左緣外面，畫面左緣一樣不會動。剩下的每一片至少比過衝量寬，
+        # 份額又不超過過衝量，所以每片都壓得下去，總量剛好等於過衝量。
+        visible_left = self._strip.mapFrom(viewport, QPoint(0, 0)).x()
+        slices = []
+        for other in self._buttons[:-1]:
+            rect = other.geometry()
+            if rect.right() < visible_left:
+                continue
+            if rect.left() < visible_left:
+                rect.setLeft(visible_left)
+                if rect.width() <= config.TAB_SLIDE_OVERSHOOT:
+                    continue
+            slices.append(rect)
         squeeze = None
         overshoot = 0.0
-        if others:
+        if slices:
             squeeze = _SqueezeOverlay(
-                self._strip,
-                [other.geometry() for other in others],
-                styles.palette(self._theme)["surface"],
+                self._strip, slices, styles.palette(self._theme)["surface"],
             )
             overshoot = float(config.TAB_SLIDE_OVERSHOOT)
 
@@ -707,8 +772,13 @@ class TabBar(QFrame):
         duration = config.TAB_SLIDE_IN_MS / 1000.0
 
         def step(progress) -> None:
-            offset = slide_offset(progress * duration, distance, duration, overshoot)
-            snapshot.move(round(end.x() + offset), end.y())
+            # 先取整一次，兩邊用同一個值：截圖只能放在整數像素上，壓扁層的右緣
+            # 若用小數，在 125%／150% 縮放下兩者會差半個像素，中間露出一條
+            # 真分頁的細線
+            offset = round(
+                slide_offset(progress * duration, distance, duration, overshoot)
+            )
+            snapshot.move(end.x() + offset, end.y())
             if squeeze is not None:
                 squeeze.set_squeeze(-offset)
 
