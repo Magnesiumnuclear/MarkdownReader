@@ -1,9 +1,9 @@
-更新時間：2026-10-07 15:31（一週用量已達 91%，約 1.5 天後重置；新 session 先別開大型 workflow）
+更新時間：2026-10-07 17:40（一週用量在 15:31 時已達 91%，約 1.5 天後重置；新 session 先別開大型 workflow）
 
 # 交接筆記：feature/ui-animations 分支
 
 ## 目前任務
-在 `feature/ui-animations` 分支替 Markdown 閱讀器（PyQt6）加介面動畫。已完成「新分頁滑入動畫」與「分頁列改成無捲軸、滾輪左右捲」，全部已 commit（最新 `dc059d0`），工作目錄乾淨。沒有進行中的工作，等使用者指定下一個動畫或調整。
+在 `feature/ui-animations` 分支替 Markdown 閱讀器（PyQt6）加介面動畫。已完成「新分頁滑入動畫」與「分頁列改成無捲軸、滾輪左右捲」，這兩項已 commit（`dc059d0`）。之後又做了「分頁列平滑捲動＋兩端漸層」，**還沒 commit**（使用者自己看 diff 再 commit）；測試與突變都全過，分支版 exe 已重建並啟動給使用者試用，等使用者回饋。
 
 ## 已完成
 - 新分頁滑入動畫（按「＋」或 Ctrl+T；開檔產生的分頁不做）：新分頁從「＋」底下靜止起步，彈簧＋阻尼（PD）衝過槽位 12px 一次，再以臨界阻尼回正、不二次越過，總長 300ms。
@@ -12,33 +12,36 @@
   - 設定面板「外觀 → 動畫 → 介面動畫」可關（`KEY_ANIMATIONS = view/animations`，預設開；恢復預設值會打開）。
 - 分頁列不顯示捲軸，滾輪左右捲：往下滾往右、往上往左，一格＝`TAB_MIN_WIDTH`（92px）；觸控板／左右撥照實際量。修掉了舊的 6px 直向捲動（分頁上下動、作用中分頁頂端藍線被切 2px）。
 - 修了既有問題：整列重建後 `ensureWidgetVisible` 用到舊幾何、滿出來時不捲到新分頁（`_settle_strip`）；視窗顯示前建好的整列（還原分頁、拆出新視窗）顯示後不捲到作用中分頁（`TabBar.showEvent` 補捲）。
-- 測試：`tools/smoke_test.py` 新增「新分頁動畫」（43 項）、「分頁列捲動」（7 項）兩區塊；全套 offscreen 700/700 通過（`--onscreen` 全開 712 項）。
-- 突變驗證工具 `tools/mutate_tab_animation.py`：48 個突變（動畫 41、捲動 7）全部抓到，兩區塊基準通過。
-- 文件已更新：README 功能表、`docs/04`（分頁列沒有捲軸一節）、`docs/08`（測試與突變工具）、`專案架構路徑.md`（行數、行號、QSettings 鍵表、§8.7 流程；經獨立驗證員核對 150 項無誤）。
+- 【未 commit】分頁列平滑捲動＋兩端漸層（解決「分頁滿出來時看不出滾輪往哪邊捲、不知道哪一側還有分頁」）：
+  - A 平滑捲動：滾輪一格、切到畫面外的分頁（點分頁、Ctrl+Tab）都用 `TAB_SCROLL_MS = 150` 的 OutCubic 滑過去。連續滾輪從「正在滑向的終點」往後加；終點夾在捲動範圍內，捲到底多滾不累積。觸控板（pixelDelta）照舊直接捲。整列重建、`showEvent` 照舊瞬間到位，並先停掉正在滑的捲動。受「介面動畫」開關控制。切分頁的判斷和 `ensureWidgetVisible(…, 40, 0)` 一樣（`_reveal`）。
+  - B 兩端漸層 `_EdgeFade`：哪一側還有分頁，那一端就畫 `TAB_EDGE_FADE = 24` px、從分頁列底色（`surface`）淡到透明的漸層，濃度＝離盡頭的距離／24。掛在可視區上，滑鼠穿透。**不受**動畫開關控制（使用者決定）。
+  - Qt 的坑：動畫停在半路時改起點／終點，`QVariantAnimation` 會用舊的時間點再發一次 valueChanged，把捲軸拉偏。所以 `_scroll_step` 在動畫停著時不理會。
+  - 設定面板動畫說明（`settings.animations.hint`）兩種語言都改成也提到分頁列捲動。
+- 測試：`tools/smoke_test.py` 有「新分頁動畫」（43）、「分頁列捲動」（7）、「分頁列滑動與漸層」（23，新）三個分頁列區塊；全套 offscreen 723/723 通過（`--onscreen` 全開 735 項）。新區塊原本叫「分頁列捲動提示」，但 `--only` 是子字串比對，會連帶跑到「分頁列捲動」，整套被跑兩次，所以改名。**以後取區塊名稱不要讓一個名字包含另一個。**
+- 突變驗證工具已改名為 `tools/mutate_tab_bar.py`（舊名 `mutate_tab_animation.py`，是用一般 mv 搬的，git 會看到刪除＋未追蹤）：70 個突變（動畫 41、捲動 7、滑動與漸層 22）全部抓到，三個區塊基準都通過。等價突變刻意不列：漸層濃度 0 時照樣 setVisible(True)。
+- 文件已更新：README 功能表、`docs/04`（新增「看得出往哪邊捲：平滑捲動＋兩端漸層」一節）、`docs/08`（測試數、突變工具）、`專案架構路徑.md`（行數、行號、新增 §8.8 分頁列捲動流程、§10／§11 表格）。
 
 ## 未完成
-- 無進行中項目。
-- 待使用者決定（已提出、未答覆）：
-  - `tools/mutate_tab_animation.py` 現在也涵蓋「分頁列捲動」，檔名偏窄，是否改名。
-  - 最初的動畫工作量評估中 A／B 級的其餘動畫（設定面板／搜尋列滑入淡入、按鈕 hover 漸變、分頁關閉／重排動畫、切主題淡出）都還沒做。
-- 已知小議題（沒改）：`app/tab_bar.py` 模組開頭說明寫「本模組不呼叫 setStyleSheet」，但 `DragGhost` 有兩次呼叫（第 209、255 行，原本就如此）。
+- 等使用者試用分支版 exe 後回饋平滑捲動與漸層的手感（時間、漸層寬度、顏色）。
+- 最初動畫工作量評估中 A／B 級的其餘動畫都還沒做：設定面板／搜尋列滑入淡入、按鈕 hover 漸變、分頁關閉／重排動畫、切主題淡出。
+- 已知小議題（沒改）：`app/tab_bar.py` 模組開頭說明寫「本模組不呼叫 setStyleSheet」，但 `DragGhost` 有兩次呼叫（現在是第 252、298 行，原本就如此）。
 
 ## 下一步
-1. 問使用者要做哪一項新動畫，或要不要改突變工具的檔名。
+1. 依使用者試用的回饋調整；之後再問要做哪一項新動畫。
 2. 每次改 `app/` 後：
-   - 跑全套測試：`cd /d D:\software\Customize-Open-File\md && set PYTHONIOENCODING=utf-8 && py -3.13 tools/smoke_test.py`
-   - 動到動畫或分頁列捲動時跑突變：`py -3.13 tools/mutate_tab_animation.py`（`--list` 看清單；原字串對不上會印 PATCHERR，要更新清單）
-   - 重建分支版 exe 並幫使用者啟動（見「注意事項」）。
+   - 跑全套測試：`cd /d D:\software\Customize-Open-File\md && set PYTHONIOENCODING=utf-8 && py -3.13 -u tools/smoke_test.py`（輸出導到檔案時要加 `-u`，否則會緩衝到跑完才看得到）
+   - 動到分頁列（動畫、捲動、漸層）時跑突變：`py -3.13 tools/mutate_tab_bar.py`（`--list` 看清單；原字串對不上會印 PATCHERR，要更新清單）
+   - 重建分支版 exe 並幫使用者啟動（見「注意事項」，**記得補回 `portable.txt`**）。
 
 ## 關鍵檔案路徑
-- `D:\software\Customize-Open-File\md\app\tab_bar.py`：`slide_offset()`（運動曲線）、`_SqueezeOverlay`（壓扁層）、`TabBar.set_tabs` / `_settle_strip` / `showEvent` / `eventFilter` / `_wheel_scroll` / `slide_in_last_tab` / `_finish_slide_in`
-- `D:\software\Customize-Open-File\md\app\config.py`：`TAB_SLIDE_IN_MS = 300`、`TAB_SLIDE_OVERSHOOT = 12`、`KEY_ANIMATIONS`、`DEFAULT_ANIMATIONS`
+- `D:\software\Customize-Open-File\md\app\tab_bar.py`：`slide_offset()`（運動曲線）、`_SqueezeOverlay`（壓扁層）、`_EdgeFade`（兩端漸層）、`TabBar.set_tabs` / `_settle_strip` / `showEvent` / `eventFilter` / `_wheel_scroll` / `_scroll_to` / `_scroll_step` / `_stop_scroll` / `_reveal` / `_update_fades` / `slide_in_last_tab` / `_finish_slide_in`
+- `D:\software\Customize-Open-File\md\app\config.py`：`TAB_SLIDE_IN_MS = 300`、`TAB_SLIDE_OVERSHOOT = 12`、`TAB_SCROLL_MS = 150`、`TAB_EDGE_FADE = 24`、`KEY_ANIMATIONS`、`DEFAULT_ANIMATIONS`
 - `D:\software\Customize-Open-File\md\app\viewer.py`：`new_tab()`（呼叫 `slide_in_last_tab`）、`set_animations()`、`reset_settings()`
 - `D:\software\Customize-Open-File\md\app\settings_panel.py`：`_build_animations_row`、`animationsChanged`
 - `D:\software\Customize-Open-File\md\app\styles.py`：已移除 `#tabScroll` 捲軸樣式
 - `D:\software\Customize-Open-File\md\languages\zh_TW.json`、`en.json`：`settings.animations*` 三個鍵
-- `D:\software\Customize-Open-File\md\tools\smoke_test.py`：`section_tab_animation`、`section_tab_scroll`
-- `D:\software\Customize-Open-File\md\tools\mutate_tab_animation.py`
+- `D:\software\Customize-Open-File\md\tools\smoke_test.py`：`section_tab_animation`、`section_tab_scroll`、`section_tab_scroll_hints`（區塊名「分頁列滑動與漸層」）
+- `D:\software\Customize-Open-File\md\tools\mutate_tab_bar.py`
 - `D:\software\Customize-Open-File\md\docs\04-分頁與多視窗.md`、`docs\08-測試與基準.md`、`專案架構路徑.md`、`README.md`
 - 分支版 exe：`D:\software\Customize-Open-File\md\dist\feature-ui-animations\MarkdownReader-onedir\MarkdownReader.exe`（旁邊有 `portable.txt`，設定存在旁邊的 `data\`）
 - 正式版（不可動）：`D:\software\Customize-Open-File\md\dist\MarkdownReader-onedir\`（.md 關聯指向其中的 `MarkdownOpen.exe`）
@@ -51,7 +54,13 @@
   py -3.13 -m PyInstaller --noconfirm --distpath "dist\feature-ui-animations" --workpath "build\feature-ui-animations" build.spec
   set MDREADER_ONEDIR=
   ```
-  建完確認 `dist\feature-ui-animations\MarkdownReader-onedir\portable.txt` 還在，然後用獨立管道名稱啟動，避免轉交給正式版：
+  **PyInstaller `--noconfirm` 會把整個 `dist\feature-ui-animations\MarkdownReader-onedir\` 清空**，`portable.txt` 和旁邊的 `data\`（分支版自己的設定）都會一起被刪掉（2026-10-07 實際發生過，設定回到預設值）。所以：
+  - 重建前，如果 `data\` 裡有要留的設定，先複製到別處，建完再放回去。
+  - 建完一定要補回 `portable.txt`（程式只看檔案在不在，內容隨意）。沒有它的話，分支版會變成一般模式，設定寫進登錄檔，跟正式版共用同一份設定：
+    ```
+    echo 分支版可攜標記> "D:\software\Customize-Open-File\md\dist\feature-ui-animations\MarkdownReader-onedir\portable.txt"
+    ```
+  然後用獨立管道名稱啟動，避免轉交給正式版：
   ```
   set MDREADER_PIPE_NAME=MarkdownReader.SingleInstance.ui-animations
   start "" "D:\software\Customize-Open-File\md\dist\feature-ui-animations\MarkdownReader-onedir\MarkdownReader.exe" "D:\software\Customize-Open-File\md\sample.md"
