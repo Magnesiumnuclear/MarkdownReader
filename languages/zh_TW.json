@@ -80,7 +80,7 @@
   "settings.width.unlimited": "不限",
   "settings.animations": "動畫",
   "settings.animations.chip": "介面動畫",
-  "settings.animations.hint": "開新分頁時，分頁從「＋」底下滑出。關掉就直接出現。",
+  "settings.animations.hint": "開新分頁時，分頁從「＋」底下滑出；分頁列捲動時用滑的。關掉就直接出現、直接跳到位。",
 
   "settings.watch": "檔案監看",
   "settings.watch.chip": "自動重載",

@@ -7602,6 +7602,358 @@ def section_tab_scroll(args) -> None:
         settings.remove(config.KEY_ANIMATIONS)
 
 
+# ===========================================================================
+# 區塊：分頁列滑動與漸層
+# ===========================================================================
+def section_tab_scroll_hints(args) -> None:
+    """分頁滿出來時看得出捲動方向：平滑捲動＋兩端漸層。
+
+    瞬間跳一格的話整排分頁直接換位置，看不出往哪邊動；沒有捲軸也看不出哪一側
+    還藏著分頁。所以滾輪一格、切到畫面外的分頁都改成 TAB_SCROLL_MS 先快後慢地
+    滑過去（受「介面動畫」開關控制），兩端各一條 TAB_EDGE_FADE 寬、從分頁列底色
+    淡到透明的漸層，哪一側還有分頁就畫在哪一側（不受開關控制）。
+
+    幾何那幾條和「新分頁動畫」一樣先把動畫暫停、用 setCurrentTime 逐毫秒撥；
+    slot 例外也一樣整段攔下來，最後一條講清楚。
+    """
+    from PyQt6.QtCore import QAbstractAnimation, QEventLoop, QPoint, QPointF, Qt, QTimer
+    from PyQt6.QtGui import QColor, QWheelEvent
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication
+
+    from app import styles
+    from app.tab_bar import TabButton, _EdgeFade
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    slot_errors: list[str] = []
+    real_hook = sys.excepthook
+    sys.excepthook = lambda kind, value, tb: slot_errors.append(f"{kind.__name__}: {value}")
+
+    step = config.TAB_MIN_WIDTH
+    dur = config.TAB_SCROLL_MS
+    fade = config.TAB_EDGE_FADE
+    settle = dur + 200
+
+    def wheel(viewport, angle=(0, 0), pixels=(0, 0)):
+        """送一個滾輪事件到分頁列可視區（不等事件迴圈，呼叫端自己決定要不要等）。"""
+        pos = QPointF(viewport.width() / 2, viewport.height() / 2)
+        event = QWheelEvent(pos, QPointF(viewport.mapToGlobal(pos.toPoint())),
+                            QPoint(*pixels), QPoint(*angle), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(viewport, event)
+
+    def colour_gap(a: QColor, b: QColor) -> int:
+        return max(abs(a.red() - b.red()), abs(a.green() - b.green()), abs(a.blue() - b.blue()))
+
+    settings = _settings_handle()
+    v = MarkdownViewer(SAMPLE)
+    try:
+        v.resize(1040, 500)
+        v.show()
+        pump(300)
+        bar = v.tab_bar
+        sa = bar._scroll
+        hs = sa.horizontalScrollBar()
+        viewport = sa.viewport()
+        anim = bar._scroll_anim
+        left, right = bar._fade_left, bar._fade_right
+        running = lambda: anim.state() == QAbstractAnimation.State.Running  # noqa: E731
+
+        check("分頁放得下時：兩端都沒有漸層",
+              hs.maximum() == 0 and not left.isVisible() and not right.isVisible(),
+              f"max={hs.maximum()} left={left.isVisible()} right={right.isVisible()}")
+
+        # 加分頁時先關動畫（不等每次滑入），捲動範圍至少六格，量連續滾動才不會撞到盡頭
+        v.set_animations(False)
+        for _ in range(80):
+            if hs.maximum() >= 6 * step:
+                break
+            bar.new_button.click()
+            pump(10)
+        pump(100)
+        v.set_animations(True)
+
+        # --- A. 平滑捲動 ----------------------------------------------------
+        bar._stop_scroll()
+        hs.setValue(hs.maximum() // 2)
+        start = hs.value()
+        wheel(viewport, angle=(0, -120))
+        right_after = hs.value()
+        anim.pause()
+        samples = []
+        for ms in range(dur + 1):
+            anim.setCurrentTime(ms)
+            samples.append(hs.value())
+        half = samples[dur // 2] - start
+        check(f"平滑捲動：滾輪一格不是瞬間到位，{dur}ms 滑到剛好一格（{step}px）",
+              anim.duration() == dur and right_after < start + step
+              and samples[-1] == start + step,
+              f"duration={anim.duration()} 當下={right_after - start} 結束={samples[-1] - start}")
+        check("平滑捲動：一路往同一個方向走（不倒退），而且先快後慢（一半時間已走過八成）",
+              all(b >= a for a, b in zip(samples, samples[1:])) and half >= 0.8 * step
+              and samples[dur // 4] - start < step,
+              f"一半時間={half}px 四分之一={samples[dur // 4] - start}px")
+        anim.resume()
+        pump(settle)
+        check("平滑捲動：照真實時間跑完會停在終點，不留著動畫",
+              hs.value() == start + step and not running() and bar._scroll_target is None,
+              f"H={hs.value() - start} running={running()} target={bar._scroll_target}")
+
+        # 起點拉回左邊：往右三格不能撞到盡頭（撞到會被夾住，量不出「剛好三格」）
+        bar._stop_scroll()
+        hs.setValue(step // 2)
+        start = hs.value()
+        trail = []
+        hs.valueChanged.connect(trail.append)
+        wheel(viewport, angle=(0, -120))
+        pump(40)
+        wheel(viewport, angle=(0, -120))
+        wheel(viewport, angle=(0, -120))
+        pump(settle)
+        hs.valueChanged.disconnect(trail.append)
+        backwards = [(a, b) for a, b in zip([start] + trail, trail) if b <= a]
+        check("連續滾三格：滑到一半再滾會接著走，最後剛好三格，途中不倒退",
+              hs.value() == start + 3 * step and not backwards,
+              f"moved={hs.value() - start} 倒退={backwards[:3]}")
+
+        bar._stop_scroll()
+        hs.setValue(hs.maximum() // 2)
+        start = hs.value()
+        wheel(viewport, angle=(0, -120))
+        pump(30)
+        wheel(viewport, angle=(0, 120))
+        pump(settle)
+        check("往下滾一格、還在滑時往上滾一格：回到原位",
+              hs.value() == start, f"moved={hs.value() - start}")
+
+        bar._stop_scroll()
+        hs.setValue(hs.maximum() - step // 2)
+        # 連滾三格撞到最右，還在滑的時候就往回滾：要等滑完才回滾的話，終點早就
+        # 被捲軸自己夾回最右，看不出有沒有累積
+        for _ in range(3):
+            wheel(viewport, angle=(0, -120))
+        wheel(viewport, angle=(0, 120))
+        target_back = bar._scroll_target
+        pump(settle)
+        check("捲到底後多滾的格數不累積：連滾三格撞到最右、還在滑時往回滾一格，就從最右往回一格",
+              target_back == hs.maximum() - step and hs.value() == hs.maximum() - step,
+              f"回滾目標={target_back} H={hs.value()} 最右={hs.maximum()}")
+
+        bar._stop_scroll()
+        hs.setValue(hs.maximum() // 2)
+        wheel(viewport, angle=(0, -120))
+        was_running = running()
+        start = hs.value()
+        wheel(viewport, angle=(0, 0), pixels=(0, -30))
+        check("觸控板（帶像素量）照實際量當場捲，正在滑的滾輪動畫停掉、不再搶位置",
+              was_running and not running() and hs.value() == start + 30
+              and bar._scroll_target is None,
+              f"was_running={was_running} running={running()} moved={hs.value() - start}")
+        start = hs.value()
+        pump(settle)
+        check("觸控板捲完：位置沒有被留下的動畫拉走", hs.value() == start,
+              f"drift={hs.value() - start}")
+
+        v.set_animations(False)
+        start = hs.value()
+        wheel(viewport, angle=(0, -120))
+        check("關掉「介面動畫」：滾輪一格瞬間到位，不跑動畫",
+              hs.value() == start + step and not running(),
+              f"moved={hs.value() - start} running={running()}")
+        v.set_animations(True)
+
+        bar._stop_scroll()
+        hs.setValue(0)
+        wheel(viewport, angle=(0, -120))
+        pump(30)
+        sliding_scroll = running()
+        bar.new_button.click()
+        pump(20)
+        stopped = not running()
+        pump(config.TAB_SLIDE_IN_MS + settle)
+        check("滾輪還在滑時按「＋」：捲動動畫先停，整列照樣捲到最右，之後不被拉回",
+              sliding_scroll and stopped and hs.value() == hs.maximum()
+              and bar._slide is None,
+              f"sliding={sliding_scroll} stopped={stopped} H={hs.value()}/{hs.maximum()}")
+
+        # --- A. 切到畫面外的分頁也用滑的 --------------------------------------
+        def reference(index):
+            """同一個起點下 ensureWidgetVisible(…, 40, 0) 會捲到哪裡。"""
+            saved = hs.value()
+            sa.ensureWidgetVisible(bar._buttons[index], 40, 0)
+            result = hs.value()
+            hs.setValue(saved)
+            return result
+
+        # 目標用倒數第二個與第二個：最後一個／第一個多留的 40px 會被捲動範圍的
+        # 盡頭夾掉，「兩側各留 40px」那條規則就驗不到
+        last = len(bar._buttons) - 1
+        v.activate_tab(0)
+        pump(settle)
+        bar._stop_scroll()
+        hs.setValue(0)
+        expected = reference(last - 1)
+        v.activate_tab(last - 1)
+        jumped = hs.value()
+        anim_on = running()
+        pump(settle)
+        check("切到畫面右邊外的分頁：用滑的過去，停的位置和 ensureWidgetVisible 一樣（右側留 40px）",
+              anim_on and jumped < expected < hs.maximum() and hs.value() == expected,
+              f"running={anim_on} 當下={jumped} 結束={hs.value()} 預期={expected}")
+
+        bar._stop_scroll()
+        hs.setValue(hs.maximum())
+        expected = reference(1)
+        v.activate_tab(1)
+        pump(settle)
+        check("切到畫面左邊外的分頁：一樣滑到 ensureWidgetVisible 的位置（左側留 40px）",
+              0 < expected and hs.value() == expected, f"H={hs.value()} 預期={expected}")
+
+        # 從中間找一個整顆看得到、而且左緣離畫面左緣超過 40px 的分頁：貼著左緣的
+        # 話，「看得到也照捲」會捲到 left-40，剛好和不捲分不出來的情況要避開
+        bar._stop_scroll()
+        hs.setValue(hs.maximum() // 2)
+        start = hs.value()
+        visible = next(i for i, b in enumerate(bar._buttons)
+                       if i != v._active and b.x() > start + 40
+                       and b.x() + b.width() <= start + viewport.width())
+        v.activate_tab(visible)
+        check("切到本來就整顆看得到的分頁：不捲", hs.value() == start and not running(),
+              f"moved={hs.value() - start} running={running()}")
+
+        v.activate_tab(last)
+        pump(settle)
+        v.next_tab()
+        pump(settle)
+        check("在最後一個分頁按 Ctrl+Tab 繞回第一個：滑回最左",
+              v._active == 0 and hs.value() == 0, f"active={v._active} H={hs.value()}")
+
+        # --- B. 兩端漸層 ---------------------------------------------------
+        def strengths():
+            return (left._strength if left.isVisible() else 0.0,
+                    right._strength if right.isVisible() else 0.0)
+
+        bar._stop_scroll()
+        hs.setValue(0)
+        at_left = strengths()
+        hs.setValue(hs.maximum())
+        at_right = strengths()
+        hs.setValue(hs.maximum() // 2)
+        middle_s = strengths()
+        check("漸層：捲到最左只有右邊有、最右只有左邊有、中間兩邊都有（都是全濃度）",
+              at_left == (0.0, 1.0) and at_right == (1.0, 0.0) and middle_s == (1.0, 1.0),
+              f"最左={at_left} 最右={at_right} 中間={middle_s}")
+        hs.setValue(fade // 2)
+        near_left = strengths()
+        hs.setValue(hs.maximum() - fade // 4)
+        near_right = strengths()
+        check("漸層：快到盡頭時跟著淡掉（濃度＝離盡頭的距離／漸層寬度）",
+              abs(near_left[0] - 0.5) < 0.05 and near_left[1] == 1.0
+              and abs(near_right[1] - 0.25) < 0.05 and near_right[0] == 1.0,
+              f"離左端 {fade // 2}px={near_left} 離右端 {fade // 4}px={near_right}")
+
+        hs.setValue(hs.maximum() // 2)
+        geo_ok = (left.geometry().getRect() == (0, 0, fade, viewport.height())
+                  and right.geometry().getRect()
+                  == (viewport.width() - fade, 0, fade, viewport.height()))
+        check(f"漸層：貼著可視區兩端、{fade}px 寬、整個分頁高",
+              geo_ok, f"left={left.geometry().getRect()} right={right.geometry().getRect()} "
+              f"viewport={viewport.width()}x{viewport.height()}")
+        # 停在最左、之後不碰捲動位置：變寬變窄只改捲動範圍、位置還是 0，
+        # 漸層要靠範圍變動那一路跟上
+        hs.setValue(0)
+        v.resize(800, 500)
+        pump(150)
+        narrow = (right.isVisible(), right.geometry().getRect(), viewport.width())
+        v.resize(1040, 500)
+        pump(150)
+        wide = (right.isVisible(), right.geometry().getRect(), viewport.width())
+        check("漸層：停在最左時把視窗變窄、再變寬，右邊那條一直貼在可視區右緣",
+              hs.value() == 0
+              and all(shown and rect == (width - fade, 0, fade, viewport.height())
+                      for shown, rect, width in (narrow, wide)),
+              f"變窄={narrow} 變寬={wide} H={hs.value()}")
+
+        def edge_pixels(theme):
+            """作用中分頁（底色和內容區一樣）貼在左／右緣時，最外面那一點的顏色。"""
+            v.apply_theme(theme)
+            pump(50)
+            values = styles.palette(theme)
+            # 拍整條分頁列：只拍可視區的話，分頁那層樣式表底色不會被畫進去
+            origin = viewport.mapTo(bar, QPoint(0, 0))
+            y = origin.y() + viewport.height() - 3
+            shots = []
+            # 左緣用第二個分頁、右緣用倒數第二個：兩邊都還有分頁，漸層才會出現，
+            # 而且捲動範圍一定夠把它們貼齊那一側
+            for index, side in ((1, "left"), (last - 1, "right")):
+                v.activate_tab(index)
+                pump(settle)
+                button = bar._buttons[index]
+                bar._stop_scroll()
+                if side == "left":
+                    hs.setValue(button.x())
+                    edge, inner = 0, fade + 2
+                else:
+                    hs.setValue(button.x() + button.width() - viewport.width())
+                    # 最右邊 1px 是分頁的分隔線
+                    edge, inner = viewport.width() - 2, viewport.width() - fade - 3
+                pump(30)
+                image = bar.grab().toImage()
+                shots.append((image.pixelColor(origin.x() + edge, y),
+                              image.pixelColor(origin.x() + inner, y)))
+            return QColor(values["surface"]), QColor(values["window_bg"]), shots
+
+        original_theme = v._theme
+        for theme in ("light", "dark"):
+            surface, window_bg, shots = edge_pixels(theme)
+            (at_left, in_left), (at_right, in_right) = shots
+            check(f"漸層像素（{theme}）：左右端點蓋成分頁列底色，漸層裡面是原本的分頁底色",
+                  colour_gap(at_left, surface) <= 3 and colour_gap(in_left, window_bg) <= 3
+                  and colour_gap(at_right, surface) < colour_gap(at_right, window_bg)
+                  and colour_gap(in_right, window_bg) <= 3,
+                  f"左端={at_left.name()}/{in_left.name()} 右端={at_right.name()}/{in_right.name()} "
+                  f"底色={surface.name()} 分頁={window_bg.name()}")
+        v.apply_theme(original_theme)
+        pump(50)
+
+        v.activate_tab(last)
+        pump(settle)
+        bar._stop_scroll()
+        target_index = last // 3
+        target_button = bar._buttons[target_index]
+        hs.setValue(target_button.x() + 3)
+        pump(30)
+        point = QPoint(5, viewport.height() // 2)
+        hit = viewport.childAt(point)
+        owner = hit
+        while owner is not None and not isinstance(owner, TabButton):
+            owner = owner.parentWidget()
+        window_point = viewport.mapTo(v, point)
+        QTest.mouseClick(v.windowHandle(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, window_point)
+        pump(100)
+        check("漸層不擋滑鼠：點在左端漸層上，點到的是底下的分頁、它被切成作用中",
+              left.isVisible() and not isinstance(hit, _EdgeFade)
+              and owner is target_button and v._active == target_index,
+              f"漸層={left.isVisible()} 命中={type(hit).__name__} active={v._active} 預期={target_index}")
+    finally:
+        v.close()
+        pump(150)
+        settings.remove(config.KEY_ANIMATIONS)
+        sys.excepthook = real_hook
+    check("整個區塊沒有任何 slot 裡的例外（PyQt6 預設會直接中止行程）",
+          not slot_errors, str(slot_errors[:3]))
+
+
 SECTIONS = [
     ("渲染與閱讀", section_rendering),
     ("渲染快取", section_render_cache),
@@ -7617,6 +7969,7 @@ SECTIONS = [
     ("分頁快速鍵", section_tab_shortcuts),
     ("新分頁動畫", section_tab_animation),
     ("分頁列捲動", section_tab_scroll),
+    ("分頁列滑動與漸層", section_tab_scroll_hints),
     ("檔案監看", section_watch),
     ("可攜版", section_portable),
     ("安裝檔", section_installer),

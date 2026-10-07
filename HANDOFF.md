@@ -1,0 +1,76 @@
+更新時間：2026-10-07 15:31（一週用量已達 91%，約 1.5 天後重置；新 session 先別開大型 workflow）
+
+# 交接筆記：feature/ui-animations 分支
+
+## 目前任務
+在 `feature/ui-animations` 分支替 Markdown 閱讀器（PyQt6）加介面動畫。已完成「新分頁滑入動畫」與「分頁列改成無捲軸、滾輪左右捲」，全部已 commit（最新 `dc059d0`），工作目錄乾淨。沒有進行中的工作，等使用者指定下一個動畫或調整。
+
+## 已完成
+- 新分頁滑入動畫（按「＋」或 Ctrl+T；開檔產生的分頁不做）：新分頁從「＋」底下靜止起步，彈簧＋阻尼（PD）衝過槽位 12px 一次，再以臨界阻尼回正、不二次越過，總長 300ms。
+  - 衝過頭時，左邊「看得到」的分頁被畫成壓扁（截圖水平壓縮，過衝量平均分攤）；最左邊只露出不到 12px 的窄條不算。
+  - 分頁滿出來時：整列先瞬間捲到最右，新分頁再從「＋」底下滑出一個分頁寬。
+  - 設定面板「外觀 → 動畫 → 介面動畫」可關（`KEY_ANIMATIONS = view/animations`，預設開；恢復預設值會打開）。
+- 分頁列不顯示捲軸，滾輪左右捲：往下滾往右、往上往左，一格＝`TAB_MIN_WIDTH`（92px）；觸控板／左右撥照實際量。修掉了舊的 6px 直向捲動（分頁上下動、作用中分頁頂端藍線被切 2px）。
+- 修了既有問題：整列重建後 `ensureWidgetVisible` 用到舊幾何、滿出來時不捲到新分頁（`_settle_strip`）；視窗顯示前建好的整列（還原分頁、拆出新視窗）顯示後不捲到作用中分頁（`TabBar.showEvent` 補捲）。
+- 測試：`tools/smoke_test.py` 新增「新分頁動畫」（43 項）、「分頁列捲動」（7 項）兩區塊；全套 offscreen 700/700 通過（`--onscreen` 全開 712 項）。
+- 突變驗證工具 `tools/mutate_tab_animation.py`：48 個突變（動畫 41、捲動 7）全部抓到，兩區塊基準通過。
+- 文件已更新：README 功能表、`docs/04`（分頁列沒有捲軸一節）、`docs/08`（測試與突變工具）、`專案架構路徑.md`（行數、行號、QSettings 鍵表、§8.7 流程；經獨立驗證員核對 150 項無誤）。
+
+## 未完成
+- 無進行中項目。
+- 待使用者決定（已提出、未答覆）：
+  - `tools/mutate_tab_animation.py` 現在也涵蓋「分頁列捲動」，檔名偏窄，是否改名。
+  - 最初的動畫工作量評估中 A／B 級的其餘動畫（設定面板／搜尋列滑入淡入、按鈕 hover 漸變、分頁關閉／重排動畫、切主題淡出）都還沒做。
+- 已知小議題（沒改）：`app/tab_bar.py` 模組開頭說明寫「本模組不呼叫 setStyleSheet」，但 `DragGhost` 有兩次呼叫（第 209、255 行，原本就如此）。
+
+## 下一步
+1. 問使用者要做哪一項新動畫，或要不要改突變工具的檔名。
+2. 每次改 `app/` 後：
+   - 跑全套測試：`cd /d D:\software\Customize-Open-File\md && set PYTHONIOENCODING=utf-8 && py -3.13 tools/smoke_test.py`
+   - 動到動畫或分頁列捲動時跑突變：`py -3.13 tools/mutate_tab_animation.py`（`--list` 看清單；原字串對不上會印 PATCHERR，要更新清單）
+   - 重建分支版 exe 並幫使用者啟動（見「注意事項」）。
+
+## 關鍵檔案路徑
+- `D:\software\Customize-Open-File\md\app\tab_bar.py`：`slide_offset()`（運動曲線）、`_SqueezeOverlay`（壓扁層）、`TabBar.set_tabs` / `_settle_strip` / `showEvent` / `eventFilter` / `_wheel_scroll` / `slide_in_last_tab` / `_finish_slide_in`
+- `D:\software\Customize-Open-File\md\app\config.py`：`TAB_SLIDE_IN_MS = 300`、`TAB_SLIDE_OVERSHOOT = 12`、`KEY_ANIMATIONS`、`DEFAULT_ANIMATIONS`
+- `D:\software\Customize-Open-File\md\app\viewer.py`：`new_tab()`（呼叫 `slide_in_last_tab`）、`set_animations()`、`reset_settings()`
+- `D:\software\Customize-Open-File\md\app\settings_panel.py`：`_build_animations_row`、`animationsChanged`
+- `D:\software\Customize-Open-File\md\app\styles.py`：已移除 `#tabScroll` 捲軸樣式
+- `D:\software\Customize-Open-File\md\languages\zh_TW.json`、`en.json`：`settings.animations*` 三個鍵
+- `D:\software\Customize-Open-File\md\tools\smoke_test.py`：`section_tab_animation`、`section_tab_scroll`
+- `D:\software\Customize-Open-File\md\tools\mutate_tab_animation.py`
+- `D:\software\Customize-Open-File\md\docs\04-分頁與多視窗.md`、`docs\08-測試與基準.md`、`專案架構路徑.md`、`README.md`
+- 分支版 exe：`D:\software\Customize-Open-File\md\dist\feature-ui-animations\MarkdownReader-onedir\MarkdownReader.exe`（旁邊有 `portable.txt`，設定存在旁邊的 `data\`）
+- 正式版（不可動）：`D:\software\Customize-Open-File\md\dist\MarkdownReader-onedir\`（.md 關聯指向其中的 `MarkdownOpen.exe`）
+
+## 注意事項
+- 功能分支**不准替換正式版 exe**。不要跑 `build.ps1`（會覆蓋關聯指向的 `dist\MarkdownReader-onedir`）。分支版這樣建：
+  ```
+  cd /d D:\software\Customize-Open-File\md
+  set MDREADER_ONEDIR=1
+  py -3.13 -m PyInstaller --noconfirm --distpath "dist\feature-ui-animations" --workpath "build\feature-ui-animations" build.spec
+  set MDREADER_ONEDIR=
+  ```
+  建完確認 `dist\feature-ui-animations\MarkdownReader-onedir\portable.txt` 還在，然後用獨立管道名稱啟動，避免轉交給正式版：
+  ```
+  set MDREADER_PIPE_NAME=MarkdownReader.SingleInstance.ui-animations
+  start "" "D:\software\Customize-Open-File\md\dist\feature-ui-animations\MarkdownReader-onedir\MarkdownReader.exe" "D:\software\Customize-Open-File\md\sample.md"
+  ```
+  重建前先關掉正在跑的分支版（路徑含 `feature-ui-animations` 的 MarkdownReader 行程）。
+- 不要 commit，使用者自己看 diff 再 commit。
+- 使用者要求：描述不清楚一定要先問，不要自己猜；設計／計畫先給使用者看。
+- 新的 smoke_test 斷言要做突變驗證，新功能測試開獨立小區塊並登記到 `SECTIONS`。
+- smoke_test 在 Git Bash 下要設 `PYTHONIOENCODING=utf-8`，否則 cp950 印不出「≤」會崩潰（測試本身沒問題）。
+- 自己寫探針時要設 `QT_QPA_PLATFORM=offscreen`、`MDREADER_PORTABLE_ROOT=<暫存目錄>`、`MDREADER_PIPE_NAME=<專屬名稱>`，才不會在使用者螢幕彈視窗、也不碰真設定。
+- PyQt6：slot／虛擬函式（paintEvent、eventFilter、showEvent、動畫的 valueChanged）裡拋例外會直接以 0xC0000409 中止行程。
+- Bash heredoc 會吃反斜線；含 `\n` 的 Python 修改腳本改用 Write 寫檔再執行。
+- `tools/CLAUDE.md` 是另一個專案（EyeSeeMore）的檔案，被 gitignore 的量測素材，與本專案無關，不要照做。
+- workflow 相關規則見 `C:\Users\samho\.claude\CLAUDE.md`；跑完要記 `C:\Users\samho\.claude\workflow-timing.md`。
+
+## 背景補充
+- 專案：PyQt6 + QTextBrowser 的 Windows Markdown 閱讀器，無邊框、多分頁、多視窗、單一實例（`main.py`、`app/`、原生轉交器 `src_cpp/md_open/`）。測試用 `py -3.13`，沒有 venv。
+- 最初的評估結論：外框 UI 動畫可行；文件內容（QTextBrowser rich text）與 Mermaid（靜態 QImage）無法做個別元素動畫，除非換成 QWebEngine（不建議）。
+- 動畫做法：真分頁先藏（`setRetainSizeWhenHidden`），滑動的是截圖 QLabel；`QVariantAnimation` 只推時間，位置由 `slide_offset` 算；截圖與壓扁量用同一個取整後的 offset（避免 125%／150% 縮放露線）。
+- 測試做法：幾何檢查把動畫 `pause()` 後用 `setCurrentTime` 逐毫秒撥（避免取樣抖動）；壓扁層有像素檢查；整區塊裝 `sys.excepthook` 把 slot 例外變成可讀失敗。
+- 已知等價突變（刻意不列）：`_settle_strip` 把分頁條多撐寬 50px，捲動區會自己縮回，看不出差別。
+- 使用者已選的設計決定：過衝 12px 一次、總長 300ms、靜止起步；左邊分頁整顆壓扁、平均分攤、只擠看得到的；滿出來時先捲到底再滑出；分頁列無捲軸、滾輪左右捲。

@@ -134,7 +134,7 @@ KEY_CONTENT_WIDTH = "view/contentWidth"
 KEY_ALWAYS_ON_TOP = "window/alwaysOnTop"
 KEY_EXCLUDE_FROM_CAPTURE = "window/excludeFromCapture"   # 錄影／截圖擷取不到視窗
 KEY_STATUS_VISIBLE = "view/statusBarVisible"
-KEY_ANIMATIONS = "view/animations"     # 介面動畫（目前只有新分頁滑入）
+KEY_ANIMATIONS = "view/animations"     # 介面動畫（新分頁滑入、分頁列平滑捲動）
 KEY_AUTO_RELOAD = "behavior/autoReload"
 KEY_CONFIRM_LINKS = "behavior/confirmExternalLinks"
 KEY_LANGUAGE_MODE = "view/languageMode"
@@ -200,6 +200,8 @@ TAB_MIN_WIDTH = 92
 TAB_LABEL_WIDTH = 130            # 檔名可用寬度，超過就中間省略
 TAB_SLIDE_IN_MS = 300            # 新分頁滑入＋過衝＋回正的總時間；0 = 不做動畫
 TAB_SLIDE_OVERSHOOT = 12         # 新分頁衝過槽位的最大像素；衝過頭時左邊的分頁共被壓扁這麼多
+TAB_SCROLL_MS = 150              # 滾輪一格／切到畫面外的分頁時，分頁列滑過去的時間；0 = 瞬間跳
+TAB_EDGE_FADE = 24               # 分頁滿出來時兩端「這邊還有分頁」漸層的寬度；0 = 不畫
 # 關閉鈕是「疊在檔名上」的覆蓋層，不進版面——滑鼠移進移出不會改變分頁寬度。
 # 底下鋪一條與分頁同色的襯底（右段實色、左段漸層淡出），字才不會和叉叉糊在一起。
 TAB_CLOSE_SIZE = 18              # 關閉鈕邊長

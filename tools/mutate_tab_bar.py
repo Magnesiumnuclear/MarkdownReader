@@ -1,13 +1,13 @@
-"""「新分頁動畫」與「分頁列捲動」兩個測試區塊的突變驗證。
+"""分頁列三個測試區塊（「新分頁動畫」「分頁列捲動」「分頁列滑動與漸層」）的突變驗證。
 
-用途：改了 smoke_test.py 的 section_tab_animation／section_tab_scroll，或改了它們
-測的程式（tab_bar 的滑入動畫與滾輪捲動、viewer 的入口與設定）之後跑一次，確認
-每一條檢查仍然「抓得到它該抓的錯」。
+用途：改了 smoke_test.py 的 section_tab_animation／section_tab_scroll／
+section_tab_scroll_hints，或改了它們測的程式（tab_bar 的滑入動畫、滾輪與平滑捲動、
+兩端漸層，viewer 的入口與設定）之後跑一次，確認每一條檢查仍然「抓得到它該抓的錯」。
 
-    py -3.13 tools/mutate_tab_animation.py                        # 全部突變
-    py -3.13 tools/mutate_tab_animation.py no-round end-shifted   # 只跑指定的
-    py -3.13 tools/mutate_tab_animation.py --list                 # 列出突變與預期會紅的檢查
-    py -3.13 tools/mutate_tab_animation.py --jobs 3               # 降低並行數（預設 6）
+    py -3.13 tools/mutate_tab_bar.py                        # 全部突變
+    py -3.13 tools/mutate_tab_bar.py no-round end-shifted   # 只跑指定的
+    py -3.13 tools/mutate_tab_bar.py --list                 # 列出突變與預期會紅的檢查
+    py -3.13 tools/mutate_tab_bar.py --jobs 3               # 降低並行數（預設 6）
 
 基準（不改）全過、而且每個突變都讓「預期會紅的那一條」紅，才回傳 0。
 
@@ -23,7 +23,8 @@ smoke_test 的測試隔離（專屬 settings.ini、專屬管道）每個副本�
 
 【刻意不列的突變】把分頁條在 _settle_strip 裡多撐寬 50px：捲動區自己會把它縮回
 視窗寬，使用者看不出差別（等價突變），所以「前提：分頁還放得下」那條本來就只是
-前提、不是能被推翻的檢查。
+前提、不是能被推翻的檢查。漸層濃度 0 時照樣 setVisible(True)：濃度 0 畫出來是全透明，
+又是滑鼠穿透，使用者看不出差別，也是等價突變。
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECTION = "新分頁動畫"           # 突變沒另外指定區塊時用這個
 SCROLL = "分頁列捲動"
+HINTS = "分頁列滑動與漸層"
 # 副本只需要跑得起來這個區塊的東西：程式、圖示、語言檔、素材（sample／README／
 # docs/02-Mermaid.md）與測試本身
 COPY_DIRS = ["app", "assets", "languages", "docs"]
@@ -167,8 +169,8 @@ MUTATIONS = [
      "沒有捲軸", SCROLL),
     ("no-wheel-filter", TB, "        self._viewport.installEventFilter(self)\n", "",
      "滾輪往下一格", SCROLL),
-    ("wheel-reversed", TB, "        bar.setValue(bar.value() - round(step))\n",
-     "        bar.setValue(bar.value() + round(step))\n", "滾輪往下一格", SCROLL),
+    ("wheel-reversed", TB, "            self._scroll_to(base - round(step))\n",
+     "            self._scroll_to(base + round(step))\n", "滾輪往下一格", SCROLL),
     ("wheel-step-small", TB, "            step = notch / 120 * config.TAB_MIN_WIDTH\n",
      "            step = notch / 120 * 20\n", "滾輪往下一格", SCROLL),
     ("wheel-ignores-pixels", TB, "        if not pixels.isNull():\n", "        if False:\n",
@@ -179,6 +181,79 @@ MUTATIONS = [
     # 不吃掉事件：捲動區照它預設的方式再捲一次，左右撥的滾輪會捲兩次
     ("wheel-passed-on", TB, "            self._wheel_scroll(event)\n            return True\n",
      "            self._wheel_scroll(event)\n            return False\n", "左右撥", SCROLL),
+    # --- 平滑捲動（第六欄指定區塊）---
+    ("scroll-instant", TB,
+     "        if (not animate or not self.animations_enabled or config.TAB_SCROLL_MS <= 0\n",
+     "        if (True or not self.animations_enabled or config.TAB_SCROLL_MS <= 0\n",
+     "不是瞬間到位", HINTS),
+    ("scroll-duration-2x", TB, "        self._scroll_anim.setDuration(config.TAB_SCROLL_MS)\n",
+     "        self._scroll_anim.setDuration(config.TAB_SCROLL_MS * 2)\n", "不是瞬間到位", HINTS),
+    ("scroll-linear", TB, "        self._scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)\n", "",
+     "先快後慢", HINTS),
+    ("wheel-base-current", TB,
+     "            base = bar.value() if self._scroll_target is None else self._scroll_target\n",
+     "            base = bar.value()\n", "連續滾三格", HINTS),
+    # 停著時發來的 valueChanged 照收：重設區間時被舊時間點內插的值拉偏
+    ("step-unguarded", TB,
+     "        if self._scroll_anim.state() == QAbstractAnimation.State.Stopped:\n            return\n"
+     "        self._scroll.horizontalScrollBar().setValue(round(value))\n",
+     "        self._scroll.horizontalScrollBar().setValue(round(value))\n", "連續滾三格", HINTS),
+    ("target-unclamped", TB,
+     "        target = max(bar.minimum(), min(bar.maximum(), int(target)))\n",
+     "        target = int(target)\n", "不累積", HINTS),
+    ("done-keeps-target", TB,
+     "    def _scroll_done(self) -> None:\n        self._scroll_target = None\n",
+     "    def _scroll_done(self) -> None:\n        pass\n", "照真實時間跑完", HINTS),
+    ("pixels-animated", TB, "            self._scroll_to(bar.value() - round(step), animate=False)\n",
+     "            self._scroll_to(bar.value() - round(step))\n", "觸控板（帶像素量）", HINTS),
+    ("stop-keeps-running", TB,
+     "        self._scroll_anim.stop()\n        self._scroll_target = None\n",
+     "        self._scroll_target = None\n", "觸控板（帶像素量）", HINTS),
+    ("rebuild-no-stop", TB,
+     "            self._stop_scroll()\n            # 滑入途中整列重建", "            # 滑入途中整列重建",
+     "按「＋」", HINTS),
+    ("scroll-toggle-ignored", TB,
+     "        if (not animate or not self.animations_enabled or config.TAB_SCROLL_MS <= 0\n",
+     "        if (not animate or False or config.TAB_SCROLL_MS <= 0\n",
+     "關掉「介面動畫」：滾輪", HINTS),
+    ("switch-instant", TB, "                self._reveal(self._buttons[active])\n",
+     "                self._scroll.ensureWidgetVisible(self._buttons[active], 40, 0)\n",
+     "切到畫面右邊外", HINTS),
+    ("reveal-no-margin", TB, "        left -= 40\n        right += 40\n", "",
+     "切到畫面右邊外", HINTS),
+    ("reveal-always", TB,
+     "        if base <= left and right <= base + width - 1:\n            return\n", "",
+     "本來就整顆看得到", HINTS),
+    # --- 兩端漸層 ---
+    ("fade-never", TB, "        self.setVisible(self._strength > 0)\n",
+     "        self.setVisible(False)\n", "漸層：捲到最左", HINTS),
+    ("fade-no-ramp", TB,
+     "        self._fade_left.set_strength((bar.value() - bar.minimum()) / fade)\n",
+     "        self._fade_left.set_strength(float(bar.value() > bar.minimum()))\n",
+     "跟著淡掉", HINTS),
+    ("fade-sides-swapped", TB,
+     "        self._fade_left.set_strength((bar.value() - bar.minimum()) / fade)\n"
+     "        self._fade_right.set_strength((bar.maximum() - bar.value()) / fade)\n",
+     "        self._fade_right.set_strength((bar.value() - bar.minimum()) / fade)\n"
+     "        self._fade_left.set_strength((bar.maximum() - bar.value()) / fade)\n",
+     "漸層：捲到最左", HINTS),
+    ("fade-not-on-range", TB, "        hbar.rangeChanged.connect(self._update_fades)\n", "",
+     "變窄、再變寬", HINTS),
+    ("fade-right-misplaced", TB,
+     "self._fade_right.setGeometry(self._viewport.width() - fade, 0, fade, height)",
+     "self._fade_right.setGeometry(self._viewport.width() - 2 * fade, 0, fade, height)",
+     "貼著可視區兩端", HINTS),
+    ("fade-theme-ignored", TB,
+     "        self._fade_left.set_colour(surface)\n        self._fade_right.set_colour(surface)\n", "",
+     "漸層像素", HINTS),
+    ("fade-gradient-reversed", TB,
+     '        gradient.setColorAt(0.0, solid if self._side == "left" else clear)\n',
+     '        gradient.setColorAt(0.0, clear if self._side == "left" else solid)\n',
+     "漸層像素", HINTS),
+    ("fade-blocks-mouse", TB,
+     "        super().__init__(viewport)\n"
+     "        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)\n",
+     "        super().__init__(viewport)\n", "漸層不擋滑鼠", HINTS),
 ]
 
 
@@ -245,7 +320,7 @@ def _job(work: str, spec):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="「新分頁動畫」「分頁列捲動」測試區塊的突變驗證")
+    parser = argparse.ArgumentParser(description="分頁列三個測試區塊的突變驗證")
     parser.add_argument("names", nargs="*", help="只跑這些突變（不給就全跑）")
     parser.add_argument("--list", action="store_true", help="列出所有突變與預期會紅的檢查")
     parser.add_argument("--jobs", type=int, default=6, help="同時跑幾個副本（預設 6）")
@@ -254,7 +329,7 @@ def main() -> int:
     if args.list:
         for spec in MUTATIONS:
             name, rel, _old, _new, expect = spec[:5]
-            print(f"  {name:24s} {_section(spec):6s} {rel:20s} →「{expect}」")
+            print(f"  {name:24s} {_section(spec):8s} {rel:20s} →「{expect}」")
         return 0
     known = {m[0] for m in MUTATIONS}
     unknown = [n for n in args.names if n not in known]
