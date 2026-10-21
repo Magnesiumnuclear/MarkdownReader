@@ -55,6 +55,8 @@ class MarkdownBrowser(QTextBrowser):
         self._keyboard_focus = False
         # 滑鼠按下時游標底下的連結與位置（見 mouseReleaseEvent）
         self._press_link: tuple[str, QPoint] = ("", QPoint())
+        # 狀態列正在顯示「Tab 選到的勾選框」的提示（離開時要換回來）
+        self._task_announced = False
         # 解析後的圖片 url -> (alt 文字, 原始 src)。破圖佔位要用（見 set_image_alts）
         self._image_alts: dict[str, tuple[str, str]] = {}
         # 內文欄的實際寬度（像素），由 viewer 在算完內文寬度後餵入。Mermaid 圖表
@@ -350,7 +352,40 @@ class MarkdownBrowser(QTextBrowser):
         self._keyboard_focus = True
         moved = super().focusNextPrevChild(forward)
         self._sync_focus()
+        self._announce_task_focus()
         return moved
+
+    # -- 勾選框 --------------------------------------------------------------
+    def set_checkbox_checked(self, position: int, checked: bool) -> None:
+        """把這個位置的勾選框換成勾／沒勾的圖（寫回成功後用，不重新渲染）。"""
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(position)
+        cursor.setPosition(position + 1, QTextCursor.MoveMode.KeepAnchor)
+        fmt = cursor.charFormat()
+        if not fmt.isImageFormat():
+            return
+        image = fmt.toImageFormat()
+        image.setName(qt_html.CHECKBOX_ON if checked else qt_html.CHECKBOX_OFF)
+        cursor.setCharFormat(image)
+
+    def _announce_task_focus(self) -> None:
+        """Tab 選到可點的勾選框時，讓狀態列顯示「按一下會怎樣」（同按鈕的補發）。"""
+        cursor = self.textCursor()
+        href = ""
+        if cursor.hasSelection() and cursor.selectionEnd() - cursor.selectionStart() == 1:
+            probe = QTextCursor(self.document())
+            probe.setPosition(cursor.selectionStart() + 1)
+            fmt = probe.charFormat()
+            if fmt.isImageFormat() and fmt.anchorHref().startswith(qt_html.TASK_SCHEME + ":"):
+                href = fmt.anchorHref()
+        if href:
+            self._task_announced = True
+            self.highlighted.emit(QUrl(href))
+        elif self._task_announced:
+            self._task_announced = False
+            # 移到按鈕上時 _sync_focus 已經換成按鈕的目標，不要再把它清掉
+            if self._focus_pos is None:
+                self.highlighted.emit(QUrl())
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         self._keyboard_focus = True

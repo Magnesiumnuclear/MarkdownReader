@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 
-from . import config, document
+from . import config, document, qt_html
 from .browser import MarkdownBrowser
 from .language import t
 
@@ -177,6 +177,31 @@ class DocumentTab:
             for any_theme in document.KNOWN_THEMES:
                 self._html_cache[any_theme] = (self.text, rendered)
         return rendered
+
+    def apply_task_toggle(
+        self, text: str, meta: "document.DocumentMeta", href: str, checked: bool
+    ) -> None:
+        """勾選框寫回成功後換上新文字，並把快取裡的 HTML 跟著改好。
+
+        快取鍵比的是文字物件的識別，換上新文字整份快取就作廢，之後換字級、主題
+        都要整份重轉（1MB 文件 518ms）。勾選只改了那一個框，HTML 裡對應的那一段
+        字串換掉就是新文字的轉換結果；找不到剛好一處的就丟掉那一筆，不冒險。
+        """
+        before_src = qt_html.CHECKBOX_OFF if checked else qt_html.CHECKBOX_ON
+        after_src = qt_html.CHECKBOX_ON if checked else qt_html.CHECKBOX_OFF
+        before = f'href="{href}"><img class="taskbox" src="{before_src}"'
+        after = f'href="{href}"><img class="taskbox" src="{after_src}"'
+        old_text = self.text
+        for theme, (key, html) in list(self._html_cache.items()):
+            if key is old_text and html.count(before) == 1:
+                self._html_cache[theme] = (text, html.replace(before, after))
+            else:
+                del self._html_cache[theme]
+        self.text = text
+        self.meta = meta
+        if self.path:
+            # 自己的寫入不能被自動重載當成外部修改再重讀一次
+            self.file_stamp = self.stamp()
 
     # -- 捲動位置 ------------------------------------------------------------
     def scroll_ratio(self) -> float:

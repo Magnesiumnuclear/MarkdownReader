@@ -3,9 +3,17 @@
 # 交接筆記：feature/task-checkbox-button 分支
 
 ## 目前任務
-`feature/task-checkbox-button` 從 `feature/ui-animations`（`1c85708`）開出來，做「.md 裡的勾選框與按鈕」。已完成兩步：(1) 鬆散清單的勾選框，使用者已 commit（`93653f4`）；(2) **還沒 commit**（使用者自己看 diff 再 commit）：按鈕 `[文字](連結){.button}`，連同做按鈕時查到的兩個既有 bug（圖片縮放沒算內文寬度、Mermaid 搜尋高亮殘留）。全套 offscreen 794/794，突變：任務清單 17/17、按鈕 50/50。分支版 exe 已重建並啟動給使用者試用。
+`feature/task-checkbox-button` 從 `feature/ui-animations`（`1c85708`）開出來，做「.md 裡的勾選框與按鈕」。已完成三步：(1) 鬆散清單的勾選框，使用者已 commit（`93653f4`）；(2) 按鈕 `[文字](連結){.button}`，連同做按鈕時查到的兩個既有 bug（圖片縮放沒算內文寬度、Mermaid 搜尋高亮殘留），使用者已 commit（`bc00bd5`）；(3) 能點的勾選框（寫回 .md），**還沒 commit**（使用者自己看 diff 再 commit）。全套 offscreen 821/821，突變：任務清單 17/17、按鈕 50/50、可點的勾選框 27/27。分支版 exe 已重建並啟動給使用者試用。
 
-### 按鈕（未 commit）
+### 能點的勾選框（寫回 .md；未 commit）
+- 使用者決定：點了要寫回檔案。設計經兩位審查者反駁（25000 份隨機文件無對錯行），三條關鍵發現主控實跑確認後併入。
+- 行號記號 `qt_html.TaskMarkPreprocessor`（優先序 29，NormalizeWhitespace 之後、所有改行數的前處理之前；smoke_test 鎖住順序）：任務行插 `STX mdtask:行號:摘要 ETX`（STX／ETX 會被 NormalizeWhitespace 從原文刪掉，偽造不了）。圍欄範圍用 Python-Markdown 的 `FENCED_BLOCK_RE`（**不要**自己追蹤）。縮排程式碼的記號由 `TaskMarkCodeTreeprocessor`（40，比 codehilite 早，Pygments 會把記號切碎）清；其他剩下的由 `TaskMarkPostprocessor`（5）清。空任務 `- [ ] ` 不插（會改變解析）。`_convert_task_items` 把記號換成 `<a class="tasklink" href="mdtask:行號:摘要">` 包住框。
+- 寫回 `app/task_toggle.py`：行號換算用 body 起點字元位置照 `\r\n|\r|\n` 數（front matter 裡單獨 `\r` 的坑）；比對行號、勾選狀態、**行摘要**（crc32）、磁碟內容（以內容為準不看戳記）；`DocumentMeta.uncertain` 擋 latin-1 保底（`encoding` 是會隨語言變的顯示字串，不能拿來判斷）。原地改一個位元組：UTF-8／cp950／Big5／GBK 在位元組上切行找 `[`，UTF-16／32 依 BOM 判斷順序算前綴長度。唯讀與被鎖分開說明；fsync 失敗只記錄。
+- 點擊 `viewer._toggle_task`：只認選取剛好一個字元、是勾選框圖片、連結就是這個網址（手寫的 `mdtask:` 連結什麼都不做、也不交給系統開）。寫成功只換圖（`browser.set_checkbox_checked`）不重新渲染；`DocumentTab.apply_task_toggle` 就地改 HTML 快取並更新 `file_stamp`（自動重載不重讀）。狀態列提示（滑鼠與 Tab）、結果訊息在語言檔 `status.task*`。貼上的分頁只改記憶體。
+- 測試：新區塊「可點的勾選框」（27）；「任務清單」兩條斷言改成接受 `<a>` 包裝。突變 `tools/mutate_checkbox.py`（27 個）。
+- 文件：README（新增「勾選框」小節）、`docs/01`（新一節）、`docs/08`、`專案架構路徑.md`、`sample.md`（說明點了會寫回）。
+
+### 按鈕（已 commit：`bc00bd5`）
 - 轉換 `qt_html._convert_buttons`：class token 含 `button`、有 href、標籤非空、裡面沒有 `<img>` 的 `<a>`，裡面換成 `<img src="mdbutton:變體/序號/縮排層數/表格欄數" alt="標籤" class="mdbutton" style="vertical-align: middle">`；序號是這一趟的區域變數（轉兩次要逐字相同）。標籤 `_plain_text` 要自己還原 htmlStash 佔位符（`&amp;`、`<kbd>`、`<br>`）；反斜線跳脫不用管（unescape 處理器連屬性都會還原）。只放按鈕的段落標 `btnblock`（行高 100%）。標籤超過 20 字又沒 title 時自動補 title。
 - 繪製 `icons.button_image`；`browser.loadResource` 的 `mdbutton:` 分支整段 try/except（怪網址退回破圖佔位）。標籤從 alt 來（`set_image_alts` 存 `_button_labels`）。字級用點數 × `logicalDpiY` ÷ 72（**不要用 QFontInfo**：offscreen 沒字型時回 -1）。配色 `styles` 的 `button_bg`／`button_text`（深色用 `#1f6feb`，白字 4.63:1）；hover／pressed 一律變暗；外框按鈕的半透明底要用 `styles.rgba()`。
 - 狀態（hover／pressed／focus）是改字元格式的圖片名稱（`…/hover`），**不是 addResource**：推進去的圖不會被 setHtml 清掉、又優先於 loadResource。`setHtml` 被覆寫來重設狀態。Leave 要掛在 viewport 的事件過濾器；滾輪捲動後照 `QCursor.pos()` 重算；焦點框只在鍵盤操作時畫，Tab 走 `focusNextPrevChild`（Qt 這時不發 selectionChanged／highlighted，要自己同步並補發 highlighted）。
@@ -24,7 +32,7 @@
 
 ### 這個分支接下來
 - 等使用者試用回饋。
-- 之後可能要做的（使用者還沒決定）：可點的勾選框（點了要不要寫回 .md 檔待決定）；複製選取時把按鈕換回標籤、勾選框換回 `[ ]`／`[x]`；搜尋列找得到按鈕上的字（比照 Mermaid）；`mutate_tab_bar.py` 遷移到共用引擎。
+- 之後可能要做的（使用者還沒決定）：複製選取時把按鈕換回標籤、勾選框換回 `[ ]`／`[x]`；搜尋列找得到按鈕上的字（比照 Mermaid）；`mutate_tab_bar.py` 遷移到共用引擎。
 - 另開的任務卡（使用者決定要不要開始）：「連結開啟本機執行檔前先確認」——連結（包括按鈕）會直接用系統預設程式開本機 `.exe` 等，不經「連結先詢問」。
 
 ---

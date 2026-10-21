@@ -115,7 +115,9 @@ MUTATIONS = [
      "        if self._tab.has_scalable_images or self.browser.has_buttons:\n",
      "        if self._tab.has_scalable_images:\n", "視窗變寬後照新寬度重新渲染"),
     # --- 滑鼠、鍵盤狀態 ---
-    ("no-name-swap", BR, "        cursor.setCharFormat(image)\n", "        pass\n", "滑鼠移上去只換那一顆"),
+    ("no-name-swap", BR,
+     "        # 只換名稱，連結（anchorHref）、對齊這些都沿用原本的格式\n        cursor.setCharFormat(image)\n",
+     "        pass\n", "滑鼠移上去只換那一顆"),
     ("no-press-state", BR, "                self._pressed_pos = target\n                self._refresh_button(target)\n",
      "                pass\n", "按下換成 pressed"),
     ("press-not-released", BR, "            self._pressed_pos = None\n            self._refresh_button(pressed)\n",

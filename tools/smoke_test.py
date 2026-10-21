@@ -8041,9 +8041,11 @@ def section_task_list(args) -> None:
 
     html = convert("- [ ] **粗體**尾巴\n\n- [x] [連結](https://example.com)\n")
     check("標記後接粗體或連結：框在段落最前面、行內元素原樣保留",
-          bool(re.search(r'<p><img [^>]*checkbox-off[^>]*/><strong>粗體</strong>尾巴</p>', html))
-          and bool(re.search(r'<p><img [^>]*checkbox-on[^>]*/><a href="https://example.com">'
-                             r'連結</a></p>', html)),
+          # 可點的勾選框外面會多包一層 <a class="tasklink">（見「可點的勾選框」區塊）
+          bool(re.search(r'<p>(?:<a class="tasklink" [^>]*>)?<img [^>]*checkbox-off[^>]*/>'
+                         r'(?:</a>)?<strong>粗體</strong>尾巴</p>', html))
+          and bool(re.search(r'<p>(?:<a class="tasklink" [^>]*>)?<img [^>]*checkbox-on[^>]*/>'
+                             r'(?:</a>)?<a href="https://example.com">連結</a></p>', html)),
           html)
 
     html = convert("- [x] a\n\n- [ ] \n\n- [ ] c\n")
@@ -8057,7 +8059,8 @@ def section_task_list(args) -> None:
     html = convert("- [x] 完成\n- [ ] 待辦\n")
     check("緊密清單維持原樣：框直接放在 li 裡、狀態對",
           boxes(html) == ["on", "off"] and not literal(html)
-          and bool(re.search(r"<li><img [^>]*checkbox-on", html)), html)
+          and bool(re.search(r'<li>(?:<a class="tasklink" [^>]*>)?<img [^>]*checkbox-on', html)),
+          html)
 
     # 真視窗：超過分段渲染門檻的長文件，連分段補上的部分一起驗
     folder = tempfile.mkdtemp(prefix="mdreader-tasklist-")
@@ -8843,6 +8846,404 @@ def section_buttons(args) -> None:
         pump(150)
 
 
+def section_clickable_tasks(args) -> None:
+    """能點的勾選框：點了切換 [ ]／[x] 並寫回 .md（只改那一個位元組）。
+
+    轉換前在每個任務行插行號記號（qt_html.TaskMarkPreprocessor），轉換時換成
+    <a href="mdtask:行號:摘要">；寫回（app/task_toggle.py）前比對行號、勾選狀態、
+    那一行的摘要與磁碟上的內容，任何一樣對不上就拒絕，寧可請使用者再點一次也
+    不寫錯行。寫成功只換那顆框的圖，不重新渲染。
+    """
+    import stat
+
+    from PyQt6.QtCore import QEventLoop, QPoint, Qt, QTimer
+    from PyQt6.QtGui import QTextCursor
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication
+
+    from app import document, language, qt_html, task_toggle
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    link_re = re.compile(r'<a class="tasklink" href="mdtask:(\d+):([0-9a-f]{8})">'
+                         r'<img class="taskbox" src="mdres:checkbox-(on|off)" /></a>')
+
+    def convert(src: str) -> str:
+        try:
+            return document.markdown_to_html(src, "light")
+        except Exception as exc:  # noqa: BLE001
+            check(f"可點勾選框轉換時丟出例外（輸入 {src[:24]!r}）", False,
+                  f"{type(exc).__name__}: {exc}")
+            return ""
+
+    def lines_of(text: str) -> list[str]:
+        return re.split(r"\r\n|\r|\n", text)
+
+    def labelled(text: str) -> list[str]:
+        """每個可點勾選框對到的原文那一行（照寫回時的換算）。"""
+        offset = task_toggle.body_line_offset(text)
+        source = lines_of(text)
+        return [source[offset + int(line)].strip()
+                for line, _digest, _state in link_re.findall(convert(text))]
+
+    # ---- 轉換：行號對到原文 ---------------------------------------------------
+    doc = ("# 標題\n\n- [ ] 緊密一\n- [x] 緊密二\n\n段落\n\n- [ ] 鬆散一\n\n- [x] 鬆散二\n\n"
+           "1. [ ] 有序\n    - [ ] 巢狀\n\n> - [ ] 引言裡\n")
+    check("每個任務行都變成可點的連結，行號對到原文那一行（緊密、鬆散、有序、巢狀、引言裡）",
+          labelled(doc) == ["- [ ] 緊密一", "- [x] 緊密二", "- [ ] 鬆散一", "- [x] 鬆散二",
+                            "1. [ ] 有序", "- [ ] 巢狀", "> - [ ] 引言裡"],
+          str(labelled(doc)))
+
+    fm = "---\ntitle: a\rtags: b\n---\n- [ ] 一\n- [ ] 二\n"
+    crlf = "---\r\ntitle: a\r\n---\r\n- [ ] 一\r\n- [x] 二\r\n"
+    lone_cr = "- [ ] 一\r- [ ] 二\r"
+    check("front matter（含單獨 \\r）、CRLF、單獨 \\r 換行時行號都對",
+          labelled(fm) == ["- [ ] 一", "- [ ] 二"]
+          and labelled(crlf) == ["- [ ] 一", "- [x] 二"]
+          and labelled(lone_cr) == ["- [ ] 一", "- [ ] 二"],
+          f"{labelled(fm)} {labelled(crlf)} {labelled(lone_cr)}")
+
+    leaky = {
+        "圍欄": "```python\n- [ ] 圍欄裡\n```\n",
+        "縮排程式碼": "text\n\n    :::python\n    - [ ] foo = bar\n",
+        "原始 HTML": "<div>\n- [ ] 原始\n</div>\n",
+        "註腳定義": "正文[^1]\n\n[^1]: [ ] 註腳\n",
+        "沒關上的圍欄": "Use ``` here\n```\n\n- [ ] 之後\n",
+    }
+    results = {name: convert(src) for name, src in leaky.items()}
+    # 被 Pygments 上色的程式碼：記號沒先清掉的話會被切碎，多出一串行號數字
+    code_text = re.sub(r"<[^>]+>", "", results["縮排程式碼"])
+    check("圍欄、縮排程式碼、原始 HTML、註腳定義裡都不留記號，程式碼不會多出數字",
+          not any("\x02" in h or "mdtask" in h for name, h in results.items()
+                  if name != "沒關上的圍欄")
+          and "- [ ] foo = bar" in code_text and not re.search(r"\d", code_text),
+          str({name: ("\x02" in h, "mdtask" in h) for name, h in results.items()}) + code_text)
+    check("沒關上的 ``` 之後的任務照樣能點（圍欄範圍照 Python-Markdown 判斷）",
+          len(link_re.findall(results["沒關上的圍欄"])) == 1, results["沒關上的圍欄"])
+
+    empty = convert("- [ ] \n- [ ]　全形空白\n")
+    check("空任務不能點（插記號會改變排版）；框後接全形空白的能點",
+          len(link_re.findall(empty)) == 1 and "全形空白" in empty, empty)
+
+    converter = document._build_converter("light")
+    wanted = ("normalize_whitespace", "task_mark", "mermaid_fence",
+              "fenced_code_block", "html_block")
+    ranked = [item.name for item in sorted(converter.preprocessors._priority,
+                                           key=lambda item: -item.priority)
+              if item.name in wanted]
+    check("前處理順序：normalize_whitespace → task_mark → mermaid_fence → fenced_code_block → html_block",
+          ranked == list(wanted), str(ranked))
+
+    plain = document._build_converter("light")
+    plain.preprocessors.deregister("task_mark")
+    samples = [doc, fm, crlf, "- [ ] **粗**尾\n- [x] https://example.com 網址\n",
+               "- [ ] ~~刪~~ `碼` <b>粗</b> &amp;\n"]
+    unchanged = []
+    for src in samples:
+        _table, body = document.split_front_matter(src)
+        marked = re.sub(r'<a class="tasklink" href="mdtask:\d+:[0-9a-f]{8}">(<img [^>]*/>)</a>',
+                        r"\1", converter.convert(body))
+        plain.reset()
+        converter.reset()
+        unchanged.append(marked == plain.convert(body))
+    check("除了多包一層 <a>，輸出和不插記號時逐字相同", all(unchanged), str(unchanged))
+
+    # ---- 寫回 ---------------------------------------------------------------
+    folder = tempfile.mkdtemp(prefix="mdreader-clicktask-")
+    source = "---\ntitle: 測試\n---\n# 待辦\n\n- [ ] 第一項 十卅\n- [X] 第二項\n\n  - [ ] 巢狀\n"
+
+    def first_link(text: str, nth: int = 0):
+        line, digest, state = link_re.findall(convert(text))[nth]
+        return int(line), digest, state == "on"
+
+    def toggle_file(name: str, raw: bytes, nth: int = 0):
+        path = os.path.join(folder, name)
+        with open(path, "wb") as handle:
+            handle.write(raw)
+        text, meta = document.read_text_file(path)
+        line, digest, checked = first_link(text, nth)
+        try:
+            toggled, new_meta = task_toggle.write_toggle(path, text, meta, line, digest, checked)
+        except task_toggle.ToggleError as error:
+            return path, raw, open(path, "rb").read(), error.key, None, meta
+        return path, raw, open(path, "rb").read(), toggled, new_meta, meta
+
+    def changed_bytes(before: bytes, after: bytes) -> int:
+        if len(before) != len(after):
+            return -1
+        return sum(1 for a, b in zip(before, after) if a != b)
+
+    encodings = {
+        "utf-8": source.encode("utf-8"),
+        "utf-8-sig": b"\xef\xbb\xbf" + source.encode("utf-8"),
+        "cp950（含十卅）": source.encode("cp950"),
+        "gbk": source.replace("卅", "").encode("gbk"),
+        "utf-16 LE": b"\xff\xfe" + source.encode("utf-16-le"),
+        "utf-16 BE": b"\xfe\xff" + source.encode("utf-16-be"),
+    }
+    outcome = {}
+    for name, raw in encodings.items():
+        _path, before, after, toggled, _meta, _old = toggle_file(f"{len(outcome)}.md", raw)
+        line = lines_of(toggled.text)[toggled.line] if not isinstance(toggled, str) else toggled
+        outcome[name] = (changed_bytes(before, after), line)
+    check("各編碼（UTF-8、BOM、cp950、GBK、UTF-16 LE／BE）都只改一個位元組、改到對的那一行",
+          all(n == 1 and line == "- [x] 第一項 十卅".replace("十卅", "十卅" if "gbk" not in k else "十")
+              for k, (n, line) in outcome.items()),
+          str(outcome))
+
+    path, before, after, toggled, meta2, meta1 = toggle_file("upper.md", source.encode("utf-8"), 1)
+    check("大寫 X 取消勾選；字數跟著少一個",
+          not isinstance(toggled, str) and lines_of(toggled.text)[toggled.line] == "- [ ] 第二項"
+          and meta2.char_count == meta1.char_count - 1,
+          f"{toggled if isinstance(toggled, str) else lines_of(toggled.text)[toggled.line]}")
+
+    path = os.path.join(folder, "twice.md")
+    with open(path, "wb") as handle:
+        handle.write(source.encode("utf-8"))
+    original = open(path, "rb").read()
+    for _ in range(2):
+        text, meta = document.read_text_file(path)
+        line, digest, checked = first_link(text)
+        task_toggle.write_toggle(path, text, meta, line, digest, checked)
+    check("同一個框點兩次回到原本的位元組", open(path, "rb").read() == original)
+
+    latin = os.path.join(folder, "latin.md")
+    with open(latin, "wb") as handle:
+        handle.write(b"- [ ] a \xff\xff\xff b\n- [ ] c\n\xfe")
+    rejected = []
+    for code in ("zh_TW", "en"):
+        language.set_current(code)
+        text, meta = document.read_text_file(latin)
+        line, digest, checked = first_link(text)
+        try:
+            task_toggle.write_toggle(latin, text, meta, line, digest, checked)
+            rejected.append(False)
+        except task_toggle.ToggleError as error:
+            # 狀態列要講「可能不正確」（meta.encoding），不是只丟一個 codec 名稱
+            rejected.append(error.key == "status.taskEncodingUnsafe"
+                            and error.args_map.get("encoding") == meta.encoding)
+    language.set_current(config.DEFAULT_LANGUAGE)
+    check("編碼是保底猜的（latin-1）時不寫、狀態列說「可能不正確」，換了介面語言也一樣",
+          rejected == [True, True] and open(latin, "rb").read().startswith(b"- [ ] a"),
+          str(rejected))
+
+    path = os.path.join(folder, "external.md")
+    with open(path, "wb") as handle:
+        handle.write(source.encode("utf-8"))
+    text, meta = document.read_text_file(path)
+    line, digest, checked = first_link(text)
+    with open(path, "ab") as handle:
+        handle.write(b"- [ ] new\n")
+    edited = open(path, "rb").read()
+    try:
+        task_toggle.write_toggle(path, text, meta, line, digest, checked)
+        key = None
+    except task_toggle.ToggleError as error:
+        key = (error.key, error.reload)
+    check("檔案在外面被改過：不寫、要求重新載入",
+          key == ("status.taskChanged", True) and open(path, "rb").read() == edited, str(key))
+
+    text, meta = document.read_text_file(path)
+    line, digest, checked = first_link(text)
+    try:
+        task_toggle.write_toggle(path, text, meta, line, "00000000", checked)
+        key = None
+    except task_toggle.ToggleError as error:
+        key = error.key
+    check("那一行的摘要對不上（行號錯位）就拒絕，不寫錯行",
+          key == "status.taskMismatch" and open(path, "rb").read() == edited, str(key))
+    try:
+        task_toggle.write_toggle(path, text, meta, line, digest, not checked)
+        key = None
+    except task_toggle.ToggleError as error:
+        key = error.key
+    check("畫面上的勾選狀態和檔案不一樣（畫面沒跟上）就拒絕",
+          key == "status.taskMismatch" and open(path, "rb").read() == edited, str(key))
+
+    os.utime(path, (1_000_000_000, 1_000_000_000))
+    try:
+        toggled, _meta = task_toggle.write_toggle(path, text, meta, line, digest, checked)
+        ok = lines_of(toggled.text)[toggled.line].startswith("- [x]")
+    except task_toggle.ToggleError as error:
+        ok = error.key
+    check("只動了修改時間、內容沒變：照常寫（以內容為準，不看戳記）", ok is True, str(ok))
+
+    readonly = os.path.join(folder, "readonly.md")
+    with open(readonly, "wb") as handle:
+        handle.write(source.encode("utf-8"))
+    os.chmod(readonly, stat.S_IREAD)
+    try:
+        text, meta = document.read_text_file(readonly)
+        line, digest, checked = first_link(text)
+        try:
+            task_toggle.write_toggle(readonly, text, meta, line, digest, checked)
+            key = None
+        except task_toggle.ToggleError as error:
+            key = error.key
+        check("唯讀檔：不寫，狀態列說是唯讀",
+              key == "status.taskReadOnly"
+              and open(readonly, "rb").read() == source.encode("utf-8"), str(key))
+    finally:
+        os.chmod(readonly, stat.S_IREAD | stat.S_IWRITE)
+
+    # ---- 真視窗互動 ---------------------------------------------------------
+    # 手寫的連結指向真實存在的「乙」那一行（摘要也對）：不先確認點的是勾選框
+    # 本身的話，點它就會把乙切換掉
+    page = os.path.join(folder, "page.md")
+    forged = f"mdtask:3:{qt_html.task_digest('乙')}"
+    with open(page, "wb") as handle:
+        handle.write((f"# 待辦\n\n- [ ] 甲\n- [x] 乙\n\n[手寫的連結]({forged})\n\n"
+                      + "".join(f"## 節 {i}\n\n- [ ] 項目 {i}\n\n" for i in range(300))
+                      ).encode("utf-8"))
+
+    def boxes(browser) -> list[tuple[int, str, str]]:
+        found = []
+        block = browser.document().begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                fragment = it.fragment()
+                fmt = fragment.charFormat()
+                if fmt.isImageFormat() and "checkbox" in fmt.toImageFormat().name():
+                    found.append((fragment.position(), fmt.toImageFormat().name(), fmt.anchorHref()))
+                it += 1
+            block = block.next()
+        return found
+
+    def point_of(browser, position: int) -> QPoint:
+        doc = browser.document()
+        block = doc.findBlock(position)
+        line = block.layout().lineForTextPosition(position - block.position())
+        left = line.cursorToX(position - block.position())
+        right = line.cursorToX(position - block.position() + 1)
+        left = left[0] if isinstance(left, tuple) else left
+        right = right[0] if isinstance(right, tuple) else right
+        rect = doc.documentLayout().blockBoundingRect(block)
+        return QPoint(int(rect.left() + (left + right) / 2 - browser.horizontalScrollBar().value()),
+                      int(rect.top() + line.y() + line.height() / 2
+                          - browser.verticalScrollBar().value()))
+
+    opened: list[str] = []
+    renders: list[int] = []
+    v = MarkdownViewer()
+    v._open_external = lambda url: opened.append(url.toString())
+    real_render = v._render
+    v._render = lambda *a, **k: (renders.append(1), real_render(*a, **k))[1]
+    try:
+        v.resize(900, 600)
+        v.show()
+        pump(300)
+        v.open_path(page, push_history=False)
+        check("前提：長文件走分段渲染（有待補的片段）",
+              len(v._tab.pending_chunks) > 0, str(len(v._tab.pending_chunks)))
+        pump(200)
+        v.flush_pending_chunks()
+        pump(200)
+        b = v.browser
+        first = boxes(b)[0]
+        renders.clear()
+        QTest.mouseMove(b.viewport(), point_of(b, first[0]))
+        pump(60)
+        check("滑鼠移到勾選框上，狀態列說「按一下勾選或取消勾選（會寫回檔案）」",
+              language.t("status.taskHint") in v.status_label.text(), v.status_label.text())
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point_of(b, first[0]))
+        pump(100)
+        data = open(page, "rb").read().decode("utf-8")
+        check("滑鼠點勾選框：寫回檔案、換成打勾的圖、不重新渲染、不留選取",
+              data.splitlines()[2] == "- [x] 甲" and boxes(b)[0][1] == "mdres:checkbox-on"
+              and not renders and not b.textCursor().hasSelection(),
+              f"{data.splitlines()[2]!r} {boxes(b)[0][1]} 重新渲染 {len(renders)} 次")
+        check("寫回後狀態列說更新了哪個檔案的第幾行",
+              language.t("status.taskUpdated", name="page.md", line=3) == v.status_label.text(),
+              v.status_label.text())
+        cached = v._tab._html_cache.get(v._theme)
+        check("HTML 快取跟著換成新內容（之後換字級、主題不用整份重轉）",
+              cached is not None and cached[0] is v._tab.text
+              and f'href="{first[2]}"><img class="taskbox" src="mdres:checkbox-on"' in cached[1],
+              "快取沒有跟著更新")
+        pump(config.WATCH_DEBOUNCE_MS + 400)
+        check("自動重載不會把自己的寫入當成外部修改再重讀一次", not renders,
+              f"重新渲染 {len(renders)} 次")
+
+        b.setFocus()
+        start = QTextCursor(b.document())
+        start.setPosition(0)
+        b.setTextCursor(start)
+        QTest.keyClick(b, Qt.Key.Key_Tab)
+        QTest.keyClick(b, Qt.Key.Key_Tab)
+        pump(60)
+        hint = v.status_label.text()
+        QTest.keyClick(b, Qt.Key.Key_Return)
+        pump(100)
+        data = open(page, "rb").read().decode("utf-8")
+        check("Tab 選到勾選框時狀態列有提示，按 Enter 也能切換",
+              language.t("status.taskHint") in hint and data.splitlines()[3] == "- [ ] 乙",
+              f"{hint!r} {data.splitlines()[3]!r}")
+
+        plain_text = b.document().toPlainText()
+        link_at = plain_text.index("手寫的連結") + 2
+        before = open(page, "rb").read()
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point_of(b, link_at))
+        pump(100)
+        check("手寫的 [連結](mdtask:…) 點了不寫檔，也不交給系統開",
+              open(page, "rb").read() == before and not opened, f"開啟 {opened}")
+
+        last = boxes(b)[-1]
+        b.verticalScrollBar().setValue(b.verticalScrollBar().maximum())
+        pump(80)
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point_of(b, last[0]))
+        pump(100)
+        data = open(page, "rb").read().decode("utf-8").splitlines()
+        check("分段渲染補上的勾選框（最後一個）也改到正確的那一行",
+              "- [x] 項目 299" in data and "- [ ] 項目 298" in data, repr(data[-4:]))
+
+        with open(page, "ab") as handle:
+            handle.write("- [ ] 外面加的\n".encode("utf-8"))
+        b.verticalScrollBar().setValue(0)
+        pump(50)
+        target = boxes(b)[0]
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point_of(b, target[0]))
+        pump(300)
+        data = open(page, "rb").read().decode("utf-8").splitlines()
+        check("檔案在外面被改過再點：不寫、重新載入、狀態列請你再點一次",
+              data[2] == "- [x] 甲" and data[-1] == "- [ ] 外面加的"
+              and language.t("status.taskChanged") == v.status_label.text()
+              and len(boxes(b)) == 303,
+              f"{data[2]!r} {v.status_label.text()!r} 框 {len(boxes(b))}")
+
+        v.new_tab()
+        pump(200)
+        QApplication.clipboard().setText("- [ ] 貼上一\n- [ ] 貼上二\n")
+        v.paste_markdown()
+        pump(200)
+        b = v.browser
+        target = boxes(b)[1]
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point_of(b, target[0]))
+        pump(100)
+        check("貼上的分頁只改記憶體：內容換成打勾、畫面換圖",
+              v._tab.text.splitlines()[1] == "- [x] 貼上二" and boxes(b)[1][1] == "mdres:checkbox-on"
+              and v._tab.path is None,
+              repr(v._tab.text))
+    finally:
+        # 貼上的分頁關視窗時會跳「要不要存檔」的對話框，offscreen 沒人按得到
+        v._ask_save_pasted = lambda _tab: True
+        v.close()
+        pump(150)
+
+
 SECTIONS = [
     ("渲染與閱讀", section_rendering),
     ("渲染快取", section_render_cache),
@@ -8850,6 +9251,7 @@ SECTIONS = [
     ("任務清單", section_task_list),
     ("圖片寬度與重繪", section_image_width),
     ("按鈕", section_buttons),
+    ("可點的勾選框", section_clickable_tasks),
     ("介面語言", section_language),
     ("分頁操作", section_tabs),
     ("分頁狀態還原", section_session),

@@ -71,6 +71,10 @@ class DocumentMeta:
     modified: datetime
     char_count: int
     line_count: int
+    # encoding 是給狀態列看的（latin-1 保底時是翻譯過的「可能不正確」，會隨介面
+    # 語言變）；程式要判斷時看這兩個：實際解碼用的 codec 名稱、是不是保底猜的
+    codec: str = ""
+    uncertain: bool = False
 
     @property
     def display_name(self) -> str:
@@ -122,23 +126,23 @@ def _read_bytes(path: str) -> bytes:
     raise last_error
 
 
-def _decode(raw: bytes) -> tuple[str, str]:
-    """把位元組解碼成文字，回傳 (內容, 實際使用的編碼)。"""
+def _decode(raw: bytes) -> tuple[str, str, bool]:
+    """把位元組解碼成文字，回傳 (內容, 實際使用的 codec, 是不是保底猜的)。"""
     for bom, encoding in _BOM_TABLE:
         if raw.startswith(bom):
             try:
-                return raw.decode(encoding), encoding
+                return raw.decode(encoding), encoding, False
             except UnicodeDecodeError:
                 break
 
     for encoding in _FALLBACK_ENCODINGS:
         try:
-            return raw.decode(encoding), encoding
+            return raw.decode(encoding), encoding, False
         except (UnicodeDecodeError, LookupError):
             continue
 
     # 保底：latin-1 不會失敗，但可能出現亂碼，因此在編碼名稱標註出來
-    return raw.decode("latin-1", errors="replace"), t("encoding.latin1Uncertain")
+    return raw.decode("latin-1", errors="replace"), "latin-1", True
 
 
 def read_text_file(path: str) -> tuple[str, DocumentMeta]:
@@ -160,7 +164,7 @@ def read_text_file(path: str) -> tuple[str, DocumentMeta]:
             error=f"{error.__class__.__name__}: {error}",
         ) from None
 
-    text, encoding = _decode(raw)
+    text, codec, uncertain = _decode(raw)
     try:
         modified = datetime.fromtimestamp(os.path.getmtime(path))
     except OSError:
@@ -168,7 +172,7 @@ def read_text_file(path: str) -> tuple[str, DocumentMeta]:
 
     meta = DocumentMeta(
         path=path,
-        encoding=encoding,
+        encoding=t("encoding.latin1Uncertain") if uncertain else codec,
         size_bytes=len(raw),
         modified=modified,
         # 非空白字元數。以前是逐字元的 Python 迴圈，20 MB 的檔要 0.8 秒，而且這段
@@ -176,6 +180,8 @@ def read_text_file(path: str) -> tuple[str, DocumentMeta]:
         # 走 C 迴圈，而且用的正是 str.isspace 同一套判定，結果完全等價、快九倍。
         char_count=sum(map(len, text.split())),
         line_count=text.count("\n") + 1,
+        codec=codec,
+        uncertain=uncertain,
     )
     return text, meta
 
@@ -199,6 +205,7 @@ def meta_for_pasted(text: str) -> DocumentMeta:
         modified=datetime.now(),
         char_count=len(text),
         line_count=text.count("\n") + 1,
+        codec="utf-8",
     )
 
 

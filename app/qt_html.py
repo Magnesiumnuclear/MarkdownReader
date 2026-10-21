@@ -27,9 +27,13 @@ from __future__ import annotations
 import html
 import re
 import xml.etree.ElementTree as ET
+import zlib
 
+from markdown import util
 from markdown.extensions import Extension
+from markdown.extensions.fenced_code import FencedBlockPreprocessor
 from markdown.inlinepatterns import SimpleTagInlineProcessor
+from markdown.postprocessors import Postprocessor
 from markdown.preprocessors import Preprocessor
 from markdown.treeprocessors import Treeprocessor
 
@@ -38,6 +42,36 @@ from .language import t
 
 # 任務清單語法：位於清單項目開頭的 [ ] 或 [x]
 _TASK_RE = re.compile(r"^\[([ xX])\]\s+")
+
+# ── 能點的勾選框：原始碼的哪一行 ─────────────────────────────────────────────
+# Python-Markdown 不給行號，靠「第幾個勾選框」對應不安全：註腳的內容會被搬到
+# 文件最後，順序對不上、數量卻對得上，點了會改到別行。所以轉換前先在每個任務行
+# 插一個記號 STX mdtask:行號:摘要 ETX，轉換時換成 <a href="mdtask:行號:摘要">。
+# 用 STX／ETX 包：NormalizeWhitespace（優先序 30）會先刪掉原文裡所有的 STX／ETX，
+# 文件內容偽造不了記號，也撞不到文件自己的字元；而且不是 STX 數字 ETX（那是
+# Python-Markdown 反斜線跳脫的佔位符）。
+TASK_SCHEME = "mdtask"
+# 任務行：(前綴＋「[」)(標記字元)(「]」＋空白)(剩下的文字)。寫回時（task_toggle）
+# 用同一個正則找行，兩邊對「哪些行是任務」的判斷才會一致。空白用 \s 和 _TASK_RE
+# 一樣——框後面接全形空白也算。
+TASK_LINE_RE = re.compile(
+    r"^(?P<lead>(?:[ \t]*>)*[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)(?P<mark>[ xX])"
+    r"(?P<close>\]\s+)(?P<rest>.*)$"
+)
+_TASK_MARK_RE = re.compile("^\x02mdtask:(\\d+):([0-9a-f]{8})\x03")
+_TASK_MARK_ANY_RE = re.compile("\x02mdtask:\\d+:[0-9a-f]{8}\x03")
+
+
+def task_digest(rest: str) -> str:
+    """任務行「標記之後那段文字」的摘要，跟著行號一起放進連結。
+
+    寫回前比對這一行的摘要：清單裡大多數項目勾選狀態相同，只比狀態的話，行號
+    算錯一行照樣會寫進去；比摘要，任何對應錯誤都只會變成「拒絕寫入」。空白全部
+    拿掉再算（前處理階段的行已經 expandtabs 過，原文還是 tab），STX／ETX 也拿掉
+    （NormalizeWhitespace 刪過了，原文可能還有）。
+    """
+    text = "".join(rest.split()).replace("\x02", "").replace("\x03", "")
+    return f"{zlib.crc32(text.encode('utf-8')) & 0xFFFFFFFF:08x}"
 
 # codehilite 產生的外層 div 會把底色寫死在 inline style 上，深色主題下會突兀，
 # 這兩個樣式只出現在最外層的開頭標籤，內容本身已 HTML 轉義，不會被誤傷。
@@ -168,7 +202,10 @@ class MermaidPreprocessor(Preprocessor):
                 index += 1
                 continue
 
-            source = "\n".join(lines[index + 1:closing])
+            # 圍欄的認法和 fenced_code 不完全一樣（例如縮排 1–3 格），這裡認得、
+            # TaskMarkPreprocessor 照 fenced_code 判斷時不認得的圍欄裡可能被插了
+            # 行號記號；畫圖前清掉
+            source = _TASK_MARK_ANY_RE.sub("", "\n".join(lines[index + 1:closing]))
             notice = self._try_embed(source, out)
             if notice is not None:
                 out.extend(["", self.md.htmlStash.store(notice), ""])
@@ -216,6 +253,71 @@ class MermaidPreprocessor(Preprocessor):
             'cellspacing="0" cellpadding="0">'
             f'<tr><td class="warncell">{text}</td></tr></table>'
         )
+
+
+class TaskMarkPreprocessor(Preprocessor):
+    """在每個任務行插行號記號（見 TASK_SCHEME 的說明）。
+
+    優先序 29：在 NormalizeWhitespace(30) 之後——這時的行和原文一行對一行，單獨
+    的 \\r 也已經算成換行——而在所有會改變行數的前處理（mermaid_fence 27、
+    fenced_code 25、html_block 20）之前。smoke_test 有一條守住這個順序。
+
+    圍欄裡的行不插，圍欄範圍直接用 Python-Markdown 自己的 FENCED_BLOCK_RE 判斷，
+    和 fenced_code 逐字一致：自己追蹤的話，沒關上的 ``` 會讓後面的任務全部點不動，
+    反過來也會把記號插進真正的程式碼。縮排程式碼裡的記號由
+    TaskMarkCodeTreeprocessor 清掉，其他沒變成勾選框的地方（原始 HTML 區塊、
+    註腳定義、不是清單的地方）由 TaskMarkPostprocessor 在最後清掉。
+
+    框後面沒有文字的空任務不插：插了以後這一行不再以空白結尾，會改變它和下一行
+    的解析（例如被當成 setext 標題）。空任務因此不能點。
+    """
+
+    def run(self, lines: list[str]) -> list[str]:
+        fenced = self._fenced_lines(lines)
+        out: list[str] = []
+        for index, line in enumerate(lines):
+            match = None if index in fenced else TASK_LINE_RE.match(line)
+            if match is None or not match.group("rest").strip():
+                out.append(line)
+                continue
+            cut = match.start("rest")
+            marker = f"\x02{TASK_SCHEME}:{index}:{task_digest(match.group('rest'))}\x03"
+            out.append(line[:cut] + marker + line[cut:])
+        return out
+
+    @staticmethod
+    def _fenced_lines(lines: list[str]) -> set[int]:
+        source = "\n".join(lines)
+        fenced: set[int] = set()
+        for match in FencedBlockPreprocessor.FENCED_BLOCK_RE.finditer(source):
+            first = source.count("\n", 0, match.start())
+            last = source.count("\n", 0, match.end())
+            fenced.update(range(first, last + 1))
+        return fenced
+
+
+class TaskMarkCodeTreeprocessor(Treeprocessor):
+    """清掉縮排程式碼裡的行號記號。
+
+    要趕在 codehilite（優先序 30）之前：Pygments 會把 STX／ETX 當錯誤字元各包
+    一層 span，記號被切碎，最後的 TaskMarkPostprocessor 就刪不掉了，畫面上的
+    程式碼會多出一串數字。文字維持 AtomicString，行內語法才不會跑進程式碼裡。
+    """
+
+    def run(self, root: ET.Element) -> None:
+        for code in root.iter("code"):
+            if code.text and "\x02" + TASK_SCHEME in code.text:
+                code.text = util.AtomicString(_TASK_MARK_ANY_RE.sub("", code.text))
+
+
+class TaskMarkPostprocessor(Postprocessor):
+    """最後一道：沒變成勾選框的任務行，記號都還在原處，刪掉就是原文。
+
+    優先序 5：在 raw_html（30）把原始 HTML 區塊放回去之後才跑，那裡面的也刪得到。
+    """
+
+    def run(self, text: str) -> str:
+        return _TASK_MARK_ANY_RE.sub("", text)
 
 
 class QtRichTextTreeprocessor(Treeprocessor):
@@ -318,10 +420,24 @@ class QtRichTextTreeprocessor(Treeprocessor):
                     "class": "taskbox",
                 },
             )
-            # 文字會排在第一個子元素之前，因此把剩餘文字移到 img 的 tail
+            first = box
+            # 有行號記號的才能點：框包進 <a href="mdtask:行號:摘要">，點擊、Tab、
+            # Enter 就和一般連結一樣（viewer._on_anchor_clicked 接手寫回）
+            mark = _TASK_MARK_RE.match(remainder)
+            if mark is not None:
+                remainder = remainder[mark.end():]
+                first = ET.Element(
+                    "a",
+                    {
+                        "class": "tasklink",
+                        "href": f"{TASK_SCHEME}:{mark.group(1)}:{mark.group(2)}",
+                    },
+                )
+                first.append(box)
+            # 文字會排在第一個子元素之前，因此把剩餘文字移到框的 tail
             holder.text = ""
-            box.tail = remainder
-            holder.insert(0, box)
+            first.tail = remainder
+            holder.insert(0, first)
 
     # -- 按鈕 ----------------------------------------------------------------
     def _convert_buttons(self, root: ET.Element, parents: dict) -> None:
@@ -708,6 +824,10 @@ class QtRichTextExtension(Extension):
         md.treeprocessors.register(BareUrlTreeprocessor(md), "bare_url", 15)
         # 要在 fenced_code(25) 之前看到圍欄，見 MermaidPreprocessor 的說明
         md.preprocessors.register(MermaidPreprocessor(md), "mermaid_fence", 27)
+        # 能點的勾選框：任務行的行號記號（插、清程式碼裡的、最後清剩下的）
+        md.preprocessors.register(TaskMarkPreprocessor(md), "task_mark", 29)
+        md.treeprocessors.register(TaskMarkCodeTreeprocessor(md), "task_mark_code", 40)
+        md.postprocessors.register(TaskMarkPostprocessor(md), "task_mark", 5)
         md.treeprocessors.register(
             QtRichTextTreeprocessor(md), "qt_rich_text", 1
         )

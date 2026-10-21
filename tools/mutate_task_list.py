@@ -93,9 +93,9 @@ MUTATIONS = [
     ("space-optional", QH, r'_TASK_RE = re.compile(r"^\[([ xX])\]\s+")',
      r'_TASK_RE = re.compile(r"^\[([ xX])\]\s*")', "標記後沒有空白不算任務"),
     # --- 換成框 ---
-    ("text-kept", QH, '            holder.text = ""\n            box.tail = remainder\n',
-     "            box.tail = remainder\n", "鬆散清單（項目之間有空行）每一項都換成勾選框"),
-    ("box-last", QH, "            holder.insert(0, box)\n", "            holder.append(box)\n",
+    ("text-kept", QH, '            holder.text = ""\n            first.tail = remainder\n',
+     "            first.tail = remainder\n", "鬆散清單（項目之間有空行）每一項都換成勾選框"),
+    ("box-last", QH, "            holder.insert(0, first)\n", "            holder.append(first)\n",
      "框在段落最前面"),
     ("state-inverted", QH, "CHECKBOX_ON if checked else CHECKBOX_OFF",
      "CHECKBOX_OFF if checked else CHECKBOX_ON", "每一項都換成勾選框、打勾狀態對"),

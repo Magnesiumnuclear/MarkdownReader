@@ -65,6 +65,7 @@ from . import (
     qt_html,
     resources,
     styles,
+    task_toggle,
     theme as theme_utils,
     win32,
 )
@@ -1931,6 +1932,11 @@ class MarkdownViewer(QWidget):
         真的 hover 時因型別不符而完全不觸發（測試才抓到）。本機檔案顯示成
         原生路徑，看起來才像這個程式的其他地方。
         """
+        # 勾選框的連結是 mdtask:行號:摘要，給人看的是「點了會怎樣」
+        if url.scheme() == qt_html.TASK_SCHEME:
+            key = "status.taskHint" if self._tab.path else "status.taskHintPasted"
+            self.status_label.setText("　·　" + t(key))
+            return
         # toLocalFile 回傳的是正斜線；狀態列路徑與其他地方都用 Windows
         # 原生的反斜線，這裡正規化以免同一列出現兩種風格
         text = (os.path.normpath(url.toLocalFile()) if url.isLocalFile()
@@ -2205,6 +2211,11 @@ class MarkdownViewer(QWidget):
     def _on_anchor_clicked(self, url: QUrl) -> None:
         """所有外部連結一律交給系統預設瀏覽器，閱讀區內絕不載入網頁。"""
         scheme = url.scheme().lower()
+        # 勾選框（mdtask:行號:摘要）：切換並寫回。不管是不是真的勾選框都不能往下走，
+        # 否則手寫的 mdtask: 連結會被丟給系統去開
+        if scheme == qt_html.TASK_SCHEME:
+            self._toggle_task(url)
+            return
         if scheme in ("http", "https", "ftp", "ftps", "mailto"):
             self._open_external(url)
             return
@@ -2242,6 +2253,53 @@ class MarkdownViewer(QWidget):
             return
 
         self._open_external(url)
+
+    def _toggle_task(self, url: QUrl) -> None:
+        """點勾選框：切換那一行的 [ ]／[x] 並寫回檔案（貼上的分頁只改記憶體）。
+
+        只認「點中勾選框本身」：anchorClicked 只給網址，手寫的 [點我](mdtask:3)
+        和真的勾選框分不出來。點擊（含 Tab＋Enter）時 Qt 會把被點的連結選起來，
+        所以看選取：剛好一個字元、是勾選框圖片、而且它的連結就是這個網址。
+        寫成功才換圖，不重新渲染：不閃、捲動位置不動，大文件也不用重排。
+        """
+        browser = self.browser
+        selection = browser.textCursor()
+        position = selection.selectionStart()
+        probe = QTextCursor(browser.document())
+        probe.setPosition(min(position + 1, browser.document().characterCount() - 1))
+        fmt = probe.charFormat()
+        name = fmt.toImageFormat().name() if fmt.isImageFormat() else ""
+        if (
+            selection.selectionEnd() - position != 1
+            or name not in (qt_html.CHECKBOX_ON, qt_html.CHECKBOX_OFF)
+            or fmt.anchorHref() != url.toString()
+        ):
+            return
+        try:
+            body_line, digest = url.path().split(":")
+            body_line = int(body_line)
+        except ValueError:
+            return
+        checked = name == qt_html.CHECKBOX_ON
+        tab = self._tab
+        try:
+            if tab.path:
+                toggled, meta = task_toggle.write_toggle(
+                    tab.path, tab.text, tab.meta, body_line, digest, checked
+                )
+            else:
+                toggled = task_toggle.toggle_in_text(tab.text, body_line, digest, checked)
+                meta = document.meta_for_pasted(toggled.text)
+        except task_toggle.ToggleError as error:
+            if error.reload and tab.path:
+                self.reload()
+            self._set_status(error.message)
+            return
+        tab.apply_task_toggle(toggled.text, meta, url.toString(), not checked)
+        browser.set_checkbox_checked(position, not checked)
+        # 滑鼠移開勾選框時狀態列會換回檔案資訊（新的字數與修改時間）
+        key = "status.taskUpdated" if tab.path else "status.taskUpdatedPasted"
+        self._set_status(t(key, name=tab.display_name, line=toggled.line + 1))
 
     def _open_external(self, url: QUrl) -> None:
         """交給系統預設瀏覽器開啟；設定為「連結詢問」時先確認。"""
