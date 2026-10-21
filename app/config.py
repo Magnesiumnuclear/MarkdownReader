@@ -191,6 +191,19 @@ MERMAID_IMAGE_CACHE = 128
 # 一次量測與版面的關鍵。搜尋列也靠它拿圖表裡的文字來比對。
 MERMAID_SCENE_CACHE = 256
 
+# --- Markdown 按鈕 ----------------------------------------------------------
+# [文字](連結){.button} 畫成圓角按鈕圖片（qt_html 轉換、browser.loadResource 畫）。
+BUTTON_HEIGHT_RATIO = 1.35       # 按鈕高度＝標籤字型行高 × 這個倍數
+BUTTON_PADDING_EM = 0.8          # 標籤左右內距（以標籤字級為單位）
+BUTTON_RADIUS_RATIO = 0.28       # 圓角半徑＝按鈕高度 × 這個倍數
+BUTTON_FOCUS_MARGIN = 3          # 四周預留給鍵盤焦點框的透明邊：1px 間隙＋2px 框
+# 寬度上限再少這麼多：viewer 的視窗寬度變動不到 24px 不重新渲染（_on_resize_settled），
+# 留這段餘裕，縮窄一點點時按鈕還是放得下，不會冒出橫向捲軸
+BUTTON_RESIZE_SLACK = 24
+BUTTON_INDENT_PX = 40            # 每一層清單／引言／定義縮排要從寬度上限扣掉的量
+BUTTON_CELL_PADDING_PX = 24      # 在表格裡時，每個儲存格的內距與框線
+BUTTON_TITLE_CHARS = 20          # 標籤超過這麼多字、作者又沒寫 title 時，自動補全文當 tooltip
+
 # --- 分頁 -------------------------------------------------------------------
 TAB_HEIGHT = 34
 TAB_INSERT_MARKER_WIDTH = 3   # 插入位置指示線的線寬

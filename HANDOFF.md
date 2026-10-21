@@ -1,21 +1,31 @@
-更新時間：2026-10-21 22:41
+更新時間：2026-10-22
 
 # 交接筆記：feature/task-checkbox-button 分支
 
 ## 目前任務
-`feature/task-checkbox-button` 從 `feature/ui-animations`（`1c85708`）開出來，做「.md 裡的勾選框與按鈕」。第一步「鬆散清單（項目之間有空行）的勾選框顯示成 `[ ]` 文字」已修好，**還沒 commit**（使用者自己看 diff 再 commit）；全套 offscreen 740/740、突變 17/17，分支版 exe 已重建並啟動給使用者試用。
+`feature/task-checkbox-button` 從 `feature/ui-animations`（`1c85708`）開出來，做「.md 裡的勾選框與按鈕」。已完成兩步：(1) 鬆散清單的勾選框，使用者已 commit（`93653f4`）；(2) **還沒 commit**（使用者自己看 diff 再 commit）：按鈕 `[文字](連結){.button}`，連同做按鈕時查到的兩個既有 bug（圖片縮放沒算內文寬度、Mermaid 搜尋高亮殘留）。全套 offscreen 794/794，突變：任務清單 17/17、按鈕 50/50。分支版 exe 已重建並啟動給使用者試用。
 
-### 這個分支已完成（未 commit）
+### 按鈕（未 commit）
+- 轉換 `qt_html._convert_buttons`：class token 含 `button`、有 href、標籤非空、裡面沒有 `<img>` 的 `<a>`，裡面換成 `<img src="mdbutton:變體/序號/縮排層數/表格欄數" alt="標籤" class="mdbutton" style="vertical-align: middle">`；序號是這一趟的區域變數（轉兩次要逐字相同）。標籤 `_plain_text` 要自己還原 htmlStash 佔位符（`&amp;`、`<kbd>`、`<br>`）；反斜線跳脫不用管（unescape 處理器連屬性都會還原）。只放按鈕的段落標 `btnblock`（行高 100%）。標籤超過 20 字又沒 title 時自動補 title。
+- 繪製 `icons.button_image`；`browser.loadResource` 的 `mdbutton:` 分支整段 try/except（怪網址退回破圖佔位）。標籤從 alt 來（`set_image_alts` 存 `_button_labels`）。字級用點數 × `logicalDpiY` ÷ 72（**不要用 QFontInfo**：offscreen 沒字型時回 -1）。配色 `styles` 的 `button_bg`／`button_text`（深色用 `#1f6feb`，白字 4.63:1）；hover／pressed 一律變暗；外框按鈕的半透明底要用 `styles.rgba()`。
+- 狀態（hover／pressed／focus）是改字元格式的圖片名稱（`…/hover`），**不是 addResource**：推進去的圖不會被 setHtml 清掉、又優先於 loadResource。`setHtml` 被覆寫來重設狀態。Leave 要掛在 viewport 的事件過濾器；滾輪捲動後照 `QCursor.pos()` 重算；焦點框只在鍵盤操作時畫，Tab 走 `focusNextPrevChild`（Qt 這時不發 selectionChanged／highlighted，要自己同步並補發 highlighted）。
+- 寬度上限 `browser.button_cap`：`content_limit` 扣縮排（每層 40px）、表格平分欄數再扣 24px 內距，最後再少 24px（＝viewer 的重新渲染門檻）。含按鈕的文件不算 `has_scalable_images`；拉視窗只有 `buttons_outgrown()`（有截斷、或放不進新寬度）才重新渲染。
+- 既有 bug 修正：`browser.content_limit()`（欄寬再少一條直向捲軸）取代「可視寬度減邊距」，圖片與破圖佔位都用它，改內文寬度設定時有圖就重新渲染；`find_bar._push_diagram(None)` 改成 `addResource(..., None)` 撤掉而不是推一張乾淨的，`release_pushed_images()` 在 `viewer._render_now` 的 setHtml 前呼叫、`attach` 換分頁時也撤。
+- 測試：新區塊「圖片寬度與重繪」（8）、「按鈕」（46）。突變：共用引擎 `tools/mutation_engine.py`，`mutate_task_list.py` 改用它，新增 `tools/mutate_button.py`（50 個）。`mutate_tab_bar.py` 還沒遷移到共用引擎。
+- 文件：README（功能表、新增「按鈕」小節）、`docs/01`（圖片寬度、按鈕兩節）、`docs/02`（addResource 殘留）、`docs/08`、`專案架構路徑.md`、`sample.md`（示範按鈕）。
+
+### 鬆散清單勾選框（已 commit：`93653f4`）
 - `app/qt_html.py` `_convert_task_items`：項目有文字看 `<li>`，沒有文字而第一個子元素是 `<p>` 就看那個 `<p>`（GFM：第一個區塊是段落、以標記加空白開頭）。跳過註腳定義（`div.footnote > ol > li`，class 整串相等）。`len(item)` 防呆不能拿掉：`- ` 會產生空 `<li>`。
 - `_tag_image_paragraphs`：只有一個勾選框的段落（鬆散清單的 `- [ ] `）不標 `imgblock`。
 - 測試：`tools/smoke_test.py` 新區塊「任務清單」（17 項，`section_task_list`）；全套 offscreen 740/740（`--onscreen` 全開 752）。
-- 突變：新工具 `tools/mutate_task_list.py`（17 個，全抓到；引擎照抄 `mutate_tab_bar.py`，第三支工具出現再抽共用）。
+- 突變：新工具 `tools/mutate_task_list.py`（17 個，全抓到；做按鈕時已改用共用引擎 `tools/mutation_engine.py`）。
 - 文件：`docs/01-渲染.md`（新增「任務清單：鬆散清單也要認」）、`docs/08`（測試數、新區塊與突變工具一節）、`專案架構路徑.md`（行數、工具表、§11 表格）、`sample.md`（加一組鬆散清單示範）。CHANGELOG 沒有「未發布」段落，這次不動。
 - 沿用沒改的既有行為（寫在 docs/01）：`- [ ]` 後沒空白不轉、全形空白算空白、名叫 `x` 的參考連結／縮寫會先吃掉 `[x]`、搜尋 `[ ]` 找不到。
 
 ### 這個分支接下來
 - 等使用者試用回饋。
-- 之後可能要做的（使用者還沒決定先後與細節）：可點的勾選框（點了要不要寫回 .md 檔待決定）、按鈕（`[文字](連結){.button}`，attr_list 已可用；畫成圓角按鈕圖片＋連結，不疊真 QPushButton）。
+- 之後可能要做的（使用者還沒決定）：可點的勾選框（點了要不要寫回 .md 檔待決定）；複製選取時把按鈕換回標籤、勾選框換回 `[ ]`／`[x]`；搜尋列找得到按鈕上的字（比照 Mermaid）；`mutate_tab_bar.py` 遷移到共用引擎。
+- 另開的任務卡（使用者決定要不要開始）：「連結開啟本機執行檔前先確認」——連結（包括按鈕）會直接用系統預設程式開本機 `.exe` 等，不經「連結先詢問」。
 
 ---
 

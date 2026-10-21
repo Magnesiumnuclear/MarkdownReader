@@ -68,6 +68,9 @@ PALETTES: dict[str, dict[str, str]] = {
         "selection_fg": "#1f2328",
         "find_match_bg": "#fff3c4",
         "find_current_bg": "#ffd33d",
+        # Markdown 按鈕（[文字](連結){.button}）的實心底與字。白字對比 5.19:1
+        "button_bg": "#0969da",
+        "button_text": "#ffffff",
     },
     "dark": {
         "window_bg": "#0d1117",
@@ -95,6 +98,9 @@ PALETTES: dict[str, dict[str, str]] = {
         "selection_fg": "#e6edf3",
         "find_match_bg": "#4a3f00",
         "find_current_bg": "#9e6a03",
+        # 深色的 accent（#4493f8）配白字只有 3.10:1，按鈕改用深一階的藍（4.63:1）
+        "button_bg": "#1f6feb",
+        "button_text": "#ffffff",
     },
 }
 
@@ -126,6 +132,16 @@ def _parse_colour(value: str) -> tuple[int, int, int, float]:
         parts = [p.strip() for p in text[text.index("(") + 1:text.rindex(")")].split(",")]
         return int(parts[0]), int(parts[1]), int(parts[2]), float(parts[3])
     raise ValueError(f"不認識的色票寫法：{value}")
+
+
+def rgba(value: str) -> tuple[int, int, int, int]:
+    """色票字串轉成 (r, g, b, a)，a 是 0～255——QColor(*rgba(x)) 就能用。
+
+    hover_bg／pressed_bg 是 rgba() 寫法，直接 QColor("rgba(...)") 是無效色，
+    拿去填色會塗成不透明的黑。
+    """
+    red, green, blue, alpha = _parse_colour(value)
+    return red, green, blue, round(alpha * 255)
 
 
 def _blend(over: str, under: str) -> str:
@@ -629,6 +645,10 @@ a { color: $accent; text-decoration: none; }
 /* 只放一張圖片的段落。Qt 會把行高倍率套用到圖片所在的行框上，
    若沿用內文行高，圖片下方會多出一大塊空白，因此改回 100%。 */
 p.imgblock { line-height: 100%; margin-top: 0.45em; margin-bottom: 1.00em; }
+
+/* 只放按鈕的段落（[文字](連結){.button}）。理由同上：按鈕也是圖片，
+   行高倍率會讓按鈕下方多出一截空白。間距照一般段落。 */
+p.btnblock { line-height: 100%; }
 
 /* 【Qt 限制】h1~h5 會忽略 CSS 的 font-size（em/%/pt/px 一律無效），
    一律使用 Qt 內建比例 2.0 / 1.5 / 1.2 / 1.0 / 0.8 倍。這個比例本身接近

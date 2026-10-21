@@ -10,19 +10,24 @@
 
 from __future__ import annotations
 
+import math
+
 from PyQt6.QtCore import QByteArray, QPointF, QRectF, Qt
 from PyQt6.QtGui import (
     QColor,
+    QFont,
+    QFontMetricsF,
     QGuiApplication,
     QIcon,
     QImage,
     QPainter,
+    QPen,
     QPixmap,
     QPolygonF,
 )
 from PyQt6.QtSvg import QSvgRenderer
 
-from . import config, resources
+from . import config, resources, styles
 
 # 快取鍵為 (名稱, 顏色, 尺寸, 裝置像素比)，避免每次重繪都重新解析 SVG
 _pixmap_cache: dict[tuple[str, str, int, float], QPixmap] = {}
@@ -143,6 +148,88 @@ def checkbox_pixmap(checked: bool, color: str, accent: str, size: int = 15) -> Q
     result = QPixmap.fromImage(image)
     result.setDevicePixelRatio(dpr)
     return result
+
+
+def button_image(
+    label: str,
+    font: QFont,
+    variant: str,
+    state: str,
+    colors: dict[str, str],
+    max_width: float,
+    dpr: float,
+) -> tuple[QImage, bool]:
+    """畫一顆 Markdown 按鈕（[文字](連結){.button}），回傳 (圖, 標籤有沒有被截斷)。
+
+    variant：primary（實心）／secondary（外框）。state：normal／hover／pressed／
+    focus（鍵盤 Tab 選到）。四周固定留 BUTTON_FOCUS_MARGIN 的透明邊給焦點框，
+    各狀態的圖尺寸完全相同——換狀態只換圖、不會讓文件重排。
+
+    font 要用像素字級（setPixelSize），理由同 browser._broken_image：點數靠
+    「畫布的邏輯 DPI」換算，量測與畫在 QImage 上的 DPI 不一致時字會被裁掉。
+    """
+    metrics = QFontMetricsF(font)
+    margin = config.BUTTON_FOCUS_MARGIN
+    height = round(metrics.height() * config.BUTTON_HEIGHT_RATIO)
+    pad = round(font.pixelSize() * config.BUTTON_PADDING_EM)
+    room = max(0.0, max_width - 2 * margin - 2 * pad)
+    text = label
+    elided = metrics.horizontalAdvance(label) > room
+    if elided:
+        text = metrics.elidedText(label, Qt.TextElideMode.ElideRight, room)
+    width = math.ceil(metrics.horizontalAdvance(text)) + 2 * pad + 2 * margin
+    total_height = height + 2 * margin
+
+    image = QImage(
+        max(1, math.ceil(width * dpr)),
+        max(1, math.ceil(total_height * dpr)),
+        QImage.Format.Format_ARGB32_Premultiplied,
+    )
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    painter.scale(dpr, dpr)
+
+    body = QRectF(margin, margin, width - 2 * margin, height)
+    radius = height * config.BUTTON_RADIUS_RATIO
+    if variant == "secondary":
+        accent = QColor(colors["accent"])
+        fill = {"hover": colors["hover_bg"], "pressed": colors["pressed_bg"]}.get(state)
+        painter.setBrush(QColor(*styles.rgba(fill)) if fill else Qt.BrushStyle.NoBrush)
+        pen = QPen(accent)
+        pen.setWidthF(1.2)
+        painter.setPen(pen)
+        painter.drawRoundedRect(body.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
+        text_color = accent
+    else:
+        background = QColor(colors["button_bg"])
+        # 變暗而不是變亮：白字的對比只會更高（變亮的話深色主題會掉到 2.6:1）
+        if state == "hover":
+            background = background.darker(115)
+        elif state == "pressed":
+            background = background.darker(130)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(background)
+        painter.drawRoundedRect(body, radius, radius)
+        text_color = QColor(colors["button_text"])
+
+    if state == "focus":
+        # 用內文字色畫框：實心按鈕本身就是 accent 色，用 accent 畫框會和按鈕黏成一塊
+        ring = QPen(QColor(colors["text"]))
+        ring.setWidthF(2.0)
+        painter.setPen(ring)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(
+            QRectF(1, 1, width - 2, total_height - 2), radius + 2, radius + 2
+        )
+
+    painter.setFont(font)
+    painter.setPen(text_color)
+    painter.drawText(body, Qt.AlignmentFlag.AlignCenter, text)
+    painter.end()
+    image.setDevicePixelRatio(dpr)
+    return image, elided
 
 
 def clear_cache() -> None:

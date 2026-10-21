@@ -15,6 +15,8 @@ Qt 認得的等效結構（而不是用正規表達式改字串，以免誤傷�
   <table>       -> 加上 class="data" 以便和上述包裝用表格區分樣式
   - [ ] / - [x] -> <img src="mdres:checkbox-off|on">（由 viewer 以 QPainter 繪製；
                    緊密清單與項目之間有空行的鬆散清單都認，註腳定義不算）
+  [文字](連結){.button} -> <a href="連結"><img src="mdbutton:..." alt="文字"></a>
+                   （由 browser 以 QPainter 畫成圓角按鈕；只放按鈕的段落加 class="btnblock"）
   標題 id       -> 於標題開頭插入 <a name="id"> 讓 #錨點 連結可以跳轉
   ```mermaid    -> <img src="mermaid:鍵">（前處理階段攔截，由 app/mermaid 解析並繪製；
                    不支援的類型或解析失敗則保留原始碼區塊並在前面加一行標示）
@@ -31,7 +33,7 @@ from markdown.inlinepatterns import SimpleTagInlineProcessor
 from markdown.preprocessors import Preprocessor
 from markdown.treeprocessors import Treeprocessor
 
-from . import mermaid
+from . import config, mermaid
 from .language import t
 
 # 任務清單語法：位於清單項目開頭的 [ ] 或 [x]
@@ -46,6 +48,20 @@ _PRE_OPEN_RE = re.compile(r"<pre[^>]*>")
 CHECKBOX_SCHEME = "mdres"
 CHECKBOX_ON = f"{CHECKBOX_SCHEME}:checkbox-on"
 CHECKBOX_OFF = f"{CHECKBOX_SCHEME}:checkbox-off"
+
+# 按鈕 [文字](連結){.button}：<img src="mdbutton:變體/序號/縮排層數/表格欄數">，
+# 由 browser.loadResource 畫。標籤放在 alt，不放進網址——網址只帶畫圖要的參數，
+# 省掉百分比編碼的二次解碼與 `.`／`..` 被正規化掉這類坑。
+BUTTON_SCHEME = "mdbutton"
+BUTTON_VARIANTS = ("primary", "secondary")
+# 會讓按鈕可用寬度變窄的容器：清單、引言、定義（縮排），表格儲存格另計欄數
+_BUTTON_INDENT_TAGS = {"li", "blockquote", "dd"}
+
+# Treeprocessor 階段還沒展開的佔位符：行內 HTML 與實體（&amp;、<kbd>）收在
+# htmlStash，文字裡只剩 STX wzxhzdk:N ETX。（反斜線跳脫 \* 的 STX 字碼 ETX 不用管：
+# 後面的 unescape 處理器連屬性值都會還原，alt 拿到的就是 *）
+_STASH_PLACEHOLDER_RE = re.compile("\x02wzxhzdk:(\\d+)\x03")
+_TAG_RE = re.compile(r"<[^>]*>")
 
 # ── 裸網址自動連結（GFM autolink 子集） ──────────────────────────────────────
 # 三個具名群組：url（http/https scheme）、www（www. 起頭）、email（郵件地址）。
@@ -210,6 +226,7 @@ class QtRichTextTreeprocessor(Treeprocessor):
         parents = {child: parent for parent in root.iter() for child in parent}
 
         self._convert_task_items(root, parents)
+        self._convert_buttons(root, parents)
         self._tag_image_paragraphs(root)
         self._convert_blocks(root, parents)
         self._mark_data_tables(root)
@@ -305,6 +322,105 @@ class QtRichTextTreeprocessor(Treeprocessor):
             holder.text = ""
             box.tail = remainder
             holder.insert(0, box)
+
+    # -- 按鈕 ----------------------------------------------------------------
+    def _convert_buttons(self, root: ET.Element, parents: dict) -> None:
+        """把 class 含 button 的連結（`[文字](連結){.button}`）換成按鈕圖片。
+
+        Qt 的行內元素沒有 padding 與圓角，「真文字＋圓角底色」做不到，只能
+        自己畫：<a> 裡面換成一張 <img src="mdbutton:...">，href 與 title 留著，
+        點擊、Tab、Enter、游標、狀態列就全都和一般連結一樣。
+
+        序號用這一趟的區域變數、從 1 開始：轉換器是重用的，同一份文字轉兩次
+        輸出要逐字元相同（渲染快取靠這一點）。
+        """
+        serial = 0
+        converted: list[ET.Element] = []
+        for link in list(root.iter("a")):
+            classes = (link.get("class") or "").split()
+            if "button" not in classes or not link.get("href"):
+                continue
+            # 圖片連結維持原樣：圖本身就是可點的東西，再包一層按鈕反而看不到圖
+            if any(child.tag == "img" for child in link.iter()):
+                continue
+            label = self._plain_text(link)
+            if not label:
+                continue
+
+            serial += 1
+            variant = "secondary" if "secondary" in classes else "primary"
+            # columns 是所在表格列的儲存格數，0 表示不在表格裡
+            depth, columns = 0, 0
+            node = parents.get(link)
+            while node is not None:
+                if node.tag in _BUTTON_INDENT_TAGS:
+                    depth += 1
+                elif node.tag in ("td", "th"):
+                    row = parents.get(node)
+                    if row is not None:
+                        columns = max(columns, sum(1 for c in row if c.tag in ("td", "th")))
+                node = parents.get(node)
+
+            for child in list(link):
+                link.remove(child)
+            link.text = None
+            link.append(
+                ET.Element(
+                    "img",
+                    {
+                        "src": f"{BUTTON_SCHEME}:{variant}/{serial}/{depth}/{columns}",
+                        "alt": label,
+                        "class": "mdbutton",
+                        # 預設是底邊對齊基線，按鈕會把整行往上撐、比旁邊的字高一截
+                        "style": "vertical-align: middle",
+                    },
+                )
+            )
+            # 太長的標籤畫的時候會被截斷；作者沒寫 title 就補上全文當 tooltip
+            if not link.get("title") and len(label) > config.BUTTON_TITLE_CHARS:
+                link.set("title", label)
+            converted.append(link)
+
+        if converted:
+            self._tag_button_paragraphs(root, set(converted))
+
+    def _plain_text(self, element: ET.Element) -> str:
+        """元素裡看得到的文字，佔位符還原、空白壓成一個。
+
+        這個 treeprocessor 比展開 htmlStash 的後處理早跑：`[Q &amp; A]` 的文字
+        還是 `Q STX wzxhzdk:0 ETX A`，直接放進 alt，後處理會把原始 HTML 塞進屬性值
+        （`<kbd>` 就變成裸的標籤），畫出來是控制字元。
+        """
+        stash = self.md.htmlStash.rawHtmlBlocks
+
+        def stashed(match: re.Match) -> str:
+            index = int(match.group(1))
+            raw = stash[index] if index < len(stash) else ""
+            if not isinstance(raw, str):
+                return ""
+            # <br> 是換行，在一行的按鈕上當空白；其他標籤（<kbd> 之類）只留內文
+            if raw.lstrip().lower().startswith("<br"):
+                return " "
+            return html.unescape(_TAG_RE.sub("", raw))
+
+        text = _STASH_PLACEHOLDER_RE.sub(stashed, "".join(element.itertext()))
+        return " ".join(text.split())
+
+    @staticmethod
+    def _tag_button_paragraphs(root: ET.Element, buttons: set) -> None:
+        """只放按鈕的段落改回 100% 行高（理由同 imgblock：Qt 把行高倍率套到
+        圖片所在的行框，按鈕下方會多出一截空白）。間距照一般段落。"""
+        for paragraph in root.iter("p"):
+            children = list(paragraph)
+            if not children or any(child not in buttons for child in children):
+                continue
+            if (paragraph.text or "").strip() or any(
+                (child.tail or "").strip() for child in children
+            ):
+                continue
+            classes = (paragraph.get("class") or "").split()
+            classes.append("btnblock")
+            paragraph.set("class", " ".join(classes).strip())
 
     # -- 圖片段落 ------------------------------------------------------------
     def _tag_image_paragraphs(self, root: ET.Element) -> None:

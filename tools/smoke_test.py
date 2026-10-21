@@ -8117,11 +8117,739 @@ def section_task_list(args) -> None:
         pump(150)
 
 
+def section_image_width(args) -> None:
+    """圖片寬度與重繪：寬圖、破圖佔位不凸出內文欄；搜尋列推進文件的圖不殘留。
+
+    兩個都是做按鈕時順便查到的既有問題：
+    - 圖片縮放用「可視寬度減邊距」，沒扣掉內文寬度上限的左右留白——欄寬 900、
+      視窗 1470 時圖被放到 1440，整份文件凸出去，底下冒出橫向捲軸。
+    - 搜尋列用 addResource 把高亮圖推進文件，推進去的圖不會被 setHtml 清掉、
+      又優先於 loadResource：搜尋過再關掉，之後換字級、主題，圖表都不重畫。
+    """
+    from PyQt6.QtCore import QEventLoop, QTimer, QUrl
+    from PyQt6.QtGui import QColor, QImage, QTextDocument
+    from PyQt6.QtWidgets import QApplication
+
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    image_type = QTextDocument.ResourceType.ImageResource.value
+    folder = tempfile.mkdtemp(prefix="mdreader-imgwidth-")
+    wide = os.path.join(folder, "wide.png")
+    picture = QImage(2400, 120, QImage.Format.Format_RGB32)
+    picture.fill(QColor("#336699"))
+    picture.save(wide)
+    filler = "".join(f"第 {i} 段內文，讓文件長到出現直向捲軸。\n\n" for i in range(60))
+    wide_doc = os.path.join(folder, "wide.md")
+    wide_again = os.path.join(folder, "wide-again.md")
+    for target in (wide_doc, wide_again):
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("# 寬圖\n\n![寬圖](wide.png)\n\n" + filler)
+    broken_doc = os.path.join(folder, "broken.md")
+    with open(broken_doc, "w", encoding="utf-8") as handle:
+        handle.write("![載不到的圖](" + "很長的資料夾名稱/" * 60 + "x.png)\n\n" + filler)
+    diagram_doc = os.path.join(folder, "diagram.md")
+    with open(diagram_doc, "w", encoding="utf-8") as handle:
+        handle.write("# 圖\n\n```mermaid\nflowchart LR\n  A[甲節點] --> B[乙節點]\n```\n\n")
+    other_doc = os.path.join(folder, "other.md")
+    with open(other_doc, "w", encoding="utf-8") as handle:
+        handle.write("# 另一份\n")
+
+    settings = _settings_handle()
+    v = MarkdownViewer()
+    try:
+        v.set_content_width(900)
+        v.resize(1470, 900)
+        v.show()
+        pump(300)
+        v.open_path(wide_doc, push_history=False)
+        pump(400)
+        b = v.browser
+
+        def picture_width() -> int:
+            loaded = b.document().resource(image_type, QUrl.fromLocalFile(wide))
+            return loaded.width() if isinstance(loaded, QImage) else -1
+
+        check("限寬 900、視窗 1470：寬圖縮到內文欄寬以內，沒有橫向捲軸",
+              0 < picture_width() <= b.column_width()
+              and b.horizontalScrollBar().maximum() == 0,
+              f"圖寬={picture_width()} 欄寬={b.column_width()} "
+              f"橫向捲軸={b.horizontalScrollBar().maximum()}")
+
+        # 從沒有直向捲軸的短文件切過去：圖載入時捲軸還沒出現，欄寬是照沒有捲軸算的
+        v.set_content_width(0)
+        v.open_path(other_doc, push_history=False)
+        v.resize(800, 700)
+        pump(600)
+        v.open_path(wide_again, push_history=False)
+        pump(400)
+        check("不限寬、視窗 800：直向捲軸出現後寬圖也不凸出去",
+              b.verticalScrollBar().maximum() > 0
+              and b.horizontalScrollBar().maximum() == 0,
+              f"圖寬={picture_width()} 欄寬={b.column_width()} "
+              f"橫向捲軸={b.horizontalScrollBar().maximum()}")
+
+        v.resize(1470, 900)
+        pump(600)
+        v.set_content_width(720)
+        pump(300)
+        check("內文寬度從不限切到 720：寬圖照新欄寬重畫，沒有橫向捲軸",
+              0 < picture_width() <= 720 and b.horizontalScrollBar().maximum() == 0,
+              f"圖寬={picture_width()} 橫向捲軸={b.horizontalScrollBar().maximum()}")
+
+        v.set_content_width(900)
+        v.open_path(broken_doc, push_history=False)
+        pump(400)
+        check("破圖佔位（超長路徑）也不凸出內文欄",
+              v.browser.horizontalScrollBar().maximum() == 0,
+              f"橫向捲軸={v.browser.horizontalScrollBar().maximum()}")
+    finally:
+        v.close()
+        pump(150)
+        settings.remove(config.KEY_CONTENT_WIDTH)
+
+    v = MarkdownViewer()
+    try:
+        v.resize(1000, 760)
+        v.show()
+        pump(300)
+        v.open_path(diagram_doc, push_history=False)
+        pump(400)
+        bar = v.find_bar
+        images = bar._diagram_images()
+        url = QUrl(f"mermaid:{images[0][1]}") if images else QUrl()
+
+        def diagram() -> QImage | None:
+            loaded = v.browser.document().resource(image_type, url)
+            return loaded if isinstance(loaded, QImage) else None
+
+        start = diagram()
+        v.show_find()
+        pump(200)
+        bar.input.setText("甲節點")
+        pump(bar.DEBOUNCE_MS + 300)
+        check("前提：搜尋到圖表裡的字，高亮圖推進了文件",
+              bool(images) and bool(bar._pushed), f"圖={len(images)} 推過={bar._pushed}")
+        bar.deactivate()
+        pump(200)
+        size = v._font_point_size
+        v._set_font_point_size(size + 4)
+        pump(400)
+        bigger = diagram()
+        check("搜尋過再關掉搜尋列，調大字級後圖表照新字級重畫（推進去的圖沒有殘留）",
+              start is not None and bigger is not None and bigger.width() > start.width(),
+              f"原本={None if start is None else start.size()} "
+              f"字級 +4 後={None if bigger is None else bigger.size()}")
+        v._set_font_point_size(size)
+        pump(300)
+
+        v.show_find()
+        pump(200)
+        bar.input.setText("甲節點")
+        pump(bar.DEBOUNCE_MS + 300)
+        pinned = diagram()
+        before_key = pinned.cacheKey() if pinned is not None else None
+        v.apply_theme("dark" if v._theme == "light" else "light")
+        pump(500)
+        repainted = diagram()
+        check("搜尋列開著時換主題：高亮圖依新主題重畫，不是留著舊的那張",
+              repainted is not None and repainted.cacheKey() != before_key
+              and bool(bar._pushed),
+              f"推過={bar._pushed}")
+
+        first_doc = v.browser.document()
+        highlighted = diagram()
+        highlighted_key = highlighted.cacheKey() if highlighted is not None else None
+        v.open_path(other_doc, new_tab=True)
+        pump(400)
+        left_behind = first_doc.resource(image_type, url)
+        check("換到別的分頁時，舊分頁裡推進去的高亮圖被撤掉",
+              isinstance(left_behind, QImage) and left_behind.cacheKey() != highlighted_key,
+              "舊分頁的文件還拿得到推進去的那張高亮圖")
+    finally:
+        v.close()
+        pump(150)
+
+
+def section_buttons(args) -> None:
+    """Markdown 按鈕 [文字](連結){.button}：轉換、繪製、互動。
+
+    Qt 的行內元素沒有 padding 與圓角，按鈕是 <a> 裡一張自己畫的圖片
+    （mdbutton:變體/序號/縮排層數/表格欄數）。滑鼠移上去、按下、Tab 選到
+    是改那個字元的圖片名稱（網址最後一段帶狀態），不是 addResource 推圖——
+    推進去的圖不會被 setHtml 清掉，換主題、字級後按鈕會卡在舊圖。
+    """
+    import html as html_module
+
+    from PyQt6.QtCore import QEvent, QEventLoop, QPoint, QPointF, Qt, QTimer, QUrl
+    from PyQt6.QtGui import (
+        QColor, QFontMetricsF, QImage, QMouseEvent, QTextCursor, QTextDocument,
+    )
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication
+
+    from app import browser as browser_mod
+    from app import document, icons, styles
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    def convert(src: str) -> str:
+        """轉換丟例外時記成失敗、回傳空字串，讓後面那條檢查照常變紅。"""
+        try:
+            return document.markdown_to_html(src, "light")
+        except Exception as exc:  # noqa: BLE001
+            check(f"按鈕轉換時丟出例外（輸入 {src[:24]!r}）", False,
+                  f"{type(exc).__name__}: {exc}")
+            return ""
+
+    button_re = re.compile(
+        r'<img alt="([^"]*)" class="mdbutton" src="mdbutton:([^"]+)" '
+        r'style="vertical-align: middle" />')
+
+    def buttons(text: str) -> list[tuple[str, str]]:
+        return [(html_module.unescape(alt), src) for alt, src in button_re.findall(text)]
+
+    # ---- 轉換 ---------------------------------------------------------------
+    html = convert("[開啟說明](docs/a.md){.button}")
+    check("按鈕轉換：連結裡換成 mdbutton 圖片，href 保留、標籤放在 alt、段落標 btnblock",
+          '<p class="btnblock"><a class="button" href="docs/a.md"><img alt="開啟說明" '
+          'class="mdbutton" src="mdbutton:primary/1/0/0" style="vertical-align: middle" />'
+          '</a></p>' in html, html)
+
+    forms = {
+        "{: .button }": "[甲](a.md){: .button }",
+        "參考式": "[乙][r]{.button}\n\n[r]: https://example.com",
+        "角括號網址": "<https://example.com>{.button}",
+        "帶 title": '[丙](c.md "提示"){.button}',
+    }
+    results = {name: convert(src) for name, src in forms.items()}
+    check("按鈕轉換：attr_list 的各種寫法（{: }、參考式、角括號網址、帶 title）都變按鈕",
+          all(len(buttons(h)) == 1 for h in results.values())
+          and 'title="提示"' in results["帶 title"],
+          str({name: len(buttons(h)) for name, h in results.items()}))
+
+    secondary = convert("[甲](a){.button .secondary} [乙](b){#go .button .secondary}")
+    upper = convert("[丙](c){.Button}")
+    check("按鈕轉換：.secondary 是外框樣式；class 大小寫不同（.Button）不轉",
+          [src.split("/")[0] for _alt, src in buttons(secondary)] == ["secondary", "secondary"]
+          and not buttons(upper),
+          f"{buttons(secondary)} {buttons(upper)}")
+
+    skipped = {
+        "空標籤": "[](x){.button}",
+        "圖片連結": "[![圖](a.png)](x){.button}",
+        "圖片加文字的連結": "[![圖](a.png) 下載](x){.button}",
+        "{.button} 前有空白": "[甲](x) {.button}",
+        "class 是 buttons": "[甲](x){.buttons}",
+        "沒有連結目標": "[甲](){.button}",
+    }
+    leftovers = {name: len(buttons(convert(src))) for name, src in skipped.items()}
+    check("按鈕轉換：空標籤、圖片連結、{.button} 前有空白、class 不是 button、沒有連結目標都不轉",
+          not any(leftovers.values()), str(leftovers))
+
+    html = convert("[Q &amp; A](x){.button} [版權 &copy; 2026](x){.button} "
+                   "[按 <kbd>Ctrl</kbd> 鍵](x){.button} [a<br>b](x){.button} [a \\* b](x){.button}")
+    check("按鈕標籤的佔位符還原：&amp;、&copy;、<kbd>、<br>、\\* 都變回正常文字",
+          [alt for alt, _src in buttons(html)] == ["Q & A", "版權 © 2026", "按 Ctrl 鍵", "a b", "a * b"]
+          and "\x02" not in html and "wzxhzdk" not in html,
+          str([alt for alt, _src in buttons(html)]))
+
+    html = convert("[**粗體**   按鈕](x){.button}")
+    check("按鈕標籤的格式被壓平（粗體只留文字、連續空白壓成一個）",
+          [alt for alt, _src in buttons(html)] == ["粗體 按鈕"], html)
+
+    source = "[甲](a){.button} [乙](b){.button}\n\n- [丙](c){.button}\n"
+    first, second = convert(source), convert(source)
+    serials = [src.split("/")[1] for _alt, src in buttons(first)]
+    check("按鈕序號從 1 起、互不重複；同一份文字轉兩次結果逐字相同",
+          serials == ["1", "2", "3"] and first == second, f"{serials} 相同={first == second}")
+
+    html = convert("- 外\n    - [甲](a){.button}\n\n> [乙](b){.button}\n\n"
+                   "| 欄 | 欄 |\n|---|---|\n| [丙](c){.button} | d |\n")
+    check("按鈕網址記下縮排層數與表格欄數（巢狀清單 2、引言 1、兩欄表格 2）",
+          [src for _alt, src in buttons(html)]
+          == ["primary/1/2/0", "primary/2/1/0", "primary/3/0/2"],
+          str(buttons(html)))
+
+    alone = convert("[甲](a){.button} [乙](b){.button}")
+    mixed = convert("文字 [甲](a){.button}")
+    check("只放按鈕的段落標 btnblock，和文字同段的不標",
+          '<p class="btnblock">' in alone and "btnblock" not in mixed, f"{alone} | {mixed}")
+
+    long_label = "這是一顆標籤超過二十個字的按鈕會自動補上提示文字"
+    auto = convert(f"[{long_label}](a){{.button}}")
+    short = convert("[短標籤](a){.button}")
+    kept = convert(f'[{long_label}](a "作者的提示"){{.button}}')
+    check("長標籤沒寫 title 時自動補全文當提示；短的不補；作者寫的不蓋掉",
+          f'title="{long_label}"' in auto and "title=" not in short
+          and 'title="作者的提示"' in kept, f"{auto} | {short} | {kept}")
+
+    # ---- 繪製 ---------------------------------------------------------------
+    image_type = QTextDocument.ResourceType.ImageResource.value
+    folder = tempfile.mkdtemp(prefix="mdreader-buttons-")
+
+    def write(name: str, text: str) -> str:
+        path = os.path.join(folder, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return path
+
+    row_doc = write("row.md",
+                    "[主要](https://example.com/a){.button} "
+                    "[次要](https://example.com/b){.button .secondary} "
+                    "[第三](https://example.com/c){.button}\n\n"
+                    + "".join(f"第 {i} 段內文。\n\n" for i in range(60)))
+
+    def button_positions(browser) -> list[int]:
+        found = []
+        doc = browser.document()
+        block = doc.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                fragment = it.fragment()
+                fmt = fragment.charFormat()
+                if fmt.isImageFormat() and fmt.toImageFormat().name().startswith("mdbutton:"):
+                    found.append(fragment.position())
+                it += 1
+            block = block.next()
+        return found
+
+    def name_at(browser, position: int) -> str:
+        cursor = QTextCursor(browser.document())
+        cursor.setPosition(position + 1)
+        return cursor.charFormat().toImageFormat().name()
+
+    def center_of(browser, position: int, fraction: float = 0.5) -> QPoint:
+        doc = browser.document()
+        block = doc.findBlock(position)
+        line = block.layout().lineForTextPosition(position - block.position())
+        left = line.cursorToX(position - block.position())
+        right = line.cursorToX(position - block.position() + 1)
+        left = left[0] if isinstance(left, tuple) else left
+        right = right[0] if isinstance(right, tuple) else right
+        rect = doc.documentLayout().blockBoundingRect(block)
+        return QPoint(int(rect.left() + left + (right - left) * fraction
+                          - browser.horizontalScrollBar().value()),
+                      int(rect.top() + line.y() + line.height() / 2
+                          - browser.verticalScrollBar().value()))
+
+    def loaded(browser, name: str) -> QImage | None:
+        try:
+            image = browser.loadResource(image_type, QUrl(name))
+        except Exception:  # noqa: BLE001
+            return None
+        return image if isinstance(image, QImage) and not image.isNull() else None
+
+    def pixel(image: QImage, x: float, y: float) -> QColor:
+        dpr = image.devicePixelRatio()
+        return image.pixelColor(int(x * dpr), int(y * dpr))
+
+    def luminance(colour: QColor) -> float:
+        def channel(value: float) -> float:
+            return value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4
+        return (0.2126 * channel(colour.redF()) + 0.7152 * channel(colour.greenF())
+                + 0.0722 * channel(colour.blueF()))
+
+    def contrast(a: QColor, b: QColor) -> float:
+        high, low = sorted((luminance(a), luminance(b)), reverse=True)
+        return (high + 0.05) / (low + 0.05)
+
+    margin = config.BUTTON_FOCUS_MARGIN
+    clicks: list[str] = []
+    v = MarkdownViewer()
+    v._open_external = lambda url: clicks.append(url.toString())
+    try:
+        v.resize(1000, 700)
+        v.show()
+        pump(300)
+        v.apply_theme("light")
+        v.open_path(row_doc, push_history=False)
+        pump(400)
+        b = v.browser
+        positions = button_positions(b)
+        check("前提：這份文件有三顆按鈕", len(positions) == 3, str(positions))
+        first_name = "mdbutton:primary/1/0/0"
+
+        image = loaded(b, first_name)
+        font = b.button_font()
+        metrics = QFontMetricsF(font)
+        expected_height = round(metrics.height() * config.BUTTON_HEIGHT_RATIO) + 2 * margin
+        logical = (image.width() / image.devicePixelRatio(),
+                   image.height() / image.devicePixelRatio()) if image else (0, 0)
+        check("按鈕畫得出來：高度＝標籤行高 × 倍數＋焦點邊",
+              image is not None and abs(logical[1] - expected_height) <= 1,
+              f"圖={logical} 預期高={expected_height}")
+        pad = round(font.pixelSize() * config.BUTTON_PADDING_EM)
+        check("按鈕寬度＝標籤寬＋兩側內距＋焦點邊",
+              abs(logical[0] - (metrics.horizontalAdvance("主要") + 2 * pad + 2 * margin)) <= 1.5,
+              f"寬={logical[0]} 標籤={metrics.horizontalAdvance('主要'):.1f} 內距={pad}")
+
+        middle = margin + (logical[1] - 2 * margin) / 2
+        light = styles.palette("light")
+        check("淺色主題的實心按鈕底色是 button_bg",
+              image is not None and pixel(image, margin + 2, middle).name() == light["button_bg"],
+              pixel(image, margin + 2, middle).name() if image else "沒有圖")
+
+        hover = loaded(b, first_name + "/hover")
+        pressed = loaded(b, first_name + "/pressed")
+        normal_lum = luminance(pixel(image, margin + 2, middle)) if image else 0
+        check("滑鼠移上去、按下的底色依序變暗（白字對比只會更高）",
+              hover is not None and pressed is not None
+              and normal_lum > luminance(pixel(hover, margin + 2, middle))
+              > luminance(pixel(pressed, margin + 2, middle)),
+              f"{pixel(image, margin + 2, middle).name()} "
+              f"{pixel(hover, margin + 2, middle).name() if hover else '-'} "
+              f"{pixel(pressed, margin + 2, middle).name() if pressed else '-'}")
+
+        ratios = {theme: contrast(QColor(styles.palette(theme)["button_text"]),
+                                  QColor(styles.palette(theme)["button_bg"]))
+                  for theme in ("light", "dark")}
+        check("兩種主題的按鈕字對底色對比都至少 4.5:1",
+              all(r >= 4.5 for r in ratios.values()),
+              str({k: round(r, 2) for k, r in ratios.items()}))
+
+        second_name = "mdbutton:secondary/2/0/0"
+        outline = loaded(b, second_name)
+        outline_hover = loaded(b, second_name + "/hover")
+        inside = pixel(outline_hover, margin + 4, middle) if outline_hover else QColor()
+        check("外框按鈕：平常中間透明；滑鼠移上去鋪半透明底（不是被塗成不透明的黑）",
+              outline is not None and pixel(outline, margin + 4, middle).alpha() == 0
+              and 0 < inside.alpha() < 255,
+              f"平常 alpha={pixel(outline, margin + 4, middle).alpha() if outline else '-'} "
+              f"hover={inside.name(QColor.NameFormat.HexArgb)}")
+
+        focused = loaded(b, first_name + "/focus")
+        ring = pixel(focused, 1.5, middle) if focused else QColor()
+        check("Tab 選到的按鈕外圍有焦點框，平常那一圈是透明的",
+              focused is not None and ring.alpha() > 128 and image is not None
+              and pixel(image, 1.5, middle).alpha() == 0,
+              f"焦點框={ring.name(QColor.NameFormat.HexArgb)}")
+
+        single, _ = icons.button_image("主要", font, "primary", "normal", light, 2000, 1.0)
+        double, _ = icons.button_image("主要", font, "primary", "normal", light, 2000, 2.0)
+        check("DPR 2 時實體像素加倍、邏輯尺寸不變",
+              abs(double.width() - 2 * single.width()) <= 2
+              and double.devicePixelRatio() == 2.0,
+              f"1x={single.size()} 2x={double.size()} dpr={double.devicePixelRatio()}")
+
+        seen_fonts: list[str] = []
+        real_button_image = icons.button_image
+
+        def spying_button_image(label, used_font, *rest):
+            seen_fonts.append(used_font.family())
+            return real_button_image(label, used_font, *rest)
+
+        icons.button_image = spying_button_image
+        try:
+            b.set_language("en")
+            loaded(b, first_name)
+            b.set_language("zh_TW")
+            loaded(b, first_name)
+        finally:
+            icons.button_image = real_button_image
+        check("按鈕字型跟內文一樣隨介面語言換（英文 Segoe UI、中文微軟正黑體）",
+              seen_fonts == ["Segoe UI", "Microsoft JhengHei"], str(seen_fonts))
+
+        bad = ["mdbutton:foo", "mdbutton:primary/x/0/0", "mdbutton:primary/1/0",
+               "mdbutton:weird/1/0/0", "mdbutton:primary/99/0/0", "mdbutton:primary/1/0/0/blink"]
+        survived = {name: loaded(b, name) is not None for name in bad}
+        check("手寫的怪 mdbutton 網址退回破圖佔位，不丟例外",
+              all(survived.values()), str(survived))
+
+        amp_doc = write("amp.md", "[Q &amp; A](https://example.com/q){.button}\n")
+        v.open_path(amp_doc, push_history=False)
+        pump(300)
+        check("閱讀區拿到的按鈕標籤是還原後的文字（&amp; 變回 &）",
+              list(v.browser._button_labels.values()) == ["Q & A"],
+              str(v.browser._button_labels))
+        v.open_path(row_doc, push_history=False)
+        pump(300)
+        check("含按鈕（沒有截斷）的文件不算可縮放圖片，拉視窗不必重新渲染",
+              not v._tab.has_scalable_images and not b.buttons_outgrown(),
+              f"scalable={v._tab.has_scalable_images} outgrown={b.buttons_outgrown()}")
+
+        # ---- 互動 -----------------------------------------------------------
+        point = center_of(b, positions[0])
+        QTest.mouseMove(b.viewport(), point)
+        pump(80)
+        check("滑鼠移到按鈕上游標變成手指",
+              b.viewport().cursor().shape() == Qt.CursorShape.PointingHandCursor,
+              str(b.viewport().cursor().shape()))
+
+        QTest.mouseMove(b.viewport(), center_of(b, positions[1]))
+        pump(60)
+        names = [name_at(b, p) for p in positions]
+        check("滑鼠移上去只換那一顆：第二顆是 hover，其他維持一般",
+              names == [first_name, second_name + "/hover", "mdbutton:primary/3/0/0"], str(names))
+        # 指在右半邊：hitTest 這時回傳的是圖片後面那個位置
+        QTest.mouseMove(b.viewport(), center_of(b, positions[2], 0.8))
+        pump(60)
+        names = [name_at(b, p) for p in positions]
+        check("移到另一顆（指在它的右半邊）時前一顆恢復一般",
+              names == [first_name, second_name, "mdbutton:primary/3/0/0/hover"], str(names))
+
+        QApplication.sendEvent(b.viewport(), QEvent(QEvent.Type.Leave))
+        pump(60)
+        check("滑鼠離開閱讀區（viewport 收到 Leave）按鈕恢復一般",
+              name_at(b, positions[2]) == "mdbutton:primary/3/0/0" and b._hover_pos is None,
+              name_at(b, positions[2]))
+
+        point = center_of(b, positions[0])
+        QTest.mouseMove(b.viewport(), point)
+        pump(40)
+        QTest.mousePress(b.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+        pump(40)
+        during = name_at(b, positions[0])
+        QTest.mouseRelease(b.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+        pump(80)
+        after = name_at(b, positions[0])
+        check("按下換成 pressed，放開後回到 hover",
+              during == first_name + "/pressed" and after == first_name + "/hover",
+              f"按著={during} 放開={after}")
+        check("點按鈕走一般連結的路：外部網址交給 _open_external",
+              clicks == ["https://example.com/a"], str(clicks))
+
+        real_cursor = browser_mod.QCursor
+        target_global = b.viewport().mapToGlobal(point)
+
+        class FixedCursor:
+            @staticmethod
+            def pos():
+                return target_global
+
+        browser_mod.QCursor = FixedCursor
+        try:
+            b.verticalScrollBar().setValue(300)
+            pump(80)
+            scrolled_hover = b._hover_pos
+            name_after_scroll = name_at(b, positions[0])
+            b.verticalScrollBar().setValue(0)
+            pump(80)
+            back_hover = b._hover_pos
+        finally:
+            browser_mod.QCursor = real_cursor
+        check("滾輪捲走後依游標位置重算：按鈕離開游標就不再亮，捲回來又亮",
+              scrolled_hover is None and name_after_scroll == first_name
+              and back_hover == positions[0],
+              f"捲走={scrolled_hover} {name_after_scroll} 捲回={back_hover}")
+        QApplication.sendEvent(b.viewport(), QEvent(QEvent.Type.Leave))
+        pump(40)
+
+        hovered_targets: list[str] = []
+        b.highlighted.connect(lambda url: hovered_targets.append(url.toString()))
+        b.setFocus()
+        start = QTextCursor(b.document())
+        start.setPosition(0)
+        b.setTextCursor(start)
+        QTest.keyClick(b, Qt.Key.Key_Tab)
+        pump(60)
+        check("Tab 選到按鈕：畫焦點框，狀態列收到連結目標",
+              name_at(b, positions[0]) == first_name + "/focus"
+              and "https://example.com/a" in hovered_targets,
+              f"{name_at(b, positions[0])} {hovered_targets}")
+        clicks.clear()
+        QTest.keyClick(b, Qt.Key.Key_Return)
+        pump(80)
+        check("Tab 選到按鈕後按 Enter 會觸發連結", clicks == ["https://example.com/a"], str(clicks))
+        point = center_of(b, positions[0])
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point)
+        pump(80)
+        QApplication.sendEvent(b.viewport(), QEvent(QEvent.Type.Leave))
+        pump(60)
+        check("滑鼠點過之後不再畫鍵盤焦點框（同 :focus-visible）",
+              name_at(b, positions[0]) == first_name, name_at(b, positions[0]))
+
+        QTest.mouseMove(b.viewport(), center_of(b, positions[1]))
+        pump(60)
+        v.apply_theme("dark")
+        pump(400)
+        positions = button_positions(b)
+        dark_image = loaded(b, first_name)
+        names = [name_at(b, p) for p in positions]
+        check("換主題後按鈕全部回到一般狀態、改用深色主題的底色（滑鼠移上去過的也一樣）",
+              names == [first_name, second_name, "mdbutton:primary/3/0/0"]
+              and dark_image is not None
+              and pixel(dark_image, margin + 2, middle).name()
+              == styles.palette("dark")["button_bg"],
+              f"{names} {pixel(dark_image, margin + 2, middle).name() if dark_image else '-'}")
+        QTest.mouseMove(b.viewport(), center_of(b, positions[1], 0.3))
+        pump(60)
+        check("換主題後再把滑鼠移到同一顆按鈕上，照樣會亮",
+              name_at(b, positions[1]) == second_name + "/hover", name_at(b, positions[1]))
+        QApplication.sendEvent(b.viewport(), QEvent(QEvent.Type.Leave))
+        pump(40)
+        before = loaded(b, first_name)
+        size = v._font_point_size
+        v._set_font_point_size(size + 4)
+        pump(400)
+        grown = loaded(b, first_name)
+        check("字級調大後按鈕跟著變大",
+              before is not None and grown is not None and grown.height() > before.height(),
+              f"{None if before is None else before.size()} → {None if grown is None else grown.size()}")
+        v._set_font_point_size(size)
+        v.apply_theme("light")
+        pump(300)
+
+        # 滑鼠點連結後 Qt 會把它選起來當鍵盤焦點、畫一圈虛線框（使用者回報）
+        links_doc = write("links.md",
+                          "[按鈕](https://example.com/a){.button} 文字 "
+                          "[一般連結文字](https://example.com/b) 結尾\n\n"
+                          "[跳到下面](#下面){.button}\n\n"
+                          + "".join(f"填充段落 {i}。\n\n" for i in range(50))
+                          + "## 下面\n\n底部\n")
+        v.open_path(links_doc, push_history=False)
+        pump(300)
+        b = v.browser
+        plain = b.document().toPlainText()
+        clicks.clear()
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, center_of(b, 0))
+        pump(80)
+        check("滑鼠點按鈕之後不留選取（不會出現虛線焦點框）",
+              clicks == ["https://example.com/a"] and not b.textCursor().hasSelection(),
+              f"{clicks} 選取={b.textCursor().selectedText()!r}")
+        link_pos = plain.index("一般連結文字")
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, center_of(b, link_pos + 2))
+        pump(80)
+        check("滑鼠點一般文字連結之後也不留選取",
+              clicks[-1:] == ["https://example.com/b"] and not b.textCursor().hasSelection(),
+              f"{clicks} 選取={b.textCursor().selectedText()!r}")
+
+        start_point = center_of(b, link_pos + 1)
+        end_point = center_of(b, link_pos + 4)
+        QTest.mousePress(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, start_point)
+        QApplication.sendEvent(b.viewport(), QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(end_point),
+            QPointF(b.viewport().mapToGlobal(end_point)),
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        QTest.mouseRelease(b.viewport(), Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier, end_point)
+        pump(80)
+        check("在連結文字上拖曳選字，選取照常留著（只有「點」連結才清掉）",
+              len(b.textCursor().selectedText()) >= 2, repr(b.textCursor().selectedText()))
+
+        jump_pos = plain.index("￼", 1)
+        before = b.verticalScrollBar().value()
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, center_of(b, jump_pos))
+        pump(200)
+        check("點「#錨點」按鈕跳過去後不留選取，也不會被捲回按鈕那裡",
+              b.verticalScrollBar().value() > before + 200 and not b.textCursor().hasSelection(),
+              f"捲動 {before}→{b.verticalScrollBar().value()} 選取={b.textCursor().hasSelection()}")
+    finally:
+        v.close()
+        pump(150)
+
+    # ---- 長標籤與視窗寬度 -----------------------------------------------------
+    long_text = "很長的按鈕標籤" * 30
+    containers = {
+        "段落": f"[{long_text}](x){{.button}}\n",
+        "三層清單": f"- a\n    - b\n        - [{long_text}](x){{.button}}\n",
+        "引言": f"> [{long_text}](x){{.button}}\n",
+        "兩欄表格": f"| 欄 | 欄 |\n|---|---|\n| [{long_text}](x){{.button}} | b |\n",
+    }
+    renders: list[int] = []
+    v = MarkdownViewer()
+    real_render = v._render
+
+    def counting_render(*a, **k):
+        renders.append(1)
+        return real_render(*a, **k)
+
+    v._render = counting_render
+    try:
+        v.resize(700, 700)
+        v.show()
+        pump(300)
+        overflow = {}
+        for name, text in containers.items():
+            v.open_path(write(f"long-{name}.md", text), push_history=False)
+            pump(300)
+            sizes = list(v.browser._button_sizes.values())
+            overflow[name] = (v.browser.horizontalScrollBar().maximum(),
+                              bool(sizes) and sizes[0][1])
+        check("長標籤在段落、三層清單、引言、兩欄表格裡都被截斷，沒有橫向捲軸",
+              all(bar == 0 and elided for bar, elided in overflow.values()), str(overflow))
+
+        renders.clear()
+        v.resize(1000, 700)
+        pump(600)
+        check("截斷過的按鈕：視窗變寬後照新寬度重新渲染",
+              len(renders) >= 1 and v.browser.horizontalScrollBar().maximum() == 0,
+              f"重新渲染 {len(renders)} 次")
+
+        v.resize(700, 700)
+        pump(600)
+        v.open_path(write("long-段落-again.md", containers["段落"]), push_history=False)
+        pump(300)
+        renders.clear()
+        # 縮 23px：剛好在 viewer 的 24px 重新渲染門檻以下。縮太少會被截斷時一個字
+        # 一個字砍出來的空隙（中文一字約 15px）吃掉，驗不出寬度上限有沒有留餘裕
+        v.resize(677, 700)
+        pump(600)
+        check("視窗縮窄不到 24px（不重新渲染）時，截斷的按鈕也不凸出去",
+              not renders and v.browser.horizontalScrollBar().maximum() == 0,
+              f"重新渲染 {len(renders)} 次 橫向捲軸={v.browser.horizontalScrollBar().maximum()}")
+
+        v.open_path(row_doc, push_history=False)
+        pump(300)
+        cursor = QTextCursor(v.browser.document())
+        cursor.setPosition(20)
+        cursor.setPosition(30, QTextCursor.MoveMode.KeepAnchor)
+        v.browser.setTextCursor(cursor)
+        renders.clear()
+        v.resize(800, 700)
+        pump(600)
+        check("一般按鈕的文件拉視窗不重新渲染，選取的文字還在",
+              not renders and v.browser.textCursor().hasSelection(),
+              f"重新渲染 {len(renders)} 次 選取={v.browser.textCursor().hasSelection()}")
+
+        many = write("many.md", "".join(
+            f"## 第 {i} 節\n\n[按鈕 {i}](https://example.com/{i}){{.button}}\n\n"
+            for i in range(300)))
+        v.open_path(many, push_history=False)
+        check("前提：長文件走分段渲染（有待補的片段）",
+              len(v._tab.pending_chunks) > 0, str(len(v._tab.pending_chunks)))
+        for _ in range(60):
+            if not v._tab.pending_chunks:
+                break
+            pump(50)
+        v.flush_pending_chunks()
+        pump(200)
+        check("分段補上的按鈕也畫得出來（300 顆都載入過）",
+              len(v.browser._button_sizes) == 300, str(len(v.browser._button_sizes)))
+    finally:
+        v.close()
+        pump(150)
+
+
 SECTIONS = [
     ("渲染與閱讀", section_rendering),
     ("渲染快取", section_render_cache),
     ("Mermaid 圖表", section_mermaid),
     ("任務清單", section_task_list),
+    ("圖片寬度與重繪", section_image_width),
+    ("按鈕", section_buttons),
     ("介面語言", section_language),
     ("分頁操作", section_tabs),
     ("分頁狀態還原", section_session),

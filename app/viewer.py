@@ -502,6 +502,7 @@ class MarkdownViewer(QWidget):
             self.flush_pending_chunks()
         tab.browser.setParent(self.stack)
         tab.browser.set_theme(self._theme)
+        tab.browser.set_language(self._language)
         tab.browser.anchorClicked.connect(self._on_anchor_clicked)
         tab.browser.highlighted.connect(self._on_link_hovered)
         self.stack.addWidget(tab.browser)
@@ -634,6 +635,7 @@ class MarkdownViewer(QWidget):
             self.toggle_settings()
         tab.browser.setParent(self.stack)
         tab.browser.set_theme(self._theme)
+        tab.browser.set_language(self._language)
         tab.browser.anchorClicked.connect(self._on_anchor_clicked)
         tab.browser.highlighted.connect(self._on_link_hovered)
         tab.dirty = True
@@ -1338,6 +1340,7 @@ class MarkdownViewer(QWidget):
         # 只重繪看得到的那個分頁，其餘標記待重繪，切過去時才處理
         for tab in self._tabs:
             tab.browser.set_theme(theme)
+            tab.browser.set_language(self._language)
             tab.dirty = True
         if render and self._tabs:
             self._render()
@@ -1387,6 +1390,9 @@ class MarkdownViewer(QWidget):
         self._settings.setValue(config.KEY_CONTENT_WIDTH, self._content_width)
         self._mark_all_dirty()
         self._apply_content_width()
+        # 圖片與按鈕是載入時就依欄寬畫好的，欄寬換了要重畫，不然會凸出新的欄外
+        if self._tab.has_scalable_images or self.browser.buttons_outgrown():
+            self._render()
         self._sync_settings_panel()
 
     # -- 語言 ----------------------------------------------------------------
@@ -1753,9 +1759,10 @@ class MarkdownViewer(QWidget):
         html = self._tab.build_html(self._theme)
         self._tab.dirty = False
 
-        # 任務清單的核取方塊也是 <img>，但尺寸固定，不需要隨視窗重繪
+        # 任務清單的核取方塊也是 <img>，但尺寸固定，不需要隨視窗重繪；按鈕只有
+        # 被截斷或放不進新寬度時才要（browser.buttons_outgrown），不算在這裡
         self._tab.has_scalable_images = bool(
-            re.search(r'<img[^>]+src="(?!mdres:)', html)
+            re.search(r'<img[^>]+src="(?!mdres:|mdbutton:)', html)
         )
         self._tab.last_render_width = self.browser.viewport().width()
 
@@ -1776,6 +1783,9 @@ class MarkdownViewer(QWidget):
         self.browser.set_content_column_width(
             self.browser.viewport().width() - 2 * self._content_side_margin()
         )
+        # 搜尋列推進文件的高亮圖不會被 setHtml 清掉、又優先於 loadResource，
+        # 先撤掉；重建完 refresh_for_new_document 會依新主題、字級再推
+        self.find_bar.release_pushed_images()
         self.browser.setHtml(head)
         # setHtml 會重建文件，root frame 的邊距回到預設值——快取要跟著失效，
         # 否則下面這次會誤判「和上次算出來的一樣」而跳過，邊距就套不上去
@@ -2466,12 +2476,16 @@ class MarkdownViewer(QWidget):
         self._position_settings_panel()
         if self.find_bar.isVisible():
             self._position_find_bar()
-        if self._tab.has_scalable_images:
+        if self._tab.has_scalable_images or self.browser.has_buttons:
             self._resize_timer.start(180)
 
     def _on_resize_settled(self) -> None:
         width = self.browser.viewport().width()
         if abs(width - self._tab.last_render_width) < 24:
+            return
+        # 按鈕的尺寸不隨欄寬變，只有被截斷或放不進新寬度的才要重畫——一般含按鈕
+        # 的文件拉視窗不重新渲染（重新渲染會把使用者選取的文字洗掉）
+        if not self._tab.has_scalable_images and not self.browser.buttons_outgrown():
             return
         self._render()
 
