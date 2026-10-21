@@ -7954,10 +7954,174 @@ def section_tab_scroll_hints(args) -> None:
           not slot_errors, str(slot_errors[:3]))
 
 
+def section_task_list(args) -> None:
+    """任務清單的勾選框：緊密清單、鬆散清單（項目之間有空行）、不該轉的情況。
+
+    以前只看 <li> 自己的文字：項目之間有空行時 Python-Markdown 會把內容包進
+    <li><p>，整份清單顯示成 `[ ] 文字`。GFM 的規則是「項目的第一個區塊是段落、
+    段落以標記開頭」——第二段、引言、行內程式碼開頭、註腳定義都不算。
+    """
+    from PyQt6.QtCore import QEventLoop, QTimer, QUrl
+    from PyQt6.QtGui import QTextDocument
+    from PyQt6.QtWidgets import QApplication
+
+    from app import document
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    def convert(src: str) -> str:
+        """轉換丟例外時記成失敗、回傳空字串，讓後面那條檢查照常變紅，區塊不中斷。"""
+        try:
+            return document.markdown_to_html(src, "light")
+        except Exception as exc:  # noqa: BLE001
+            check(f"任務清單轉換時丟出例外（輸入 {src[:24]!r}）", False,
+                  f"{type(exc).__name__}: {exc}")
+            return ""
+
+    def boxes(html: str) -> list[str]:
+        return re.findall(r'src="mdres:checkbox-(on|off)"', html)
+
+    def literal(html: str) -> list[str]:
+        """沒被轉掉、留在畫面上的標記文字（程式碼裡的不算）。"""
+        text = re.sub(r"<code>.*?</code>|<pre>.*?</pre>", "", html, flags=re.S)
+        return re.findall(r"\[[ xX]\]", text)
+
+    html = convert("- [x] 已完成\n\n- [ ] 待辦\n")
+    check("鬆散清單（項目之間有空行）每一項都換成勾選框、打勾狀態對",
+          boxes(html) == ["on", "off"] and not literal(html), html)
+
+    html = convert("1. [ ] 甲\n2. [x] 乙\n\n3. [ ] 丙\n")
+    check("混合清單（最後一項前才有空行）空行前後的項目都有框",
+          boxes(html) == ["off", "on", "off"] and not literal(html), html)
+
+    html = convert("- [x] 第一段\n\n    [ ] 第二段\n\n- 乙\n")
+    check("鬆散項目第二段開頭的 [ ] 不是任務標記",
+          boxes(html) == ["on"] and "<p>[ ] 第二段</p>" in html, html)
+
+    html = convert("- > [ ] 引言裡\n\n- 乙\n")
+    check("項目第一個區塊是引言時不畫框",
+          not boxes(html) and "[ ] 引言裡" in html, html)
+
+    tight = convert("- `[ ] 程式碼`\n- *[x] 斜* 尾\n")
+    loose = convert("- `[ ] 程式碼`\n\n- *[x] 斜* 尾\n")
+    check("項目以行內程式碼或斜體開頭時不畫框（框不會被插進 code／em 裡）",
+          not boxes(tight) and not boxes(loose)
+          and "<code>[ ] 程式碼</code>" in tight and "<em>[x] 斜</em>" in tight,
+          f"緊密={tight} 鬆散={loose}")
+
+    html = convert("正文[^1]\n\n[^1]: [ ] 註腳文字\n")
+    check("註腳定義的內容以 [ ] 開頭時不畫框（先確認真的輸出了註腳區）",
+          '<div class="footnote">' in html and "<p>[ ] 註腳文字" in html and not boxes(html),
+          html)
+
+    html = convert("正文[^1]\n\n[^1]: 說明\n\n    - [ ] 甲\n    - [x] 乙\n\n"
+                   "    另一段\n\n    - [ ] 丙\n\n    - [x] 丁\n")
+    check("註腳裡真正的清單（緊密與鬆散）照樣畫框",
+          boxes(html) == ["off", "on", "off", "on"], html)
+
+    html = convert('<div class="footnote extra" markdown="1">\n\n1. [ ] 甲\n2. [x] 乙\n\n</div>\n\n'
+                   '<div markdown="1">\n\n1. [x] 丙\n2. [ ] 丁\n\n</div>\n')
+    check("手寫 div（含 class 帶 footnote 字樣的）裡的有序清單照樣畫框",
+          boxes(html) == ["off", "on", "on", "off"], html)
+
+    tight = convert("- [ ]甲\n- [X] 乙\n")
+    loose = convert("- [X] 丙\n\n- [x]丁\n")
+    check("標記後沒有空白不算任務；大寫 X 算打勾",
+          boxes(tight) == ["on"] and "[ ]甲" in tight
+          and boxes(loose) == ["on"] and "[x]丁" in loose,
+          f"緊密={tight} 鬆散={loose}")
+
+    html = convert("- [ ] **粗體**尾巴\n\n- [x] [連結](https://example.com)\n")
+    check("標記後接粗體或連結：框在段落最前面、行內元素原樣保留",
+          bool(re.search(r'<p><img [^>]*checkbox-off[^>]*/><strong>粗體</strong>尾巴</p>', html))
+          and bool(re.search(r'<p><img [^>]*checkbox-on[^>]*/><a href="https://example.com">'
+                             r'連結</a></p>', html)),
+          html)
+
+    html = convert("- [x] a\n\n- [ ] \n\n- [ ] c\n")
+    check("只有框的空任務項目照樣畫框，段落不套圖片段落的邊距（imgblock）",
+          boxes(html) == ["on", "off", "off"] and "imgblock" not in html, html)
+
+    html = convert("- \n- x\n\n- y\n")
+    check("空項目（只有項目符號）不出錯、不畫框",
+          "<li></li>" in html and not boxes(html), html)
+
+    html = convert("- [x] 完成\n- [ ] 待辦\n")
+    check("緊密清單維持原樣：框直接放在 li 裡、狀態對",
+          boxes(html) == ["on", "off"] and not literal(html)
+          and bool(re.search(r"<li><img [^>]*checkbox-on", html)), html)
+
+    # 真視窗：超過分段渲染門檻的長文件，連分段補上的部分一起驗
+    folder = tempfile.mkdtemp(prefix="mdreader-tasklist-")
+    path = os.path.join(folder, "loose.md")
+    sections = 300
+    with open(path, "w", encoding="utf-8") as handle:
+        for index in range(sections):
+            handle.write(f"## 節 {index}\n\n- [x] 完成 {index}\n\n- [ ] 待辦 {index}\n\n")
+
+    v = MarkdownViewer()
+    try:
+        v.resize(1040, 700)
+        v.show()
+        pump(300)
+        # 這裡故意不 pump：片段是靠事件迴圈補的，一 pump 就補完了
+        v.open_path(path, push_history=False)
+        check("前提：長文件真的走分段渲染（有待補的片段）",
+              len(v._tab.pending_chunks) > 0, str(len(v._tab.pending_chunks)))
+        # 讓事件迴圈照真實路徑把片段補完
+        for _ in range(50):
+            if not v._tab.pending_chunks:
+                break
+            pump(50)
+        v.flush_pending_chunks()
+        pump(100)
+        doc = v.browser.document()
+        plain = doc.toPlainText()
+        check("真視窗：整份鬆散清單（含分段補上的部分）不留 [ ]／[x] 文字",
+              "[ ]" not in plain and "[x]" not in plain,
+              f"[ ]={plain.count('[ ]')} [x]={plain.count('[x]')}")
+
+        names: list[str] = []
+        block = doc.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                fmt = it.fragment().charFormat()
+                if fmt.isImageFormat():
+                    names.append(fmt.toImageFormat().name())
+                it += 1
+            block = block.next()
+        check("真視窗：文件裡的勾選框圖片數量與狀態都對",
+              names.count("mdres:checkbox-on") == sections
+              and names.count("mdres:checkbox-off") == sections
+              and set(names) == {"mdres:checkbox-on", "mdres:checkbox-off"},
+              f"on={names.count('mdres:checkbox-on')} off={names.count('mdres:checkbox-off')} "
+              f"其他={sorted(set(names) - {'mdres:checkbox-on', 'mdres:checkbox-off'})[:3]}")
+
+        image = QTextDocument.ResourceType.ImageResource.value
+        drawn = [v.browser.loadResource(image, QUrl(name))
+                 for name in ("mdres:checkbox-on", "mdres:checkbox-off")]
+        check("真視窗：勾選框圖片畫得出來（loadResource 回傳非空圖）",
+              all(p is not None and not p.isNull() for p in drawn),
+              str([None if p is None else p.size() for p in drawn]))
+    finally:
+        v.close()
+        pump(150)
+
+
 SECTIONS = [
     ("渲染與閱讀", section_rendering),
     ("渲染快取", section_render_cache),
     ("Mermaid 圖表", section_mermaid),
+    ("任務清單", section_task_list),
     ("介面語言", section_language),
     ("分頁操作", section_tabs),
     ("分頁狀態還原", section_session),

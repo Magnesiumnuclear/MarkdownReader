@@ -1,8 +1,25 @@
-更新時間：2026-10-07 17:40（一週用量在 15:31 時已達 91%，約 1.5 天後重置；新 session 先別開大型 workflow）
+更新時間：2026-10-21 22:41
 
-# 交接筆記：feature/ui-animations 分支
+# 交接筆記：feature/task-checkbox-button 分支
 
 ## 目前任務
+`feature/task-checkbox-button` 從 `feature/ui-animations`（`1c85708`）開出來，做「.md 裡的勾選框與按鈕」。第一步「鬆散清單（項目之間有空行）的勾選框顯示成 `[ ]` 文字」已修好，**還沒 commit**（使用者自己看 diff 再 commit）；全套 offscreen 740/740、突變 17/17，分支版 exe 已重建並啟動給使用者試用。
+
+### 這個分支已完成（未 commit）
+- `app/qt_html.py` `_convert_task_items`：項目有文字看 `<li>`，沒有文字而第一個子元素是 `<p>` 就看那個 `<p>`（GFM：第一個區塊是段落、以標記加空白開頭）。跳過註腳定義（`div.footnote > ol > li`，class 整串相等）。`len(item)` 防呆不能拿掉：`- ` 會產生空 `<li>`。
+- `_tag_image_paragraphs`：只有一個勾選框的段落（鬆散清單的 `- [ ] `）不標 `imgblock`。
+- 測試：`tools/smoke_test.py` 新區塊「任務清單」（17 項，`section_task_list`）；全套 offscreen 740/740（`--onscreen` 全開 752）。
+- 突變：新工具 `tools/mutate_task_list.py`（17 個，全抓到；引擎照抄 `mutate_tab_bar.py`，第三支工具出現再抽共用）。
+- 文件：`docs/01-渲染.md`（新增「任務清單：鬆散清單也要認」）、`docs/08`（測試數、新區塊與突變工具一節）、`專案架構路徑.md`（行數、工具表、§11 表格）、`sample.md`（加一組鬆散清單示範）。CHANGELOG 沒有「未發布」段落，這次不動。
+- 沿用沒改的既有行為（寫在 docs/01）：`- [ ]` 後沒空白不轉、全形空白算空白、名叫 `x` 的參考連結／縮寫會先吃掉 `[x]`、搜尋 `[ ]` 找不到。
+
+### 這個分支接下來
+- 等使用者試用回饋。
+- 之後可能要做的（使用者還沒決定先後與細節）：可點的勾選框（點了要不要寫回 .md 檔待決定）、按鈕（`[文字](連結){.button}`，attr_list 已可用；畫成圓角按鈕圖片＋連結，不疊真 QPushButton）。
+
+---
+
+## 前一階段：feature/ui-animations（已併進本分支的起點）
 在 `feature/ui-animations` 分支替 Markdown 閱讀器（PyQt6）加介面動畫。已完成「新分頁滑入動畫」與「分頁列改成無捲軸、滾輪左右捲」，這兩項已 commit（`dc059d0`）。之後又做了「分頁列平滑捲動＋兩端漸層」，**還沒 commit**（使用者自己看 diff 再 commit）；測試與突變都全過，分支版 exe 已重建並啟動給使用者試用，等使用者回饋。
 
 ## 已完成
@@ -31,9 +48,14 @@
 2. 每次改 `app/` 後：
    - 跑全套測試：`cd /d D:\software\Customize-Open-File\md && set PYTHONIOENCODING=utf-8 && py -3.13 -u tools/smoke_test.py`（輸出導到檔案時要加 `-u`，否則會緩衝到跑完才看得到）
    - 動到分頁列（動畫、捲動、漸層）時跑突變：`py -3.13 tools/mutate_tab_bar.py`（`--list` 看清單；原字串對不上會印 PATCHERR，要更新清單）
+   - 動到任務清單（`qt_html` 的 `_convert_task_items`／`_tag_image_paragraphs`、`browser.loadResource` 的勾選框）時跑：`py -3.13 tools/mutate_task_list.py`
    - 重建分支版 exe 並幫使用者啟動（見「注意事項」，**記得補回 `portable.txt`**）。
 
 ## 關鍵檔案路徑
+- `D:\software\Customize-Open-File\md\app\qt_html.py`：`QtRichTextTreeprocessor._convert_task_items`、`_tag_image_paragraphs`、`_TASK_RE`、`CHECKBOX_SCHEME`
+- `D:\software\Customize-Open-File\md\app\browser.py`：`loadResource`（`mdres:` 勾選框由 `icons.checkbox_pixmap` 畫）
+- `D:\software\Customize-Open-File\md\tools\smoke_test.py`：`section_task_list`（區塊名「任務清單」）；`tools\mutate_task_list.py`
+- 本分支 exe：`D:\software\Customize-Open-File\md\dist\feature-task-checkbox-button\MarkdownReader-onedir\MarkdownReader.exe`（旁邊有 `portable.txt`）；建置與啟動照下面「注意事項」，把 `feature-ui-animations` 換成 `feature-task-checkbox-button`、管道名稱用 `MarkdownReader.SingleInstance.task-checkbox`
 - `D:\software\Customize-Open-File\md\app\tab_bar.py`：`slide_offset()`（運動曲線）、`_SqueezeOverlay`（壓扁層）、`_EdgeFade`（兩端漸層）、`TabBar.set_tabs` / `_settle_strip` / `showEvent` / `eventFilter` / `_wheel_scroll` / `_scroll_to` / `_scroll_step` / `_stop_scroll` / `_reveal` / `_update_fades` / `slide_in_last_tab` / `_finish_slide_in`
 - `D:\software\Customize-Open-File\md\app\config.py`：`TAB_SLIDE_IN_MS = 300`、`TAB_SLIDE_OVERSHOOT = 12`、`TAB_SCROLL_MS = 150`、`TAB_EDGE_FADE = 24`、`KEY_ANIMATIONS`、`DEFAULT_ANIMATIONS`
 - `D:\software\Customize-Open-File\md\app\viewer.py`：`new_tab()`（呼叫 `slide_in_last_tab`）、`set_animations()`、`reset_settings()`

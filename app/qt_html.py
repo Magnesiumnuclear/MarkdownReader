@@ -13,7 +13,8 @@ Qt 認得的等效結構（而不是用正規表達式改字串，以免誤傷�
   <hr>          -> <table class="rule"> <tr><td class="rulecell"></td></tr></table>
   h1 / h2 後方   -> 追加一列 table.hrule 當作 GitHub 風格的標題底線
   <table>       -> 加上 class="data" 以便和上述包裝用表格區分樣式
-  - [ ] / - [x] -> <img src="mdres:checkbox-off|on">（由 viewer 以 QPainter 繪製）
+  - [ ] / - [x] -> <img src="mdres:checkbox-off|on">（由 viewer 以 QPainter 繪製；
+                   緊密清單與項目之間有空行的鬆散清單都認，註腳定義不算）
   標題 id       -> 於標題開頭插入 <a name="id"> 讓 #錨點 連結可以跳轉
   ```mermaid    -> <img src="mermaid:鍵">（前處理階段攔截，由 app/mermaid 解析並繪製；
                    不支援的類型或解析失敗則保留原始碼區塊並在前面加一行標示）
@@ -208,7 +209,7 @@ class QtRichTextTreeprocessor(Treeprocessor):
         # ElementTree 沒有 parent 指標，先建對照表再改寫（標準作法）
         parents = {child: parent for parent in root.iter() for child in parent}
 
-        self._convert_task_items(root)
+        self._convert_task_items(root, parents)
         self._tag_image_paragraphs(root)
         self._convert_blocks(root, parents)
         self._mark_data_tables(root)
@@ -256,9 +257,37 @@ class QtRichTextTreeprocessor(Treeprocessor):
             )
 
     # -- 任務清單 ------------------------------------------------------------
-    def _convert_task_items(self, root: ET.Element) -> None:
+    def _convert_task_items(self, root: ET.Element, parents: dict) -> None:
+        """把以 [ ] / [x] 開頭的清單項目換成勾選框圖片。
+
+        GFM 的規則是「項目的第一個區塊是段落，而且該段落以標記開頭」。
+        緊密清單的文字直接掛在 <li> 上；項目之間有空行（鬆散清單）時，
+        Python-Markdown 會把內容包進 <li><p>，文字在第一個 <p> 裡——只看
+        li.text 的話整份清單都顯示成 `[ ] 文字`。第一個區塊不是段落（引言、
+        以行內程式碼或強調開頭）就不是任務項目：拿 item[0] 直接比對的話，
+        `[ ] 程式碼` 的框會被插進 <code> 裡。
+        """
         for item in list(root.iter("li")):
-            text = item.text or ""
+            # 註腳定義到這裡已是 div.footnote > ol > li（footnotes 優先序 50，
+            # 比這裡早），內容以 [ ] 開頭也不是任務項目（GitHub 不畫框）。
+            # class 用整串相等，和 Python-Markdown 自己找註腳區的判斷一致；
+            # 手寫的 <div class="footnote extra"> 裡的清單照常轉。
+            parent = parents.get(item)
+            grand = parents.get(parent) if parent is not None else None
+            if (
+                parent is not None
+                and parent.tag == "ol"
+                and grand is not None
+                and grand.tag == "div"
+                and grand.get("class") == "footnote"
+            ):
+                continue
+
+            holder = item
+            # `- ` 只有項目符號時是沒有子元素的空 <li>，要先看 len 才能取 item[0]
+            if not (item.text or "").strip() and len(item) and item[0].tag == "p":
+                holder = item[0]
+            text = holder.text or ""
             match = _TASK_RE.match(text)
             if not match:
                 continue
@@ -272,10 +301,10 @@ class QtRichTextTreeprocessor(Treeprocessor):
                     "class": "taskbox",
                 },
             )
-            # li.text 會排在第一個子元素之前，因此把剩餘文字移到 img 的 tail
-            item.text = ""
+            # 文字會排在第一個子元素之前，因此把剩餘文字移到 img 的 tail
+            holder.text = ""
             box.tail = remainder
-            item.insert(0, box)
+            holder.insert(0, box)
 
     # -- 圖片段落 ------------------------------------------------------------
     def _tag_image_paragraphs(self, root: ET.Element) -> None:
@@ -287,6 +316,10 @@ class QtRichTextTreeprocessor(Treeprocessor):
         for paragraph in root.iter("p"):
             children = list(paragraph)
             if len(children) != 1 or children[0].tag != "img":
+                continue
+            # 只有一個勾選框的段落是鬆散清單裡的空任務（`- [ ] `），不是圖片
+            # 段落：套上 imgblock 的邊距，它和前後項目的間距就對不上
+            if children[0].get("class") == "taskbox":
                 continue
             if (paragraph.text or "").strip() or (children[0].tail or "").strip():
                 continue
