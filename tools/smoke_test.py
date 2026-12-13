@@ -1062,6 +1062,29 @@ def section_rendering(args) -> None:
           and sb - (small.y() + small.height()) == sb2 - (big.y() + big.height()) == 0,
           f"小 {edges(small)}/{(sx, sb)} 大 {edges(big)}/{(sx2, sb2)}")
 
+    # 置中：跳到畫面外的那一筆不能貼在畫面上下緣（ensureCursorVisible 只捲最小量，
+    # 從畫面外跳過來一定落在最邊那一行）。捲軸已到頂／底、物理上無法置中的不算。
+    bar.set_placement("TR", 0, 0)
+    bar.input.setText("")
+    app.processEvents()
+    bar.input.setText("zeta")
+    pump(bar.DEBOUNCE_MS + 300)
+    vbar = viewer.browser.verticalScrollBar()
+    at_edge = jumps = 0
+    for _ in range(60):
+        before = vbar.value()
+        bar.search(forward=True)
+        app.processEvents()
+        if vbar.value() == before or vbar.value() in (vbar.minimum(), vbar.maximum()):
+            continue
+        jumps += 1
+        rect = viewer.browser.cursorRect()
+        view_h = viewer.browser.viewport().height()
+        if rect.top() < view_h // 6 or rect.bottom() > view_h - view_h // 6:
+            at_edge += 1
+    check("跳到畫面外的相符項會捲到畫面中段，不貼邊（連按 60 次下一筆）",
+          jumps >= 5 and at_edge == 0, f"捲動 {jumps} 次，貼邊 {at_edge} 次")
+
     # 讓位：面板放在底部「靠左」、蓋住文字欄，連按下一筆，目前那筆不得被壓住。
     # 一定要蓋到文字欄：放在底部正中的話文字（靠左）和面板在水平方向根本不相交，
     # 有沒有讓位邏輯都是 0 次，測試等於沒測（實測拿掉 _reveal_current 照樣全綠）。

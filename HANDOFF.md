@@ -1,11 +1,17 @@
-更新時間：2026-10-22
+更新時間：2026-12-13
 
 # 交接筆記：feature/task-checkbox-button 分支
 
 ## 目前任務
-`feature/task-checkbox-button` 從 `feature/ui-animations`（`1c85708`）開出來，做「.md 裡的勾選框與按鈕」。已完成三步：(1) 鬆散清單的勾選框，使用者已 commit（`93653f4`）；(2) 按鈕 `[文字](連結){.button}`，連同做按鈕時查到的兩個既有 bug（圖片縮放沒算內文寬度、Mermaid 搜尋高亮殘留），使用者已 commit（`bc00bd5`）；(3) 能點的勾選框（寫回 .md），**還沒 commit**（使用者自己看 diff 再 commit）。全套 offscreen 821/821，突變：任務清單 17/17、按鈕 50/50、可點的勾選框 27/27。分支版 exe 已重建並啟動給使用者試用。
+`feature/task-checkbox-button` 從 `feature/ui-animations`（`1c85708`）開出來，做「.md 裡的勾選框與按鈕」。已完成三步：(1) 鬆散清單的勾選框，使用者已 commit（`93653f4`）；(2) 按鈕 `[文字](連結){.button}`，連同做按鈕時查到的兩個既有 bug（圖片縮放沒算內文寬度、Mermaid 搜尋高亮殘留），使用者已 commit（`bc00bd5`）；(3) 能點的勾選框（寫回 .md），使用者已 commit（`d276f8f`、`3e4294f`）。之後又修了「搜尋跳轉落在畫面邊緣」，**還沒 commit**（使用者自己看 diff 再 commit）。全套 offscreen 822/822，突變：任務清單 17/17、按鈕 50/50、可點的勾選框 27/27、搜尋置中 1/1（手動）。分支版 exe 已重建並啟動給使用者試用。
 
-### 能點的勾選框（寫回 .md；未 commit）
+### 搜尋跳轉置中（2026-12-13；未 commit）
+- 問題：`Ctrl+F` 跳到下一筆時，從畫面外跳過來的那一筆會貼在畫面最上或最下一行，不好找。原因是 `ensureCursorVisible`（以及 `setTextCursor` 本身）只捲「剛好看得到」的最小量。
+- 修法 `app/find_bar.py`：新增 `_center_if_near_edge(rect)`。目前這筆落在畫面上下各 1/6 的邊緣區（至少兩倍行高）或畫面外時，捲到讓它位在畫面正中；已經在中段的不動，免得同一屏內連按下一筆時畫面一直跳。視窗矮到沒有「中段」就不處理。`_goto_current` 對一般文字在 `ensureCursorVisible` 之後呼叫；Mermaid 圖那一筆的 `_scroll_to_hit` 原本用 24px 邊距捲最小量，改成也走同一個函式。浮動面板讓位 `_reveal_current` 照舊在置中之後執行。
+- 測試：`tools/smoke_test.py` 的「渲染與閱讀」區塊（面板讓位測試之前）加一條：面板放右上，搜尋 `zeta` 連按 60 次下一筆，凡是有捲動、且捲軸不在頂／底的跳轉，游標矩形都不得落在上下 1/6 邊緣區（另要求至少捲動 5 次，避免測不到東西）。突變：把 `_goto_current` 裡的置中呼叫拿掉 → 該區塊 121/122，確認會紅，已還原。沒有寫進突變工具。
+- 文件：`docs/03-搜尋.md`「搜尋列是浮動的」一節，在面板讓位那段之後新增「跳到的那一筆要落在畫面中段」一段。
+
+### 能點的勾選框（寫回 .md；已 commit：`d276f8f`、`3e4294f`）
 - 使用者決定：點了要寫回檔案。設計經兩位審查者反駁（25000 份隨機文件無對錯行），三條關鍵發現主控實跑確認後併入。
 - 行號記號 `qt_html.TaskMarkPreprocessor`（優先序 29，NormalizeWhitespace 之後、所有改行數的前處理之前；smoke_test 鎖住順序）：任務行插 `STX mdtask:行號:摘要 ETX`（STX／ETX 會被 NormalizeWhitespace 從原文刪掉，偽造不了）。圍欄範圍用 Python-Markdown 的 `FENCED_BLOCK_RE`（**不要**自己追蹤）。縮排程式碼的記號由 `TaskMarkCodeTreeprocessor`（40，比 codehilite 早，Pygments 會把記號切碎）清；其他剩下的由 `TaskMarkPostprocessor`（5）清。空任務 `- [ ] ` 不插（會改變解析）。`_convert_task_items` 把記號換成 `<a class="tasklink" href="mdtask:行號:摘要">` 包住框。
 - 寫回 `app/task_toggle.py`：行號換算用 body 起點字元位置照 `\r\n|\r|\n` 數（front matter 裡單獨 `\r` 的坑）；比對行號、勾選狀態、**行摘要**（crc32）、磁碟內容（以內容為準不看戳記）；`DocumentMeta.uncertain` 擋 latin-1 保底（`encoding` 是會隨語言變的顯示字串，不能拿來判斷）。原地改一個位元組：UTF-8／cp950／Big5／GBK 在位元組上切行找 `[`，UTF-16／32 依 BOM 判斷順序算前綴長度。唯讀與被鎖分開說明；fsync 失敗只記錄。
@@ -70,6 +76,7 @@
    - 重建分支版 exe 並幫使用者啟動（見「注意事項」，**記得補回 `portable.txt`**）。
 
 ## 關鍵檔案路徑
+- `D:\software\Customize-Open-File\md\app\find_bar.py`：`_goto_current`、`_center_if_near_edge`（搜尋跳轉置中）、`_scroll_to_hit`、`_reveal_current`
 - `D:\software\Customize-Open-File\md\app\qt_html.py`：`QtRichTextTreeprocessor._convert_task_items`、`_tag_image_paragraphs`、`_TASK_RE`、`CHECKBOX_SCHEME`
 - `D:\software\Customize-Open-File\md\app\browser.py`：`loadResource`（`mdres:` 勾選框由 `icons.checkbox_pixmap` 畫）
 - `D:\software\Customize-Open-File\md\tools\smoke_test.py`：`section_task_list`（區塊名「任務清單」）；`tools\mutate_task_list.py`
@@ -109,7 +116,7 @@
 - 不要 commit，使用者自己看 diff 再 commit。
 - 使用者要求：描述不清楚一定要先問，不要自己猜；設計／計畫先給使用者看。
 - 新的 smoke_test 斷言要做突變驗證，新功能測試開獨立小區塊並登記到 `SECTIONS`。
-- smoke_test 在 Git Bash 下要設 `PYTHONIOENCODING=utf-8`，否則 cp950 印不出「≤」會崩潰（測試本身沒問題）。
+- smoke_test 在 Git Bash 下要設 `PYTHONIOENCODING=utf-8`，否則 cp950 印不出「≤」會崩潰（測試本身沒問題）。只加 `-X utf8` 不夠：它不會傳給子行程，子行程照樣用 cp950 輸出，主行程用 UTF-8 解讀後對不上「通過」字樣，結果每個區塊明明 N/N 通過卻全判成「區塊失敗」（2026-12-13 實際發生）。要用環境變數（`PYTHONUTF8=1` 或 `PYTHONIOENCODING=utf-8`），子行程才會繼承。
 - 自己寫探針時要設 `QT_QPA_PLATFORM=offscreen`、`MDREADER_PORTABLE_ROOT=<暫存目錄>`、`MDREADER_PIPE_NAME=<專屬名稱>`，才不會在使用者螢幕彈視窗、也不碰真設定。
 - PyQt6：slot／虛擬函式（paintEvent、eventFilter、showEvent、動畫的 valueChanged）裡拋例外會直接以 0xC0000409 中止行程。
 - Bash heredoc 會吃反斜線；含 `\n` 的 Python 修改腳本改用 Write 寫檔再執行。

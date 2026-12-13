@@ -548,7 +548,11 @@ class FindBar(QWidget):
         self._browser.ensureCursorVisible()
         # 圖表：游標只指到圖片本身，捲進畫面的是整張圖。命中的那個字可能在
         # 圖的下半部、還在畫面外，所以再捲一次到那一筆，並拿它的矩形去閃避浮動面板。
-        target = self._scroll_to_hit(start) if start in self._diagram_matches else None
+        if start in self._diagram_matches:
+            target = self._scroll_to_hit(start)
+        else:
+            target = None
+            self._center_if_near_edge(self._browser.cursorRect())
         self._reveal_current(target)
         total = len(self._matches)
         # 沒有全部畫出來就要講：捲到遠處看見沒上色的相符字會像是壞掉。
@@ -559,6 +563,26 @@ class FindBar(QWidget):
         ))
         self._sync_highlights()
         self._sync_diagram_highlights()
+
+    def _center_if_near_edge(self, rect: QRect) -> QRect:
+        """目前這一筆太靠近畫面上下緣（或在畫面外）時，捲到讓它位於畫面正中。
+
+        ensureCursorVisible 只捲「剛好看得到」的最小量，從畫面外跳過來的那筆
+        會貼在最上或最下一行，很難一眼找到。已經在畫面中段的就不動，免得
+        連按下一筆時同一屏內的相符項也讓畫面一直跳。
+
+        rect 是 viewport 座標；回傳捲動後的新矩形（給面板閃避用）。
+        """
+        view_h = self._browser.viewport().height()
+        band = max(view_h // 6, rect.height() * 2)
+        if band * 2 + rect.height() >= view_h:
+            return rect  # 視窗太矮，沒有「中段」可言
+        if rect.top() >= band and rect.bottom() <= view_h - band:
+            return rect
+        scrollbar = self._browser.verticalScrollBar()
+        before = scrollbar.value()
+        scrollbar.setValue(before + rect.center().y() - view_h // 2)
+        return rect.translated(0, before - scrollbar.value())
 
     def _reveal_current(self, target: QRect | None = None) -> None:
         """目前這一筆若剛好被浮動面板壓住，往外多捲一點讓它露出來。
@@ -627,22 +651,15 @@ class FindBar(QWidget):
         block = document.documentLayout().blockBoundingRect(
             document.findBlock(position)
         )
-        top, bottom = block.top() + hit.y, block.top() + hit.y + hit.h
+        top = block.top() + hit.y
         scrollbar = self._browser.verticalScrollBar()
-        view_h = self._browser.viewport().height()
-        margin = 24
-        if top - margin < scrollbar.value():
-            scrollbar.setValue(max(scrollbar.minimum(), int(top - margin)))
-        elif bottom + margin > scrollbar.value() + view_h:
-            scrollbar.setValue(
-                min(scrollbar.maximum(), int(bottom + margin - view_h))
-            )
         # 回傳的是 viewport 座標：面板閃避是 2D 判斷，x 也要對齊，
         # 不然面板明明壓在那個字上、卻因為 x 差了一個左邊界而判成沒壓到。
-        return QRect(
+        rect = QRect(
             int(block.left() + hit.x - self._browser.horizontalScrollBar().value()),
             int(top - scrollbar.value()), int(hit.w), int(hit.h),
         )
+        return self._center_if_near_edge(rect)
 
     # -- 高亮 ----------------------------------------------------------------
     def _window_bounds(self) -> tuple[int, int]:
