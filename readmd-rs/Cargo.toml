@@ -1,0 +1,42 @@
+[package]
+name = "readmd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Markdown 閱讀器（MarkdownReader）核心子集的 Rust 移植版"
+license = "MIT"
+publish = false
+
+# 版本一律用 = 釘死（安全規則 §1）；要升級時重新查 registry 再改。
+[dependencies]
+eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["simd"] }
+syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "regex-fancy"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_Time",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

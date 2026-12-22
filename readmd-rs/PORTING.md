@@ -1,0 +1,216 @@
+# readmd-rs 移植說明
+
+把 `app/` 的 Markdown 閱讀器（PyQt6）核心部分移植成 Rust（eframe/egui）。範圍與 35 條取捨見
+[DESIGN.md](DESIGN.md)（2026-12-22 照建議核准；第 12 條的編碼做法後來改了，見 3.2）；這份記錄實際做出來的對照、和原版不同的地方、刻意保留的原版行為、以及驗證結果。
+速度比較另見 [bench/RESULTS.md](bench/RESULTS.md)。
+
+「原版」指 2026-12-22 的工作目錄，包含 `fix/search-center-on-jump` 分支上還沒提交的搜尋修改
+（`app/find_bar.py` 的 `_center_if_near_edge`：跳到的命中靠近上下緣 1/6 時置中）。已提交的版本只捲到看得見。
+
+```powershell
+cargo build --release          # target\release\readmd.exe
+cargo test                     # 單元測試、差異測試、排版對照
+cargo clippy --all-targets -- -D warnings
+```
+
+排版測試（`tests/layout_qt.rs`）和斷行對照表需要系統裝有微軟正黑體、Cascadia Code（或 Consolas）、新細明體、Segoe UI Symbol。
+
+---
+
+## 1. 模組對照
+
+| 原版 | Rust | 說明 |
+|---|---|---|
+| `main.py` | `main.rs` | panic 紀錄 → 解析命令列 → 試著轉交 → 開管道伺服器 → 開視窗。沒有另外的轉交器 exe |
+| `app/config.py` | `config.rs` | 值照抄（只搬用得到的），名稱改成 Rust 的寫法，毫秒、秒改成 `Duration`；另外放了原版寫在別處的常數（`BURST`、`IPC_*`、`WATCH_RETRY`、`FIND_DEBOUNCE` 等） |
+| `app/document.py` 讀檔、編碼、`DocumentMeta`、錯誤分類 | `document.rs`、`codepage.rs`、`src/codepages/*.bin`、`pytext.rs` | 編碼偵測順序照搬，但省略 cp950 之後的 big5（Python 的 big5 能解的位元組 cp950 都能解，結果相同，`tools/gen_codepages.py` 有檢查）；cp950、gbk 用 Python 產生的對照表（見 3.2）；`pytext.rs` 是 Python 的 `str.isspace`／`strip` 空白集合 |
+| `app/document.py` front matter | `frontmatter.rs` | 包含原版的怪行為（DESIGN 第 10 條） |
+| `app/document.py` `markdown_to_html` ＋ `app/qt_html.py` | `markdown.rs`、`autolink.rs`、`slug.rs` | Markdown → 自己的區塊模型（`Document`／`Block`／`Inline`），不經 HTML |
+| `app/styles.py` `build_doc_css` ＋ Qt 的 rich text 排版（`app/browser.py`） | `layout.rs`、`wrap.rs`、`fonts.rs` | 區塊模型 → egui Galley；斷行、行高、邊距、表格照 Qt 實測重現（見第 4 節） |
+| Pygments | `highlight.rs` | syntect，背景執行緒載入語法集 |
+| `app/theme.py` | `theme.rs` | 色票照抄（測試逐色比對） |
+| `app/find_bar.py` | `search.rs`（邏輯）＋ `app.rs`（介面） | 比對、去抖、循環、置中判斷可以不開視窗測 |
+| `app/tab_bar.py`、`app/window_manager.py` 的分頁規則 | `tabs.rs` ＋ `app.rs` | 關分頁後的焦點、最近關閉、`Ctrl+1…9`、`Ctrl+Tab` |
+| `app/viewer.py` 連結分派 | `links.rs` | |
+| `app/viewer.py` 檔案監看 | `watch.rs` | |
+| `app/viewer.py` 歡迎頁、錯誤頁 | `pages.rs` | 歡迎頁刪掉不做的 4 列快速鍵 |
+| `app/viewer.py` 其餘介面 | `app.rs` | |
+| `app/single_instance.py` ＋ `window_manager.py` 的連發判定 | `ipc.rs` | 管道名稱改成 `readmd-rs.SingleInstance.<工作階段>`（DESIGN 第 31 條） |
+| QSettings（登錄檔） | `settings.rs` | INI 檔，鍵名沿用（DESIGN 第 34 條） |
+| `app/win32.py` | `win32.rs` | 檔案總管選取、開檔對話框、前景視窗、本地時間 |
+
+程式量（不含空行與註解，含檔內的測試模組）：Rust 約 8,300 行（不含產生出來的 `html_entities.rs`）；
+上表原版的檔案合計約 6,000 行 Python（設定面板、標題列、Mermaid 的檔案不在表內，沒算；`viewer.py` 等檔案裡的 Mermaid、拖曳分頁程式碼有算進去）。
+Rust 多出來的主要是 `layout.rs`／`wrap.rs`：
+原版的排版是 Qt 做的，Rust 要自己做。
+
+---
+
+## 2. 測試對照
+
+原版的測試是 `tools/smoke_test.py`（一支程式分成多個 section、用 `check(label, ...)` 斷言）。
+
+| 原版 section | Rust 測試 | 備註 |
+|---|---|---|
+| `section_rendering`：編碼、front matter、Markdown 轉換、自動連結、標題 id、圖片路徑、註腳、定義清單、大檔 | `document.rs`、`frontmatter.rs`、`markdown.rs`、`autolink.rs`、`slug.rs`、`links.rs` 的單元測試；`tests/differential.rs` | 差異測試由 `tools/gen_differential.py` 用原版程式跑同一批輸入產生期望值（解碼 20 組、front matter 24 組、Markdown 39 組，共 83 組） |
+| `section_render_cache` | 無 | Qt 專屬（`setHtml` 快取）。Rust 只解析一次、改寬度時重排 |
+| `section_language` | 無 | 不做英文介面 |
+| `section_tabs`、`section_tab_shortcuts` | `tabs.rs`：`closing_tab_moves_focus_by_index_rules`、`ctrl_number_jumps`、`ctrl_tab_cycles_and_single_tab_does_nothing`、`closed_stack_keeps_ten_and_reinserts_at_clamped_index`、`open_paths_dedupes_and_defers`、`names_and_titles` | 拖曳分頁不做 |
+| `section_session` | `settings.rs`：`ini_round_trip_keeps_sections_and_unknown_keys`、`prefs_defaults_and_sanitizing`、`booleans_fall_back_to_default_on_garbage`、`geometry_parsing`、`position_is_kept_only_when_title_bar_is_on_a_monitor` | |
+| `section_window` | 手動驗收 | 標題、`F11`、狀態列 |
+| `section_single_instance` | `ipc.rs`：`pipe_name_uses_session_or_override`、`message_encoding_round_trip`、`round_trip_in_order`、`second_server_on_same_name_is_refused`、`no_server_fails_fast`、`oversized_message_is_dropped`、連發判定 5 個（含 `paths_during_first_render_join_the_batch`） | |
+| `section_watch` | `watch.rs` 6 個（含 3 秒輪詢 `watcher_also_notifies_periodically_without_changes`） | |
+| `section_portable` | `settings.rs`：`data_dir_honors_portable_root` | |
+| `section_tab_dnd`、`section_mermaid`、`section_capture_exclusion`、`section_installer`、`section_teardown` | 無 | 不在範圍內（DESIGN 第 1 節「不做」） |
+| （原版沒有，搜尋列的行為散在各 section） | `search.rs` 18 個 | 照 `find_bar.py` 的行為寫的特性測試 |
+| （原版沒有，排版由 Qt 負責） | `wrap.rs` 15 個、`layout.rs` 6 個、`tests/layout_qt.rs` 10 個、`fonts.rs` 5 個 | 期望值都是讓原版實際排版量出來的（見第 4 節） |
+| （原版沒有，跟著系統主題） | `theme.rs`：`system_theme_matches_registry` | 直接用 `reg query` 讀同一個登錄值比對 |
+
+---
+
+## 3. 刻意的差異
+
+### 3.1 Markdown 方言（DESIGN 第 1 條）
+
+原版是 Python-Markdown（`extra`、`sane_lists`、`toc`），Rust 是 CommonMark＋GFM（pulldown-cmark）。
+repo 內的文件實際碰到的差異，以及差異測試和文件核對時用原版實測找到的（例子欄寫「原版實測」的，repo 的文件裡沒有）：
+
+| 寫法 | 原版 | Rust | 例子 |
+|---|---|---|---|
+| 巢狀清單縮排 2 或 3 格 | 不算巢狀（要 4 格） | 算巢狀 | `HANDOFF.md` |
+| 段落後直接接清單（沒空行） | 清單併進段落 | 開始一個清單 | `docs/07-打包與發布.md`、原版基準測試的 `readme.md`（都在引言裡，各差 80px） |
+| 清單或引言裡的程式碼圍欄 | 圍欄記號被吃掉，內容變成段落裡的行內程式碼（第一行留著語言名稱，沒有高亮）；縮排不到 4 格時清單先結束 | 程式碼區塊（留在清單或引言裡） | 原版實測；`HANDOFF.md` |
+| 清單項目裡縮排 3 格的表格 | 清單先結束，表格變成清單外的獨立表格（4 格才留在項目裡） | 表格留在清單項目裡 | 原版實測 |
+| 標題：`#` 後沒空白、7 個 `#` | `#Title` 是第 1 層標題；7 個 `#` 是第 6 層、標題文字開頭留一個 `#` | 都是一般段落 | 差異測試的允許清單 |
+| 圖片路徑含空白、沒用 `<>` 括起來 | 照樣取到路徑 | 不是圖片，原樣顯示文字 | `圖片路徑測試.md` |
+| 兩段引言中間只隔一個空行 | 併成同一個引言（兩個段落） | 兩個引言（中間多 16px） | 合成的 `mixed.md`（22 處） |
+| 項目之間有空行的任務清單（鬆散清單） | 只有空行兩側的項目包成段落，那些項目的 `[ ]`、`[x]` 照原文字顯示 | 整個清單都是鬆散的（每項都包成段落），一律換成方塊（GFM） | 合成的 `mixed.md`（兩組任務清單只隔一個空行，每處差 3–8px） |
+| HTML5 才有的實體（`&check;` 等）寫在一般段落裡 | Qt 不認得，照原文字顯示 | 解碼成字元（pulldown-cmark） | 極少見；HTML 區塊裡的實體照 Qt 的 258 個表（第 4 節） |
+
+### 3.2 其他
+
+- **Mermaid**：當一般程式碼區塊顯示（DESIGN 範圍）。
+- **編碼**：原本計畫用 encoding_rs，後來拿掉了：它的 Big5 是 WHATWG 版，會接受原版 cp950 拒絕的位元組，
+  一部分 GBK 檔會被誤判成 Big5。改用 `tools/gen_codepages.py` 從 Python 的 codec 匯出的 cp950、gbk 對照表，
+  判定和原版逐位元組一致（`cp950_samples_match_python`、`gbk_samples_and_rejections`）。
+- **絕對路徑的圖片**（`D:\…`、`D:/…`）：原版顯示破圖替代框（原版文件說可以，實際不行；是原版的 bug），
+  Rust 正常顯示圖片。**這條沒照「原版的 bug 先保留」的原則，等你決定要不要改回破圖。**
+- **斜體的行尾**：Qt 判斷一行放不放得下時，會把行尾那個字往右凸出的部分（負的右側間距）算進去，
+  斜體（程式碼註解用的新細明體斜體、內文的 `*斜體*`）因此會早一點換行。Rust 沒有字形外框的資料
+  （要多加 skrifa 這個直接相依），所以不算。影響：`sample.md` 在 24pt 時一行 JSON 註解換行位置不同、文件高 8px。
+- **行內圖片**：Rust 的圖片一律是獨立的區塊（自己一行）。原版和文字寫在同一行的圖片（徽章、小圖示）會跟文字排在同一行，
+  緊密清單項目裡的圖片也是；Rust 會各自換行。要做的話是排版器加「行內物件」，工程不小，先記錄。
+- **語法高亮的語言**：syntect 內建的語法集沒有 PowerShell、TOML、TypeScript、Dockerfile 等（Pygments 都有），
+  這些程式碼區塊在 Rust 是單色。可以加 `two-face` 這個 crate 補語法集（新相依，要你同意）。
+- **漸進式顯示**：原版大檔先 `setHtml` 前 40 個區塊、再每次 `insertHtml` 400 個；這樣插進去的區塊間距和一次
+  `setHtml` 不同（`mixed.md` 漸進式總高 90,688px、一次排完 109,248px），是原版的 bug。Rust 依時間預算分批排，
+  結果和一次排完一致（排版對照都拿原版一次 `setHtml` 的結果比）。
+- **自動連結的病態輸入**：一個沒有空白的長字串裡塞滿不成立的網址開頭（例如 `http://-http://-…`）時，
+  每個開頭都往後掃到字串尾，是平方時間。一般文件碰不到，記錄不改。（網址後面接一大串 `)` 的情形已修成線性。）
+- **還原視窗位置**：原版交給 Qt 的 `restoreGeometry`（存的位置在螢幕外時由 Qt 移回可見範圍）。Rust 自己判斷：
+  標題列中間那段還在某個螢幕上才沿用上次的位置，否則置中（`settings::restored_position`）。
+- **U+2029（段落分隔字元）**：Qt 當成換段，Rust 當成一般空白。極少見。
+- **第二個執行個體確認伺服器身分**：轉交時用 `SECURITY_IDENTIFICATION` 開管道（伺服器不能冒用轉交方的身分），
+  但不檢查伺服器行程是不是自己（原版也不檢查）。
+- DESIGN 第 3 節其他各條照建議做（標題列、分頁拖曳、設定面板、歡迎頁 4 列快速鍵、搜尋列固定右上角等）。
+
+---
+
+## 4. 刻意保留的原版行為（排版）
+
+egui 自己的排版和 Qt 不同，下面這些都是照原版的閱讀元件實測後重現的，**不是 egui 的預設、也不是 CSS 規格**，
+改之前先用工具量原版：
+
+- 量測工具：`tools/qtblocks.py`（每個區塊的位置與每行高度）、`tools/qtbreaks.py`（斷行對照表）、
+  `tools/cmp_many.sh` ＋ `examples/dump_layout.rs`（逐區塊比對）。
+
+**字與行**
+
+- 字級先換成整數像素（11pt × 4/3 = 14.67 → 15px）；字型的 ascent、descent 取 hhea 值、捨去到 1/64 像素。
+- 行高：一行裡每一「塊」（同樣式且同文字系統的連續文字）各自的 ascent、descent 取最大值，`ceil` 後乘上行高百分比，
+  再捨去到 1/64 像素。行尾的空白不算它那一塊的高度。
+- 一行找不到斷行點、從中間硬斷時，那一行的高度包含原本那整段（到下一個斷行點）碰到的塊。
+- 斷行點照 Qt：可不可以斷要看前一個字（例：字首的 `-` 不和後面的字分開；`1/2`、`1.$` 不斷；右引號後接漢字，
+  只有引號前面是空白或東亞文字才能斷）。`tests/data/qt_line_breaks.txt` 是 73 個字元任三個連在一起的全部組合
+  （389,017 種）在原版的結果，測試逐一比對。
+- 行尾的空白不占寬度；字寬總和以 1/64 像素累加。
+- 程式碼裡中文用新細明體後備（原版 Cascadia Code 沒有中文時 Qt 選到的字型）。
+
+**清單符號**
+
+- 每一層都是實心圓（原版沒有指定清單樣式，Qt 巢狀也是實心圓）：直徑是字型行距的 1/3，在字型高度裡垂直置中
+  （不看行高設定），右緣離文字一個空白寬。編號的右緣也離文字一個空白寬。
+
+**區塊**
+
+- 相鄰區塊的上下邊距取較大值；em 一律是 16px，只有 h6 用 h6 自己字型的高度（`round(ascent) + round(descent)`）。
+- h6 的字級：先取到 0.1pt（`round1(pt × 0.72)`）再換像素。
+- 任務清單的核取方塊是基線上的行內圖片：15px 依螢幕縮放進位到裝置像素（偶數取捨），排版尺寸再捨去
+  （150% 時是 14px）；比字高時把第一行撐高、字往下移；字緊接在方塊後面。
+- 破圖替代框也照這個方式進位。
+
+**表格**
+
+- 指定了對齊的欄（`:--`、`:-:`、`--:`）沒有框線：原版把對齊寫成儲存格的 `style` 屬性，Qt 遇到 `style` 屬性就不套
+  樣式表的框線。相鄰兩格的邊取較寬的框線。
+- 欄寬照 Qt 的 `layoutTable`：最小寬度（最寬的一個字）和自然寬度先進位成整數，剩下的寬度一輪一輪由左到右分，
+  用 1/64 像素的定點數算（除法捨去），欄的分界四捨五入。
+- 儲存格內容的高度四捨五入成整數像素。
+- 沒指定對齊的表頭置中；指定了對齊、內容換成多行的儲存格，每一行各自對齊（行尾空白不算寬度）。
+
+**文字（Qt 解析 HTML 時做的事）**
+
+原版把 Markdown 轉成 HTML 再交給 Qt，Qt 的 HTML 解析器會改動文字；Rust 不經 HTML，所以照做：
+
+- 連續空白（含全形空白 U+3000、tab、U+2028；不含不換行空格 U+00A0）縮成一個半形空白，區塊開頭、強制換行後的空白去掉，
+  跨行內樣式也算連續。程式碼區塊（`pre`）不縮；行內程式碼也縮。
+- Python-Markdown 先對整份原文做 `expandtabs(4)`：程式碼區塊裡的 tab 變成補到 4 的倍數的空白。
+- HTML 區塊裡的實體只認 Qt 認得的 258 個（HTML4 的 252 個加 `apos`、`AMP`、`GT`、`LT`、`QUOT`、`percnt`），
+  連 Qt 的怪值也照抄：`&and;` → ⊥、`&or;` → ⊦、`&emsp;`／`&ensp;`／`&thinsp;` → 一般空白。
+  表由 `tools/gen_entities.py` 讓 Qt 逐個解碼產生（`src/html_entities.rs`）。
+- 標題 id：圖片的替代文字不算（`# Logo ![b](b.png) Title` → `logo-title`）；重複時加的編號照 Python 的整數加一
+  （`x_007` 的下一個是 `x_8`，超過 64 位元也照算）。
+
+**介面行為**
+
+- 連開多個檔：第一個檔同步排完才開始算連發的等待時間（原版第一個檔是同步 render），這段期間轉交來的檔都在背景開。
+- 檔案監看：除了檔案系統通知，每 3 秒也檢查一次（原版的 `WATCH_POLL_MS`）；監看觸發的重新載入先取檔案的時間戳記再讀檔
+  （原版如此；原版手動重新載入是先讀檔再取，Rust 兩種都先取，見第 5 節）。
+- 搜尋列：關掉時游標停在目前命中的結尾，再打開從下一個開始找；延後載入的分頁載完時，搜尋列開著就重新搜尋（沒有記住的捲動位置或錨點時才跳到第一個命中）。
+
+---
+
+## 5. 審查
+
+做完之後用一個唯讀的審查 workflow 從四個角度各看一次：和原版不一致的行為、介面狀態與 Win32、會 panic 或變慢的輸入、
+執行緒與管道。共 30 項，其中登錄機碼那項兩個角度都找到，實際 29 項；修了 26 項（自動連結那項只修了一半）。
+沒修的 3 項是行內圖片、緊密清單裡圖片的上下邊距（兩項都在 3.2「行內圖片」）、語法集（3.2「語法高亮的語言」）。
+審查的原始清單在 workflow 的紀錄裡，不在 repo。修的項目：
+
+| 類別 | 修正 |
+|---|---|
+| 和原版不一致 | 空白縮減、tab 展開、HTML 實體表、標題 id 不含圖片替代文字、重複標題的編號、程式碼高亮快取（改寬度／字級時不重跑 syntect） |
+| 介面 | 視窗最小化時仍處理轉交（eframe 最小化時只呼叫 `logic`）、登錄機碼（原本寫成 raw string 的 `…\0`，結尾是反斜線加 0、沒有 NUL）、跟隨系統主題改用 `ThemePreference::System`（原本收不到系統切換）、延後載入的分頁重新搜尋、關搜尋後的游標、重新載入只讀一次檔、重新載入先取時間戳記再讀檔、視窗不在任何螢幕上時置中、「在檔案總管中顯示」改用 `SHOpenFolderAndSelectItems`、關窗時先停管道伺服器 |
+| 連發與監看 | 第一個檔排完前轉交來的檔算同一批、第一個檔排完才開始算連發的等待時間、3 秒輪詢、圖片載入結果帶世代編號（換文件後丟掉舊的） |
+| 輸入防護 | 自動連結剝結尾括號改成線性、管道訊息上限 128 KB、伺服器建立管道失敗時重試、轉交端用 `SECURITY_IDENTIFICATION`、HTML 區塊裡大量 `<`／`&` 不再是平方時間、硬斷的長字串（例如 base64）排版不再是平方時間 |
+
+有單元測試（也做了突變驗證）的：和原版不一致那 6 項、登錄機碼、關搜尋後的游標、視窗位置、連發的兩項、3 秒輪詢、
+訊息上限、自動連結、HTML 區塊、硬斷長字串。沒有自動測試、靠實機驗收或讀程式碼確認的：最小化時轉交（實機驗收腳本）、
+`ThemePreference::System`、延後載入的分頁重新搜尋、重新載入的兩項、檔案總管選取、關窗停伺服器、圖片世代編號、
+管道重試、`SECURITY_IDENTIFICATION`。
+
+---
+
+## 6. 驗證
+
+| 項目 | 指令 | 結果 |
+|---|---|---|
+| 建置 | `cargo build --release` | 成功；`readmd.exe` 10,980,352 bytes |
+| 測試 | `cargo test` | 187 個全過（lib 174、差異 3、排版對照 10） |
+| clippy | `cargo clippy --all-targets -- -D warnings` | 無警告 |
+| 突變驗證 | `py -3.13 -X utf8 tools/mutate.py . <報告檔>`：一次弄壞一處、跑對應測試、還原 | 66 個全部抓到（排版與斷行 37 個、審查修正 29 個），檔案都還原。只涵蓋有單元測試的修正（見第 5 節） |
+| 排版對照 | `sample.md`、`README.md`、`docs/01`、`docs/04` × 7 種設定（寬 700／970／1600、字級 8／11／16／24、行高 140／160／200），`tools/cmp_many.sh`，最終程式碼（21:37）重跑 | 文件總高度 28 組有 27 組和原版完全相同；例外是第 3.2 節的斜體行尾：`sample.md` 24pt 時換行位置之後的 41 個區塊整體下移 8px。逐區塊比對（用每個區塊文字的前 8 個字配對）配上 87–95%，沒配上的是圖片、分隔線等沒有文字或前綴對不上的區塊；配上的位置都一致 |
+| 排版對照 | 根目錄與 `docs/` 的 15 份文件（寬 970、11pt），最終程式碼重跑 | 11 份總高度和原版完全相同。不同的 4 份：`HANDOFF.md`（清單縮排、清單裡的圍欄）、`docs/07`（段落後接清單，80px）、`圖片路徑測試.md`（路徑含空白、絕對路徑，第 3.1、3.2 節）、`Mermaid 測試.md`（Mermaid）。`專案架構路徑.md` 有 1 個區塊被比對腳本配錯（兩行開頭都是「→ Window」），總高度相同 |
+| 實機驗收 | 手動（截圖對照）；`tools/accept_minimized.py`、`tools/accept_missing.py` | 手動：開 `sample.md` 截圖對照、搜尋、切主題、字級、分頁、檔案改了自動重新載入（19:53–20:01，較早的建置）。腳本在最終執行檔（21:13 建置）上重跑：視窗最小化時轉交，從啟動第二個行程（含行程啟動）到視窗還原、標題換成新檔共 0.16 秒；轉交不存在的路徑，開出錯誤頁分頁、標題換成那個檔名、第二個行程結束碼 0。兩項都通過 |
+| 沒驗到 | | 拖曳檔案進視窗、`Ctrl+O` 對話框、滑鼠點連結、選取與複製 |
+| 格式 | `cargo fmt --check` | 沒照 rustfmt（行寬較寬、match 分支寫在同一行），行為無關；要不要整份套用等你決定 |
