@@ -48,7 +48,7 @@ GWL_EXSTYLE, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = -20, 0x8, 0x20
 CF_UNICODETEXT = 13
 # 標題列高 36 點、分頁列高 34 點、每個分頁寬 92 點（檔名很短時的最小寬度）
 TAB_Y, TAB_W, TAB_H = 36 + 17, 92, 34
-ACCENT, TITLE_BG, SURFACE = "#4493f8", "#0d1117", "#161b22"
+ACCENT, TITLE_BG = "#4493f8", "#0d1117"
 
 root = Path(folder) / "windows_root"
 (root / "data").mkdir(parents=True, exist_ok=True)
@@ -242,9 +242,25 @@ def ghost_arrived():
     return ghosts()
 
 
+def on_screen(hwnd, points):
+    """視窗裡幾個點（點）在螢幕上實際的顏色，分成藍（強調色）、暗、亮、其他。
+    縮影不能用 PrintWindow 取色：它會逼縮影重畫，有時候整個縮影就卡在一片淺色（實測 7 次有 3 次），
+    所以從螢幕上讀。縮影是半透明的，讀到的是疊在後面視窗上的顏色，只能分類，不能比對確切的值。"""
+    left, top, _, _ = rect(hwnd)
+    screen = user32.GetDC(None)
+    kinds = []
+    for x, y in points:
+        c = gdi32.GetPixel(screen, left + round(x * scale), top + round(y * scale))
+        r, g, b = c & 255, c >> 8 & 255, c >> 16 & 255
+        kinds.append("藍" if b - r >= 60 and b > g else "暗" if max(r, g, b) <= 0x30
+                     else "亮" if min(r, g, b) >= 0xb0 else f"其他#{r:02x}{g:02x}{b:02x}")
+    user32.ReleaseDC(None, screen)
+    return kinds
+
+
 def badge(hwnd):
-    """縮影下面那個徽章的底色（左邊框線和文字之間）。"""
-    return pixels(hwnd, [(4, TAB_H + 4 + 8)])[0]
+    """縮影下面那個徽章的底色（左邊框線和文字之間）：描邊的是暗的，實心的是藍的。"""
+    return on_screen(hwnd, [(4, TAB_H + 4 + 8)])[0]
 
 
 def alpha(hwnd):
@@ -285,7 +301,7 @@ def tear_off(hwnd, index, name):
             seen.update(offset=(end[0] - g[0], end[1] - g[1]), alpha=alpha(ghost[0]),
                         through=bool(style & WS_EX_TRANSPARENT), top=bool(style & WS_EX_TOPMOST),
                         shape=(box.right - box.left, box.bottom - box.top), under=under(end) not in ghost,
-                        face=pixels(ghost[0], [(6, 1), (6, 20), (80, 30)]), badge=badge(ghost[0]))
+                        face=on_screen(ghost[0], [(6, 1), (6, 20), (80, 30)]), badge=badge(ghost[0]))
     finally:
         button(False)
     wait(lambda: len(set(readers()) - before) == 1 and not ghosts(), 5)
@@ -316,8 +332,8 @@ try:
     check("縮影不擋滑鼠、在最上層", seen.get("through") and seen.get("top") and seen.get("under"), str(seen))
     check("要拆分時縮影不透明度 0.9", seen.get("alpha") == 230, str(seen.get("alpha")))
     face = seen.get("face", [])
-    check("縮影畫出分頁的樣子（上緣強調色、底色）", face[:2] == [ACCENT, TITLE_BG], str(face))
-    check("要拆分時徽章是描邊的", seen.get("badge") == SURFACE, str(seen.get("badge")))
+    check("縮影畫出分頁的樣子（上緣強調色、底色）", face == ["藍", "暗", "暗"], str(face))
+    check("要拆分時徽章是描邊的", seen.get("badge") == "暗", str(seen.get("badge")))
     shape = seen.get("shape", (0, 0))
     check("縮影只露出分頁和徽章", abs(shape[1] - round((TAB_H + 4) * scale)) < 40 * scale and shape[0] >= TAB_W * scale - 2,
           f"{shape}")
@@ -347,7 +363,7 @@ try:
         glide(start, away)
         ghost = ghost_arrived()
         check("只有一個分頁時徽章是無動作（不透明度不變）",
-              len(ghost) == 1 and alpha(ghost[0]) == 230 and badge(ghost[0]) == SURFACE)
+              len(ghost) == 1 and alpha(ghost[0]) == 230 and badge(ghost[0]) == "暗")
     finally:
         button(False)
     pump(0.6)
@@ -365,7 +381,7 @@ try:
             at = rect(ghost[0])
             check("縮影跟到目標的分頁列上", abs(target[0] - at[0] - grab[0]) <= 2 and abs(target[1] - at[1] - grab[1]) <= 2,
                   f"{at[:2]} 游標 {target}")
-            check("要合併時徽章換成實心", badge(ghost[0]) == ACCENT, badge(ghost[0]))
+            check("要合併時徽章換成實心", badge(ghost[0]) == "藍", badge(ghost[0]))
         check("目標視窗的分頁列出現指示線", marker_at(first, TAB_W))
     finally:
         button(False)
