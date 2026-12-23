@@ -90,7 +90,11 @@ pub fn size_text(size_bytes: u64) -> String {
     let mut size = size_bytes as f64;
     for unit in ["B", "KB", "MB", "GB"] {
         if size < 1024.0 || unit == "GB" {
-            return if unit == "B" { format!("{size:.0} {unit}") } else { format!("{size:.1} {unit}") };
+            return if unit == "B" {
+                format!("{size:.0} {unit}")
+            } else {
+                format!("{size:.1} {unit}")
+            };
         }
         size /= 1024.0;
     }
@@ -111,7 +115,9 @@ pub fn read_text_file(path: &Path) -> Result<LoadedDocument, DocumentError> {
     }
     let raw = read_bytes_with_retry(path).map_err(|e| classify(&e))?;
     let (text, encoding) = decode(&raw);
-    let modified = fs::metadata(path).and_then(|m| m.modified()).unwrap_or_else(|_| SystemTime::now());
+    let modified = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|_| SystemTime::now());
     let meta = DocumentMeta {
         path: path.to_path_buf(),
         encoding,
@@ -130,8 +136,10 @@ pub fn line_count(text: &str) -> usize {
 /// 這個錯誤是不是「檔案暫時無法存取」：找不到、沒權限，以及 Windows 的
 /// 共用違規（32）、鎖定違規（33）——Python 會把後兩者當成 PermissionError。
 fn is_transient(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
-        || matches!(error.raw_os_error(), Some(5 | 32 | 33))
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+    ) || matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// 總共試 `READ_RETRY_COUNT` 次；只有暫時性錯誤、且不是最後一次才等一下再試。
@@ -152,7 +160,9 @@ fn read_bytes_with_retry(path: &Path) -> io::Result<Vec<u8>> {
 fn classify(error: &io::Error) -> DocumentError {
     if error.kind() == io::ErrorKind::NotFound {
         DocumentError::NotFound
-    } else if error.kind() == io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+    } else if error.kind() == io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(5 | 32 | 33))
+    {
         DocumentError::Denied
     } else {
         DocumentError::ReadFailed(format!("{:?}: {error}", error.kind()))
@@ -190,7 +200,10 @@ fn decode_with_bom(raw: &[u8]) -> Option<(String, &'static str)> {
     } else if raw.starts_with(&[0, 0, 0xFE, 0xFF]) {
         (decode_utf32(&raw[4..], true), "utf-32")
     } else if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        (std::str::from_utf8(&raw[3..]).ok().map(str::to_owned), "utf-8-sig")
+        (
+            std::str::from_utf8(&raw[3..]).ok().map(str::to_owned),
+            "utf-8-sig",
+        )
     } else if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
         (decode_utf16(raw), "utf-16")
     } else {
@@ -211,9 +224,15 @@ fn decode_utf16(raw: &[u8]) -> Option<String> {
         return None;
     }
     let units = body.as_chunks::<2>().0.iter().map(|&pair| {
-        if big_endian { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) }
+        if big_endian {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        }
     });
-    char::decode_utf16(units).collect::<Result<String, _>>().ok()
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .ok()
 }
 
 fn decode_utf32(body: &[u8], big_endian: bool) -> Option<String> {
@@ -224,7 +243,11 @@ fn decode_utf32(body: &[u8], big_endian: bool) -> Option<String> {
         .0
         .iter()
         .map(|&quad| {
-            let value = if big_endian { u32::from_be_bytes(quad) } else { u32::from_le_bytes(quad) };
+            let value = if big_endian {
+                u32::from_be_bytes(quad)
+            } else {
+                u32::from_le_bytes(quad)
+            };
             char::from_u32(value)
         })
         .collect()
@@ -236,7 +259,8 @@ mod tests {
     use std::io::Write;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("readmd-rs-test-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("readmd-rs-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -249,8 +273,14 @@ mod tests {
         assert_eq!(decode(b"\xEF\xBB\xBFhi"), ("hi".into(), "utf-8-sig"));
         assert_eq!(decode(b"\xFF\xFEh\x00i\x00"), ("hi".into(), "utf-16"));
         assert_eq!(decode(b"\xFE\xFF\x00h\x00i"), ("hi".into(), "utf-16"));
-        assert_eq!(decode(b"\xFF\xFE\x00\x00h\x00\x00\x00"), ("h".into(), "utf-32"));
-        assert_eq!(decode(b"\x00\x00\xFE\xFF\x00\x00\x00h"), ("h".into(), "utf-32"));
+        assert_eq!(
+            decode(b"\xFF\xFE\x00\x00h\x00\x00\x00"),
+            ("h".into(), "utf-32")
+        );
+        assert_eq!(
+            decode(b"\x00\x00\xFE\xFF\x00\x00\x00h"),
+            ("h".into(), "utf-32")
+        );
         // 「中文」的 Big5
         assert_eq!(decode(b"\xA4\xA4\xA4\xE5"), ("中文".into(), "cp950"));
         // 「中文」的 GBK（Big5 不合法：0xD6 0xD0 在 Big5 是合法的，所以換一組 Big5 解不開的）
@@ -306,7 +336,14 @@ mod tests {
         let path = dir.join("e.md");
         fs::write(&path, b"").unwrap();
         let doc = read_text_file(&path).unwrap();
-        assert_eq!((doc.meta.char_count, doc.meta.line_count, doc.meta.size_bytes), (0, 1, 0));
+        assert_eq!(
+            (
+                doc.meta.char_count,
+                doc.meta.line_count,
+                doc.meta.size_bytes
+            ),
+            (0, 1, 0)
+        );
     }
 
     #[test]
@@ -314,7 +351,10 @@ mod tests {
         let dir = temp_dir("errors");
         assert_eq!(read_text_file(&dir).unwrap_err(), DocumentError::IsDir);
         let started = std::time::Instant::now();
-        assert_eq!(read_text_file(&dir.join("nope.md")).unwrap_err(), DocumentError::NotFound);
+        assert_eq!(
+            read_text_file(&dir.join("nope.md")).unwrap_err(),
+            DocumentError::NotFound
+        );
         // 找不到也要先付完兩次重試延遲（2 × 50 ms）
         assert!(started.elapsed() >= std::time::Duration::from_millis(95));
     }
@@ -333,7 +373,11 @@ mod tests {
         let path = dir.join("locked.md");
         fs::write(&path, b"# x").unwrap();
         // share_mode(0)：其他人連讀都不行（ERROR_SHARING_VIOLATION = 32）
-        let mut guard = fs::OpenOptions::new().write(true).share_mode(0).open(&path).unwrap();
+        let mut guard = fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
         guard.flush().unwrap();
         assert_eq!(read_text_file(&path).unwrap_err(), DocumentError::Denied);
     }
@@ -357,6 +401,9 @@ mod tests {
         let path = Path::new(r"C:\x\a.md");
         assert_eq!(DocumentError::NotFound.title(), "找不到檔案");
         assert!(DocumentError::IsDir.detail(path).ends_with(r"C:\x\a.md"));
-        assert_eq!(DocumentError::ReadFailed("E: m".into()).detail(path), "C:\\x\\a.md\n\nE: m");
+        assert_eq!(
+            DocumentError::ReadFailed("E: m".into()).detail(path),
+            "C:\\x\\a.md\n\nE: m"
+        );
     }
 }

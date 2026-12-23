@@ -44,7 +44,8 @@ fn scheme(href: &str) -> Option<&str> {
     let candidate = &href[..colon];
     let mut chars = candidate.chars();
     let first = chars.next()?;
-    let valid = first.is_ascii_alphabetic() && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    let valid = first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
     (valid && candidate.len() > 1).then_some(candidate)
 }
 
@@ -56,7 +57,9 @@ pub fn percent_decode(text: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 3 <= bytes.len()
-            && let Some(value) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+            && let Some(value) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
         {
             out.push(value);
             i += 3;
@@ -70,7 +73,10 @@ pub fn percent_decode(text: &str) -> String {
 
 /// `file:///C:/x.md` → `C:\x.md`。
 fn file_url_path(href: &str) -> Option<String> {
-    let rest = href.get(..7).filter(|p| p.eq_ignore_ascii_case("file://")).map(|_| &href[7..])?;
+    let rest = href
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("file://"))
+        .map(|_| &href[7..])?;
     let rest = rest.strip_prefix('/').unwrap_or(rest);
     Some(percent_decode(rest).replace('/', "\\"))
 }
@@ -120,7 +126,10 @@ pub fn classify(href: &str, base_dir: Option<&Path>, fs: &impl FileProbe) -> Lin
         return LinkAction::External(href.to_owned());
     };
     if config::is_supported_suffix(&path) && fs.is_file(&path) {
-        LinkAction::OpenDocument { path, anchor: percent_decode(fragment) }
+        LinkAction::OpenDocument {
+            path,
+            anchor: percent_decode(fragment),
+        }
     } else if fs.exists(&path) {
         LinkAction::OpenWithSystem(path)
     } else {
@@ -152,7 +161,11 @@ mod tests {
     }
 
     fn fs() -> FakeFs {
-        FakeFs(vec![PathBuf::from(r"D:\docs\b.md"), PathBuf::from(r"D:\docs\pic.png"), PathBuf::from(r"D:\docs\sub")])
+        FakeFs(vec![
+            PathBuf::from(r"D:\docs\b.md"),
+            PathBuf::from(r"D:\docs\pic.png"),
+            PathBuf::from(r"D:\docs\sub"),
+        ])
     }
 
     fn base() -> Option<&'static Path> {
@@ -162,14 +175,23 @@ mod tests {
     #[test]
     fn external_links_go_to_the_browser() {
         // 原標籤：外部連結交給系統瀏覽器，不在閱讀區內跳轉
-        assert_eq!(classify("https://example.com", base(), &fs()), LinkAction::External("https://example.com".into()));
-        assert_eq!(classify("MAILTO:a@b.c", base(), &fs()), LinkAction::External("MAILTO:a@b.c".into()));
+        assert_eq!(
+            classify("https://example.com", base(), &fs()),
+            LinkAction::External("https://example.com".into())
+        );
+        assert_eq!(
+            classify("MAILTO:a@b.c", base(), &fs()),
+            LinkAction::External("MAILTO:a@b.c".into())
+        );
     }
 
     #[test]
     fn www_without_scheme_gets_http() {
         // 原標籤：www. 無 scheme 的錨點點擊補 http:// 交外部（不誤判本機路徑）
-        assert_eq!(classify("www.example.com", base(), &fs()), LinkAction::External("http://www.example.com".into()));
+        assert_eq!(
+            classify("www.example.com", base(), &fs()),
+            LinkAction::External("http://www.example.com".into())
+        );
     }
 
     #[test]
@@ -177,39 +199,78 @@ mod tests {
         // 原標籤：本機 .md 連結開在新分頁
         assert_eq!(
             classify("b.md#%E8%A1%A8%E6%A0%BC", base(), &fs()),
-            LinkAction::OpenDocument { path: PathBuf::from(r"D:\docs\b.md"), anchor: "表格".into() }
+            LinkAction::OpenDocument {
+                path: PathBuf::from(r"D:\docs\b.md"),
+                anchor: "表格".into()
+            }
         );
         assert_eq!(
             classify("./sub/../b.md", base(), &fs()),
-            LinkAction::OpenDocument { path: PathBuf::from(r"D:\docs\b.md"), anchor: String::new() }
+            LinkAction::OpenDocument {
+                path: PathBuf::from(r"D:\docs\b.md"),
+                anchor: String::new()
+            }
         );
         assert_eq!(
             classify("file:///D:/docs/b.md", None, &fs()),
-            LinkAction::OpenDocument { path: PathBuf::from(r"D:\docs\b.md"), anchor: String::new() }
+            LinkAction::OpenDocument {
+                path: PathBuf::from(r"D:\docs\b.md"),
+                anchor: String::new()
+            }
         );
     }
 
     #[test]
     fn anchors_are_decoded() {
         // 原標籤：點中文錨點會捲到該標題
-        assert_eq!(classify("#表格", base(), &fs()), LinkAction::Anchor("表格".into()));
-        assert_eq!(classify("#%E8%A1%A8", base(), &fs()), LinkAction::Anchor("表".into()));
+        assert_eq!(
+            classify("#表格", base(), &fs()),
+            LinkAction::Anchor("表格".into())
+        );
+        assert_eq!(
+            classify("#%E8%A1%A8", base(), &fs()),
+            LinkAction::Anchor("表".into())
+        );
     }
 
     #[test]
     fn other_local_targets() {
-        assert_eq!(classify("pic.png", base(), &fs()), LinkAction::OpenWithSystem(PathBuf::from(r"D:\docs\pic.png")));
-        assert_eq!(classify("sub", base(), &fs()), LinkAction::OpenWithSystem(PathBuf::from(r"D:\docs\sub")));
-        assert_eq!(classify("nope.md", base(), &fs()), LinkAction::NotFound(r"D:\docs\nope.md".into()));
-        assert_eq!(classify("nope.md", None, &fs()), LinkAction::NotFound("nope.md".into()));
-        assert_eq!(classify("tel:123", base(), &fs()), LinkAction::External("tel:123".into()));
-        assert_eq!(classify(r"D:\docs\b.md", None, &fs()), LinkAction::OpenDocument { path: PathBuf::from(r"D:\docs\b.md"), anchor: String::new() });
+        assert_eq!(
+            classify("pic.png", base(), &fs()),
+            LinkAction::OpenWithSystem(PathBuf::from(r"D:\docs\pic.png"))
+        );
+        assert_eq!(
+            classify("sub", base(), &fs()),
+            LinkAction::OpenWithSystem(PathBuf::from(r"D:\docs\sub"))
+        );
+        assert_eq!(
+            classify("nope.md", base(), &fs()),
+            LinkAction::NotFound(r"D:\docs\nope.md".into())
+        );
+        assert_eq!(
+            classify("nope.md", None, &fs()),
+            LinkAction::NotFound("nope.md".into())
+        );
+        assert_eq!(
+            classify("tel:123", base(), &fs()),
+            LinkAction::External("tel:123".into())
+        );
+        assert_eq!(
+            classify(r"D:\docs\b.md", None, &fs()),
+            LinkAction::OpenDocument {
+                path: PathBuf::from(r"D:\docs\b.md"),
+                anchor: String::new()
+            }
+        );
     }
 
     #[test]
     fn hover_shows_native_paths() {
         // 原標籤：hover 本機連結顯示原生反斜線路徑／hover 外部連結時狀態列顯示網址
         assert_eq!(hover_text("file:///D:/docs/note.md"), r"D:\docs\note.md");
-        assert_eq!(hover_text("https://example.com/docs"), "https://example.com/docs");
+        assert_eq!(
+            hover_text("https://example.com/docs"),
+            "https://example.com/docs"
+        );
     }
 }

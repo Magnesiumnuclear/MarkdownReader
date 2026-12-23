@@ -11,8 +11,12 @@ publish = false
 [dependencies]
 eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["simd"] }
-syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "regex-fancy"] }
+syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "default-themes", "regex-fancy"] }
+# syntect 內附的語法沒有 PowerShell、TOML、TypeScript、Dockerfile 等，用這一份（bat 整理的，含 syntect 內附的語言）
+two-face = { version = "=0.5.1", default-features = false, features = ["syntect-fancy"] }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+# egui 本來就用這個版本；直接用它讀字形外框（行尾斜體字凸出多少）
+skrifa = { version = "=0.49.0", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.101.0", features = [
@@ -26,6 +30,7 @@ windows-sys = { version = "=0.101.0", features = [
     "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Controls_Dialogs",

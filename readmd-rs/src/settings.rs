@@ -57,7 +57,10 @@ impl Settings {
     /// 讀檔；不存在或讀不到就當成空設定（之後照樣可以存）。
     pub fn load(path: &Path) -> Self {
         let text = std::fs::read_to_string(path).unwrap_or_default();
-        Self { path: Some(path.to_path_buf()), values: parse_ini(&text) }
+        Self {
+            path: Some(path.to_path_buf()),
+            values: parse_ini(&text),
+        }
     }
 
     /// 只在記憶體裡、不寫檔（測試與量測用）。
@@ -80,7 +83,12 @@ impl Settings {
 
     pub fn get_list(&self, key: &str) -> Vec<String> {
         self.get(key)
-            .map(|v| v.split(LIST_SEPARATOR).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+            .map(|v| {
+                v.split(LIST_SEPARATOR)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -124,7 +132,11 @@ fn parse_ini(text: &str) -> BTreeMap<String, String> {
         }
         if let Some((key, value)) = line.split_once('=') {
             let key = key.trim();
-            let full = if section.is_empty() { key.to_owned() } else { format!("{section}/{key}") };
+            let full = if section.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{section}/{key}")
+            };
             values.insert(full, value.trim().to_owned());
         }
     }
@@ -201,7 +213,9 @@ impl Prefs {
         Self {
             theme_mode: ThemeMode::parse(settings.get(KEY_THEME_MODE).unwrap_or_default()),
             font_pt: config::sanitize_font_pt(settings.get(KEY_FONT_SIZE)),
-            line_height_percent: config::line_height_percent(settings.get(KEY_LINE_HEIGHT).unwrap_or_default()),
+            line_height_percent: config::line_height_percent(
+                settings.get(KEY_LINE_HEIGHT).unwrap_or_default(),
+            ),
             content_width,
             status_visible: settings.get_bool(KEY_STATUS_VISIBLE, true),
             auto_reload: settings.get_bool(KEY_AUTO_RELOAD, true),
@@ -216,7 +230,11 @@ impl Prefs {
 
 /// 視窗位置與大小，存成 `x,y,寬,高`（邏輯像素）。
 pub fn parse_geometry(text: &str) -> Option<[f32; 4]> {
-    let parts: Vec<f32> = text.split(',').map(|p| p.trim().parse::<f32>()).collect::<Result<_, _>>().ok()?;
+    let parts: Vec<f32> = text
+        .split(',')
+        .map(|p| p.trim().parse::<f32>())
+        .collect::<Result<_, _>>()
+        .ok()?;
     let [x, y, w, h] = <[f32; 4]>::try_from(parts).ok()?;
     let (min_w, min_h) = config::MIN_WINDOW;
     let finite = [x, y, w, h].iter().all(|v| v.is_finite());
@@ -226,8 +244,16 @@ pub fn parse_geometry(text: &str) -> Option<[f32; 4]> {
 /// 存下來的位置還能用嗎：標題列中段（左右各讓 40、高 30）要碰得到某個螢幕，視窗才拖得回來。
 /// 原版 `restoreGeometry` 會把視窗搬回現有的螢幕；不檢查的話，副螢幕拔掉後視窗會開在看不到的地方。
 /// `on_screen` 收「左、上、右、下」的螢幕座標。
-pub fn restored_position([x, y, w, _]: [f32; 4], on_screen: impl Fn([i32; 4]) -> bool) -> Option<[f32; 2]> {
-    let strip = [(x + 40.0) as i32, y as i32, (x + w - 40.0) as i32, (y + 30.0) as i32];
+pub fn restored_position(
+    [x, y, w, _]: [f32; 4],
+    on_screen: impl Fn([i32; 4]) -> bool,
+) -> Option<[f32; 2]> {
+    let strip = [
+        (x + 40.0) as i32,
+        y as i32,
+        (x + w - 40.0) as i32,
+        (y + 30.0) as i32,
+    ];
     on_screen(strip).then_some([x, y])
 }
 
@@ -249,10 +275,16 @@ mod tests {
         settings.set(KEY_THEME_MODE, "dark");
         settings.set(KEY_FONT_SIZE, 14);
         settings.set("other/unknown", "kept");
-        settings.set_list(KEY_OPEN_TABS, &[r"C:\a.md".to_owned(), r"D:\b c.md".to_owned()]);
+        settings.set_list(
+            KEY_OPEN_TABS,
+            &[r"C:\a.md".to_owned(), r"D:\b c.md".to_owned()],
+        );
         settings.save().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("[view]\nfontPointSize=14\nthemeMode=dark\n"), "{text}");
+        assert!(
+            text.contains("[view]\nfontPointSize=14\nthemeMode=dark\n"),
+            "{text}"
+        );
         let again = Settings::load(&path);
         assert_eq!(again, settings);
         assert_eq!(again.get_list(KEY_OPEN_TABS), [r"C:\a.md", r"D:\b c.md"]);
@@ -277,7 +309,11 @@ mod tests {
         settings.set(KEY_FIND_CASE, "true");
         settings.set(KEY_STATUS_VISIBLE, "0");
         let prefs = Prefs::read(&settings);
-        assert_eq!(prefs.theme_mode, ThemeMode::System, "不認得的模式回到跟隨系統");
+        assert_eq!(
+            prefs.theme_mode,
+            ThemeMode::System,
+            "不認得的模式回到跟隨系統"
+        );
         assert_eq!(prefs.font_pt, 30.0, "字級夾到 7–30");
         assert_eq!(prefs.line_height_percent, 188);
         assert_eq!(prefs.content_width, 900, "不是選項的寬度回預設");
@@ -296,7 +332,10 @@ mod tests {
 
     #[test]
     fn geometry_parsing() {
-        assert_eq!(parse_geometry("10,20,980,760"), Some([10.0, 20.0, 980.0, 760.0]));
+        assert_eq!(
+            parse_geometry("10,20,980,760"),
+            Some([10.0, 20.0, 980.0, 760.0])
+        );
         assert_eq!(parse_geometry("10,20,100,760"), None, "小於最小尺寸");
         assert_eq!(parse_geometry("garbage"), None);
         assert_eq!(format_geometry([10.4, 20.0, 980.0, 760.0]), "10,20,980,760");
@@ -306,11 +345,30 @@ mod tests {
     fn position_is_kept_only_when_title_bar_is_on_a_monitor() {
         // 一個 1920×1080 的螢幕
         let monitor = |[l, t, r, b]: [i32; 4]| l < 1920 && r > 0 && t < 1080 && b > 0;
-        assert_eq!(restored_position([100.0, 50.0, 980.0, 760.0], monitor), Some([100.0, 50.0]));
-        assert_eq!(restored_position([2500.0, 50.0, 980.0, 760.0], monitor), None, "拔掉的副螢幕");
-        assert_eq!(restored_position([1900.0, 50.0, 980.0, 760.0], monitor), None, "只剩左緣 20 點拖不到");
-        assert_eq!(restored_position([-900.0, 50.0, 980.0, 760.0], monitor), Some([-900.0, 50.0]), "右半邊還在");
-        assert_eq!(restored_position([100.0, -40.0, 980.0, 760.0], monitor), None, "標題列在螢幕上緣之外");
+        assert_eq!(
+            restored_position([100.0, 50.0, 980.0, 760.0], monitor),
+            Some([100.0, 50.0])
+        );
+        assert_eq!(
+            restored_position([2500.0, 50.0, 980.0, 760.0], monitor),
+            None,
+            "拔掉的副螢幕"
+        );
+        assert_eq!(
+            restored_position([1900.0, 50.0, 980.0, 760.0], monitor),
+            None,
+            "只剩左緣 20 點拖不到"
+        );
+        assert_eq!(
+            restored_position([-900.0, 50.0, 980.0, 760.0], monitor),
+            Some([-900.0, 50.0]),
+            "右半邊還在"
+        );
+        assert_eq!(
+            restored_position([100.0, -40.0, 980.0, 760.0], monitor),
+            None,
+            "標題列在螢幕上緣之外"
+        );
     }
 
     #[test]

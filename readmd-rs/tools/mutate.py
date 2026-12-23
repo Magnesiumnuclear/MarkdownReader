@@ -1,22 +1,30 @@
-"""突變驗證：一次弄壞一處，跑對應的測試，記下哪些測試失敗，再還原。
+"""突變驗證：一次弄壞一處，跑對應的測試，看有沒有測試抓到。
 
 用法：py -3.13 -X utf8 tools/mutate.py <crate 目錄> <報告檔> [只跑的編號 …]
-每個突變跑完都把檔案寫回原樣，最後比對雜湊確認都還原了。跑的時候 src/ 會暫時被改壞，
-這段期間不要建置或用 cargo。要改的字串必須在檔案裡剛好出現一次，程式改過就要跟著更新。
+在 target/mutants/ 的複本裡平行跑，不會動到 src/。第一次要各自建置相依套件，之後就快。
+要改的字串不管空白與換行，但必須在檔案裡剛好出現一次；程式改過就要跟著更新。
 """
-import hashlib
+import queue
 import re
+import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 CRATE = Path(sys.argv[1])
 REPORT = Path(sys.argv[2])
+ONLY = set(sys.argv[3:])
+WORKERS = 5
 
 WRAP = ["--lib", "wrap::"]
 COLS = ["--lib", "layout::tests::column_widths_match_qt"]
 UNIT = ["--lib", "layout::tests::"]
 QT = ["--test", "layout_qt"]
+TITLE = ["--lib", "title_bar::"]
+ICONS = ["--lib", "icons::"]
+SPACED = ["--lib", "spaced_paths::"]
 
 MUTATIONS = [
     ("W1 全形空白算字首", "src/wrap.rs", "let word_start = prev != Some('\\u{3000}') && matches!", "let word_start = matches!", WRAP,
@@ -29,8 +37,6 @@ MUTATIONS = [
      ["numbers_keep_their_punctuation"]),
     ("W5 數字後的斜線可斷", "src/wrap.rs", "(Class::Close, Class::Numeric) if before == '/' => prev_class != Class::Numeric,", "(Class::Close, Class::Numeric) if before == '/' => true,", WRAP,
      ["numbers_keep_their_punctuation"]),
-    ("W6 右引號後一律可斷", "src/wrap.rs", "(Class::QuoteClose, Class::Ideographic) => prev_class == Class::Space || prev.is_some_and(is_east_asian),", "(Class::QuoteClose, Class::Ideographic) => true,", WRAP,
-     ["closing_quote_before_ideographs_breaks_only_after_east_asian_text"]),
     ("W7 斷行不看前一個字", "src/wrap.rs", "if i > start && can_break(i.checked_sub(2).map(|j| chars[j]), chars[i - 1], chars[i]) {", "if i > start && can_break(None, chars[i - 1], chars[i]) {", WRAP,
      ["break_after_slash_and_after_a_hyphen_inside_a_word"]),
     ("W8 斷行點判斷一律可斷", "src/wrap.rs", "    can_break(prev, chars[i - 1], chars[i])\n}", "    let _ = (prev, can_break);\n    true\n}", QT,
@@ -49,12 +55,6 @@ MUTATIONS = [
      ["h6_size_and_margins_follow_its_point_size"]),
     ("H2 h6 的 em 用排版行高", "src/layout.rs", "f64::from(metrics.ascent.round() + metrics.descent.round())", "f64::from((metrics.ascent + metrics.descent).ceil())", QT,
      ["h6_size_and_margins_follow_its_point_size"]),
-    ("K1 方塊不上移", "src/layout.rs", "let box_y = y + (first_ascent - checkbox).max(0.0);", "let box_y = y + first_ascent - checkbox;", QT,
-     ["task_checkbox_is_an_inline_image_on_the_baseline"]),
-    ("K2 方塊不把字往下推", "src/layout.rs", "let shift = (object - first_ascent).max(0.0);", "let shift = 0.0f32.max(0.0 * object);", QT,
-     ["task_checkbox_is_an_inline_image_on_the_baseline"]),
-    ("K3 方塊高度不算進第一行", "src/layout.rs", "let line_top = if index == 0 { top.max(object) } else { top };", "let line_top = top;", QT,
-     ["task_checkbox_is_an_inline_image_on_the_baseline"]),
     ("K4 方塊後留 4px", "src/layout.rs", "style.leading = checkbox;", "style.leading = checkbox + 4.0;", QT,
      ["task_checkbox_is_an_inline_image_on_the_baseline"]),
     ("R1 行尾空白也算行高", "src/layout.rs", "let counted = if trailing < row.glyphs.len() { row.glyphs.len() - trailing } else { row.glyphs.len() };", "let counted = row.glyphs.len() + 0 * trailing;", QT,
@@ -146,64 +146,208 @@ MUTATIONS += [
      ["counters_increment_like_python_ints"]),
     ("V21 進位錯", "src/slug.rs", "            out[i] = b'0';", "            out[i] = b'9';", SLUG,
      ["counters_increment_like_python_ints"]),
-    ("V22 高亮不查快取", "src/layout.rs", "if let Some(hit) = self.highlights.0.lock().ok().and_then(|cache| cache.get(&(first_unit, dark)).cloned()) {", "if let Some(hit) = None::<Arc<Spans>> {", UNIT,
-     ["code_highlighting_is_computed_once_per_theme"]),
-    ("V23 快取不分主題", "src/layout.rs", "cache.get(&(first_unit, dark)).cloned()", "cache.get(&(first_unit, true)).cloned()", UNIT,
-     ["code_highlighting_is_computed_once_per_theme"]),
     ("V24 硬斷段的塊位置比錯", "src/layout.rs", "if last >= end && !present.contains(&id) {", "if last == usize::MAX && !present.contains(&id) {", QT,
      ["a_hard_broken_line_keeps_the_height_of_its_whole_word"]),
     ("V25 硬斷段每列重找", "src/layout.rs", ".is_some_and(|(chunk_end, _)| *chunk_end > start)", ".is_some_and(|(chunk_end, _)| *chunk_end > start + usize::MAX / 2)", QT,
      ["a_long_unbreakable_run_lays_out_in_linear_time"]),
-    ("V26 標題 id 含替代文字", "src/markdown.rs", 'id_text.replace_range(range.clone(), "");', "let _ = range;", MD,
-     ["heading_ids_skip_image_alt_text"]),
     ("V28 剝括號後不扣數量", "src/autolink.rs", "            counts[i] -= 1;", "            let _ = i;", ["--lib", "autolink::"],
      ["long_runs_of_closing_parens_trim_in_linear_time"]),
     ("V29 剝括號每次重數", "src/autolink.rs", "(last == ')' && counts[0] > counts[1])", "(last == ')' && url.matches(')').count() > url.matches('(').count())", ["--lib", "autolink::"],
      ["long_runs_of_closing_parens_trim_in_linear_time"]),
-    ("V27 標題中間的圖片不記位置", "src/markdown.rs", "            inline.current.push(&image.alt, style);\n            inline.alt_ranges.push(from..inline.current.text.len());", "            inline.current.push(&image.alt, style);\n            let _ = from;", MD,
+    ("W6 右引號後一律可斷", "src/wrap.rs", "prev_class == Class::Space || prev.is_some_and(is_east_asian)", "true || prev_class == Class::Space", WRAP,
+     ["closing_quote_before_ideographs_breaks_only_after_east_asian_text"]),
+    ("K1 方塊不在基線上", "src/layout.rs", "baseline - checkbox)", "baseline - checkbox - 2.0)", QT,
+     ["task_checkbox_is_an_inline_image_on_the_baseline"]),
+    ("K2 方塊高度不算進第一行", "src/layout.rs", "*first = lead;", "*first = 0.0 * lead;", QT,
+     ["task_checkbox_is_an_inline_image_on_the_baseline"]),
+    ("V22 高亮不查快取", "src/layout.rs", "if let Some(ready) = self.colors_ready(first_unit, dark) {", "if let Some(ready) = None::<Option<Arc<Spans>>> {", UNIT,
+     ["code_highlighting_is_computed_once_per_theme"]),
+    ("V23 快取不分主題", "src/layout.rs", ".get(&(first_unit, dark)).cloned()", ".get(&(first_unit, true)).cloned()", UNIT,
+     ["code_highlighting_is_computed_once_per_theme"]),
+    ("V26 標題 id 含替代文字", "src/markdown.rs", "self.push(OBJECT.encode_utf8(&mut [0; 4]), style);", "let alt = self.images[self.images.len() - 1].1.alt.clone(); self.push(&alt, style);", MD,
      ["heading_ids_skip_image_alt_text"]),
+
+    # 行內圖片
+    ("P1 圖片不依頂端排", "src/layout.rs", "placed.sort_by(|(a, _), (b, _)| a.min.y.total_cmp(&b.min.y));", "placed.sort_by(|_, _| std::cmp::Ordering::Equal);", QT,
+     ["items_are_ordered_by_their_top"]),
+    ("P2 圖片行不少算 1px", "src/layout.rs", "objects - 1.0", "objects", QT,
+     ["inline_images_sit_on_the_baseline_like_qt"]),
+    ("P3 段首縮排的空樣式段拿掉", "src/wrap.rs", "let indent = from == to && range.contains(&from);", "let indent = false;", QT,
+     ["inline_images_sit_on_the_baseline_like_qt"]),
+    ("P4 圖片後面不能斷", "src/wrap.rs", "if before == OBJECT { return !is_space(after); }", "if before == OBJECT { return false; }", WRAP,
+     ["images_break_on_both_sides"]),
+    ("P5 單張圖片不排除有連結的", "src/markdown.rs", "[(_, image)] if image.link.is_none()", "[(_, _)]", MD,
+     ["a_lone_image_has_nothing_around_it"]),
+    ("P6 絕對路徑的圖片照樣開", "src/layout.rs", "(false, true) => return None,", "(false, true) => path,", ["--lib", "image_paths"],
+     ["image_paths"]),
+    ("P7 含空白的路徑沒處理", "src/markdown.rs", "let body = &*crate::spaced_paths::quote(body, options());", "", MD,
+     ["paths_with_spaces_work_without_angle_brackets"]),
+    ("P8 標題算進路徑", "src/spaced_paths.rs", "path = &rest[..at];", "let _ = &rest[..at];", SPACED,
+     ["spaced_destinations_get_angle_brackets"]),
+    ("P9 註腳引用也當連結", "src/spaced_paths.rs", "(bytes[at + 1] != b'^').then_some(at)", "Some(at)", SPACED,
+     ["everything_else_is_left_alone"]),
+    ("P10 不管反斜線跳脫", "src/spaced_paths.rs", "b'[' if !escaped(at) =>", "b'[' =>", SPACED,
+     ["everything_else_is_left_alone"]),
+    ("P11 程式碼裡的也改", "src/spaced_paths.rs", "| Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Some(range),", "| Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Some(range.start..range.start),", SPACED,
+     ["everything_else_is_left_alone"]),
+    ("P12 路徑不限長度", "src/spaced_paths.rs", "const MAX_DESTINATION: usize = 1024;", "const MAX_DESTINATION: usize = usize::MAX;", SPACED,
+     ["many_unclosed_brackets_stay_fast"]),
+    ("P13 替代文字不限長度", "src/spaced_paths.rs", "const MAX_LABEL: usize = 2048;", "const MAX_LABEL: usize = usize::MAX;", SPACED,
+     ["many_unclosed_brackets_stay_fast"]),
+
+    # 行尾往右凸出的字
+    ("F1 不算凸出的部分", "src/wrap.rs", "end + overhang(at, width - end) > width", "end + 0.0 * overhang(at, width - end) > width", QT,
+     ["italics_wrap_like_qt"]),
+    ("F2 字詞中間的字也算", "src/wrap.rs", "&& ends_here() &&", "&& (true || ends_here()) &&", WRAP,
+     ["the_overhang_of_the_last_glyph_has_to_fit"]),
+    ("F3 硬斷時不看每個字", "src/wrap.rs", "candidate.or_else(first)", "candidate.or_else(|| first().filter(|_| false))", WRAP,
+     ["the_overhang_of_the_last_glyph_has_to_fit"]),
+    ("F4 表格欄寬不算凸出", "src/wrap.rs", ".map_or(0.0, |last| self.overhang(job, last))", ".map_or(0.0, |last| 0.0 * self.overhang(job, last))", QT,
+     ["italics_wrap_like_qt"]),
+    ("F5 斜體不傾斜", "src/fonts.rs", "if italic { face.slant } else { 0.0 }", "if italic { 0.0 * face.slant } else { 0.0 }", ["--lib", "fonts::"],
+     ["overhang_matches_qt"]),
+    ("F6 深色註解不斜", "src/highlight.rs", "item.style.font_style = Some(FontStyle::ITALIC);", "item.style.font_style = None;", ["--lib", "highlight::"],
+     ["comments_are_italic_in_both_themes"]),
+    ("F7 凸出上限太小", "src/wrap.rs", "const MAX_OVERHANG: f32 = 0.4;", "const MAX_OVERHANG: f32 = 0.05;", QT,
+     ["italics_wrap_like_qt"]),
+    ("F9 不看字型宣告的凸出量", "src/wrap.rs", "if crate::fonts::declared_overhang(&font.family) * font.size > room", "if room > f32::MIN", QT,
+     ["italics_wrap_like_qt"]),
+    ("F10 宣告的凸出量讀錯字型", "src/fonts.rs", "FontFamily::Name(_) => (2, BOLD_CHAIN),", "FontFamily::Name(_) => (2, PROPORTIONAL_CHAIN),", ["--lib", "fonts::"],
+     ["declared_overhang_matches_qt"]),
+    ("F8 曲線用控制點", "src/fonts.rs", "self.visit(row[0].0, row[0].1);", "self.visit(points[0].0, points[0].1);", ["--lib", "fonts::"],
+     ["curves_reach_their_real_edge_not_the_control_point"]),
+
+    # 背景上色
+    ("G1 多折一行沒回報", "src/layout.rs", "moved |= galley.rows.len() != text.galley.rows.len();", "moved |= false;", QT,
+     ["coloring_reports_when_a_comment_wraps_differently"]),
+    ("G2 沒記住還沒上色的區塊", "src/layout.rs", "self.uncolored.push(self.next - 1);", "", QT,
+     ["coloring_later_does_not_move_anything"]),
+    ("G3 跨行的顏色只用一次", "src/layout.rs", "if range.end > end {", "if range.end > end + usize::MAX / 2 {", UNIT,
+     ["code_lines_take_their_part_of_the_colors"]),
+    ("G4 算好不通知", "src/layout.rs", "done();", "let _ = &done;", QT,
+     ["coloring_later_does_not_move_anything"]),
+    ("G5 不認得的語言沒記下來", "src/layout.rs", "cache.insert((first_unit, dark), spans.clone());", "if spans.is_some() { cache.insert((first_unit, dark), spans.clone()); }", UNIT,
+     ["code_highlighting_is_computed_once_per_theme"]),
+    ("G6 還沒算好就當完成", "src/layout.rs", "self.uncolored.push(at);", "", QT,
+     ["coloring_later_does_not_move_anything"]),
+
+    # 標題列
+    ("B1 雙擊不看距離", "src/title_bar.rs", "&& at.distance(pos) <= DOUBLE_CLICK_DISTANCE", "", TITLE,
+     ["title_bar_reports_clicks_double_clicks_and_drags"]),
+    ("B2 雙擊不看時間", "src/title_bar.rs", "now - time <= win32::double_click_time().as_secs_f64()", "now >= time", TITLE,
+     ["title_bar_reports_clicks_double_clicks_and_drags"]),
+    ("B3 第三下又切換", "src/title_bar.rs", "(!again).then_some((now, pos))", "Some((now, pos))", TITLE,
+     ["title_bar_reports_clicks_double_clicks_and_drags"]),
+    ("B4 按鈕不接拖曳", "src/title_bar.rs", "Sense::click_and_drag()", "Sense::click()", TITLE,
+     ["title_bar_reports_clicks_double_clicks_and_drags"]),
+    ("B5 角落不放寬", "src/title_bar.rs", "(distance <= RESIZE_MARGIN * 2.0 && other_axis <= RESIZE_MARGIN)", "(distance <= RESIZE_MARGIN && other_axis <= RESIZE_MARGIN)", TITLE,
+     ["edges_and_corners"]),
+    ("B6 捲軸旁不變窄", "src/title_bar.rs", "window.right() - RESIZE_MARGIN_OVER_SCROLLBAR", "window.right() - m", TITLE,
+     ["scrollbar_keeps_most_of_its_width"]),
+    ("B7 對角游標相反", "src/title_bar.rs", "Grip::NorthEast | Grip::SouthWest => CursorIcon::ResizeNeSw,", "Grip::NorthEast | Grip::SouthWest => CursorIcon::ResizeNwSe,", TITLE,
+     ["cursor_matches_direction"]),
+    ("B8 圓弧往反方向", "src/icons.rs", "if large == sweep { -1.0 } else { 1.0 }", "if large != sweep { -1.0 } else { 1.0 }", ICONS,
+     ["arcs_turn_the_right_way"]),
+    ("B9 圖示畫出格子", "src/icons.rs", "open(&[(4.0, 4.0), (12.0, 12.0)], 1.3)", "open(&[(4.0, 4.0), (17.0, 12.0)], 1.3)", ICONS,
+     ["icons_stay_inside_their_box"]),
+    ("B10 圖示不對齊像素", "src/icons.rs", "(rect.min.to_vec2() * pixels_per_point).round() / pixels_per_point", "(rect.min.to_vec2() * pixels_per_point) / pixels_per_point", ICONS,
+     ["snapping_aligns_to_device_pixels"]),
 ]
 
 
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def find(text, old):
+    """`old` 出現的位置。不管空白和換行，右括號前多一個逗號也算（rustfmt 會這樣改）。"""
+    parts = []
+    for char in "".join(old.split()):
+        if char in ")]}":
+            parts.append(r",?\s*")
+        parts.append(re.escape(char) + r"\s*")
+    parts[-1] = parts[-1].removesuffix(r"\s*")
+    return list(re.finditer("".join(parts), text))
 
 
-files = sorted({m[1] for m in MUTATIONS})
-before = {f: digest(CRATE / f) for f in files}
-lines = []
-ok_all = True
-ONLY = set(sys.argv[3:])
-for name, rel, old, new, args, expected in MUTATIONS:
-    if ONLY and name.split()[0] not in ONLY:
-        continue
-    path = CRATE / rel
-    original = path.read_bytes()
-    text = original.decode("utf-8")
-    if "\r\n" in text:
-        old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
-    count = text.count(old)
-    if count != 1:
-        lines.append(f"{name}: 找不到要改的地方（{count} 處）")
-        ok_all = False
-        continue
+def cargo_test(crate, args):
+    run = subprocess.run(
+        ["cargo", "test", *args], cwd=crate, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=1200, creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0),
+    )
+    return run.returncode, run.stdout + run.stderr
+
+
+def copy_crate(number):
+    """第 `number` 個複本：原始碼照抄，建置資料夾留著（下次就快）。"""
+    copy = CRATE / "target" / "mutants" / str(number)
+    copy.mkdir(parents=True, exist_ok=True)
+    for name in ("src", "tests"):
+        shutil.rmtree(copy / name, ignore_errors=True)
+        shutil.copytree(CRATE / name, copy / name)
+    for name in ("Cargo.toml", "Cargo.lock"):
+        shutil.copy(CRATE / name, copy / name)
+    # 自成一個 workspace，不往上找
+    with open(copy / "Cargo.toml", "a", encoding="utf-8") as manifest:
+        manifest.write("\n[workspace]\n")
+    return copy
+
+
+def run_one(crate, mutation):
+    name, rel, old, new, args, expected = mutation
+    path = crate / rel
+    text = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    found = find(text, old)
+    if len(found) != 1:
+        return False, f"{name}: 找不到要改的地方（{len(found)} 處）"
+    start, end = found[0].span()
     try:
-        path.write_bytes(text.replace(old, new).encode("utf-8"))
-        run = subprocess.run(["cargo", "test", *args], cwd=CRATE, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1200)
-        out = run.stdout + run.stderr
+        path.write_bytes((text[:start] + new + text[end:]).encode("utf-8"))
+        code, out = cargo_test(crate, args)
+        if "LNK1104" in out or "exit code: 1104" in out:  # 執行檔剛好被別的程式（例如防毒）占住
+            time.sleep(3)
+            code, out = cargo_test(crate, args)
     finally:
-        path.write_bytes(original)
+        path.write_bytes(text.encode("utf-8"))
     failed = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED", out, re.M)))
-    compile_error = "error[E" in out or "could not compile" in out
     short = [f.rsplit("::", 1)[-1] for f in failed]
-    caught = [e for e in expected if e in short]
-    status = "抓到" if caught and not compile_error else ("編譯失敗" if compile_error else "沒抓到")
-    if status != "抓到":
-        ok_all = False
-    lines.append(f"{name}: {status}；失敗的測試 {short}")
-    print(lines[-1], flush=True)
-after = {f: digest(CRATE / f) for f in files}
-lines.append("檔案已還原" if after == before else f"檔案沒有還原：{[f for f in files if after[f] != before[f]]}")
-lines.append("全部抓到" if ok_all else "有突變沒抓到")
-REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
-print(lines[-2], lines[-1], sep="\n")
+    if "error[E" in out or "could not compile" in out:
+        return False, f"{name}: 編譯失敗\n" + "\n".join(re.findall(r"^error.*$", out, re.M)[:3])
+    caught = code != 0 and any(e in f for e in expected for f in short)
+    return caught, f"{name}: {'抓到' if caught else '沒抓到'}；失敗的測試 {short}"
+
+
+def worker(number, jobs, results):
+    crate = copy_crate(number)
+    code, out = cargo_test(crate, ["--lib", "--test", "layout_qt"])
+    if code != 0:
+        results.append((-1, False, f"沒有突變時測試就沒過（第 {number} 個複本）：\n{out[-1500:]}"))
+        return
+    while True:
+        try:
+            index, mutation = jobs.get_nowait()
+        except queue.Empty:
+            return
+        ok, line = run_one(crate, mutation)
+        results.append((index, ok, line))
+        print(line, flush=True)
+
+
+def main():
+    chosen = [m for m in MUTATIONS if not ONLY or m[0].split()[0] in ONLY]
+    jobs = queue.Queue()
+    for job in enumerate(chosen):
+        jobs.put(job)
+    results = []
+    threads = [threading.Thread(target=worker, args=(n, jobs, results)) for n in range(min(WORKERS, len(chosen)))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    results.sort(key=lambda r: r[0])
+    lines = [line for _, _, line in results]
+    ok = len(results) == len(chosen) and all(ok for _, ok, _ in results)
+    lines.append(f"全部抓到（{len(chosen)} 個）" if ok else f"有突變沒抓到，或沒跑完（{len(results)}/{len(chosen)}）")
+    REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(lines[-1])
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

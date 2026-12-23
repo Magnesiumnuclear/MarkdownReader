@@ -2,32 +2,79 @@
 //! 等寬 Cascadia Code → Cascadia Mono → Consolas，缺字（中文）時和原版一樣落到新細明體。
 //! 符號（↩、✕、↑ 這類）落到 Segoe UI Symbol，最後才是 egui 內建字型。字型檔用記憶體對映，不整個讀進來。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use eframe::egui::epaint::text::Blob;
 use eframe::egui::{FontData, FontDefinitions, FontFamily};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, MetadataProvider};
 
 use crate::layout::BOLD;
 
 /// 一個字型：照順序找第一個存在的檔案；TTC 檔要指定是裡面第幾個字型。
+#[derive(PartialEq)]
 struct Face {
     files: &'static [&'static str],
     index: u32,
+    /// 斜體時每往上一個單位往右移多少。
+    slant: f32,
 }
 
-const UI: Face = Face { files: &["segoeui.ttf"], index: 0 };
-const CJK: Face = Face { files: &["msjh.ttc"], index: 0 };
-const UI_BOLD: Face = Face { files: &["segoeuib.ttf"], index: 0 };
-const CJK_BOLD: Face = Face { files: &["msjhbd.ttc"], index: 0 };
-const MONO: Face = Face { files: &["CascadiaCode.ttf", "CascadiaMono.ttf", "consola.ttf"], index: 0 };
+/// Windows 替沒有斜體檔的字型模擬斜體時傾斜的量（拿原版的字形寬度算出來的，每個字都一樣）。
+const SIMULATED: f32 = 0.3397;
+/// 等寬字型有自己的斜體，字形不同、傾得也少；這裡只有正體的檔案，用原版實測的凸出量換算，小寫字母會多算一點（15px 時不到 1px）。
+const MONO_ITALIC: f32 = 0.11;
+
+const UI: Face = Face {
+    files: &["segoeui.ttf"],
+    index: 0,
+    slant: SIMULATED,
+};
+const CJK: Face = Face {
+    files: &["msjh.ttc"],
+    index: 0,
+    slant: SIMULATED,
+};
+const UI_BOLD: Face = Face {
+    files: &["segoeuib.ttf"],
+    index: 0,
+    slant: SIMULATED,
+};
+const CJK_BOLD: Face = Face {
+    files: &["msjhbd.ttc"],
+    index: 0,
+    slant: SIMULATED,
+};
+const MONO: Face = Face {
+    files: &["CascadiaCode.ttf", "CascadiaMono.ttf", "consola.ttf"],
+    index: 0,
+    slant: MONO_ITALIC,
+};
 /// 原版的等寬字型沒有中文字，Qt 會落到新細明體（mingliu.ttc 裡的第 2 個字型 PMingLiU）。
-const MONO_CJK: Face = Face { files: &["mingliu.ttc"], index: 1 };
-const SYMBOL: Face = Face { files: &["seguisym.ttf"], index: 0 };
+const MONO_CJK: Face = Face {
+    files: &["mingliu.ttc"],
+    index: 1,
+    slant: SIMULATED,
+};
+const SYMBOL: Face = Face {
+    files: &["seguisym.ttf"],
+    index: 0,
+    slant: SIMULATED,
+};
 const ALL: [&Face; 7] = [&UI, &CJK, &UI_BOLD, &CJK_BOLD, &MONO, &MONO_CJK, &SYMBOL];
 
+/// 每個字型家族依序找字的字型（後面還有 egui 內建的）。
+const PROPORTIONAL_CHAIN: &[&Face] = &[&CJK, &UI, &SYMBOL];
+const BOLD_CHAIN: &[&Face] = &[&CJK_BOLD, &UI_BOLD, &CJK, &UI, &SYMBOL];
+const MONOSPACE_CHAIN: &[&Face] = &[&MONO, &MONO_CJK, &CJK, &SYMBOL];
+
 fn fonts_dir() -> PathBuf {
-    let windows = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let windows =
+        std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     windows.join("Fonts")
 }
 
@@ -39,36 +86,191 @@ fn load(dir: &Path, face: &Face) -> Option<(String, Blob)> {
     })
 }
 
+/// 找得到的字型檔（記憶體對映）。
+static LOADED: LazyLock<Vec<(&Face, String, Blob)>> = LazyLock::new(|| {
+    let dir = fonts_dir();
+    ALL.iter()
+        .filter_map(|&face| {
+            let (name, blob) = load(&dir, face)?;
+            Some((face, name, blob))
+        })
+        .collect()
+});
+
+fn loaded(face: &Face) -> Option<&'static (&'static Face, String, Blob)> {
+    LOADED.iter().find(|(known, ..)| *known == face)
+}
+
 pub fn definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
-    let fallbacks_prop = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let fallbacks_mono = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
-    let dir = fonts_dir();
-
-    let mut add = |face: &Face| -> Option<String> {
-        let (name, blob) = load(&dir, face)?;
-        defs.font_data.insert(name.clone(), Arc::new(FontData::from_blob(blob, face.index)));
-        Some(name)
+    for (face, name, blob) in LOADED.iter() {
+        defs.font_data.insert(
+            name.clone(),
+            Arc::new(FontData::from_blob(Arc::clone(blob), face.index)),
+        );
+    }
+    let mut chain = |family: FontFamily, faces: &[&Face], built_in: &FontFamily| {
+        let ours = faces
+            .iter()
+            .filter_map(|face| Some(loaded(face)?.1.clone()));
+        let rest = defs.families.get(built_in).cloned().unwrap_or_default();
+        defs.families.insert(family, ours.chain(rest).collect());
     };
-    let ui = add(&UI);
-    let cjk = add(&CJK);
-    let ui_bold = add(&UI_BOLD);
-    let cjk_bold = add(&CJK_BOLD);
-    let mono = add(&MONO);
-    let mono_cjk = add(&MONO_CJK);
-    let symbol = add(&SYMBOL);
-
-    let chain = |first: &[Option<String>], rest: &[String]| -> Vec<String> {
-        first.iter().flatten().cloned().chain(rest.iter().cloned()).collect()
-    };
-    let prop = chain(&[cjk.clone(), ui.clone(), symbol.clone()], &fallbacks_prop);
-    let bold = chain(&[cjk_bold, ui_bold, cjk.clone(), ui, symbol.clone()], &fallbacks_prop);
-    let monospace = chain(&[mono, mono_cjk, cjk, symbol], &fallbacks_mono);
-    defs.families.insert(FontFamily::Proportional, prop);
-    defs.families.insert(FontFamily::Name(BOLD.into()), bold);
-    defs.families.insert(FontFamily::Monospace, monospace);
+    chain(
+        FontFamily::Name(BOLD.into()),
+        BOLD_CHAIN,
+        &FontFamily::Proportional,
+    );
+    chain(
+        FontFamily::Proportional,
+        PROPORTIONAL_CHAIN,
+        &FontFamily::Proportional,
+    );
+    chain(
+        FontFamily::Monospace,
+        MONOSPACE_CHAIN,
+        &FontFamily::Monospace,
+    );
     defs
 }
+
+// ---------------------------------------------------------------- 字形往右凸出的量
+
+/// 一個字的筆畫超出自己的寬度、往右凸出多少（以 em 為單位；沒有凸出是 0）。
+/// 原版（Qt）判斷一行放不放得下時會算進行尾那個字凸出的部分，斜體特別明顯。
+pub fn overhang(family: &FontFamily, c: char, italic: bool) -> f32 {
+    /// 鍵是（字型家族, 字, 斜體）。
+    type Known = HashMap<(usize, char, bool), f32>;
+    /// 讀外框要幾微秒，同樣的字算一次就好。
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    let (number, chain) = chain_of(family);
+    let key = (number, c, italic);
+    if let Some(&known) = KNOWN.lock().ok().as_ref().and_then(|known| known.get(&key)) {
+        return known;
+    }
+    let value = chain
+        .iter()
+        .find_map(|face| {
+            let (_, _, blob) = loaded(face)?;
+            glyph_overhang(
+                (**blob).as_ref(),
+                face.index,
+                c,
+                if italic { face.slant } else { 0.0 },
+            )
+        })
+        .unwrap_or(0.0);
+    if let Ok(mut known) = KNOWN.lock() {
+        known.insert(key, value);
+    }
+    value
+}
+
+/// 家族裡第一個字型宣告的最大凸出量（`hhea` 表，以 em 為單位）。原版（Qt）只有離行寬不到這麼多時才看字凸出多少，
+/// 而宣告的值不一定蓋得住每個字（模擬的斜體就沒算在內）。
+pub fn declared_overhang(family: &FontFamily) -> f32 {
+    static KNOWN: [OnceLock<f32>; 3] = [const { OnceLock::new() }; 3];
+    let (number, chain) = chain_of(family);
+    *KNOWN[number].get_or_init(|| {
+        let first = chain.iter().find_map(|face| {
+            let (_, _, blob) = loaded(face)?;
+            let font = FontRef::from_index((**blob).as_ref(), face.index).ok()?;
+            let em = f32::from(font.head().ok()?.units_per_em()).max(1.0);
+            Some(-f32::from(font.hhea().ok()?.min_right_side_bearing().to_i16()) / em)
+        });
+        first.unwrap_or(0.0).max(0.0)
+    })
+}
+
+/// 這個家族的編號和依序找字的字型。
+fn chain_of(family: &FontFamily) -> (usize, &'static [&'static Face]) {
+    match family {
+        FontFamily::Proportional => (0, PROPORTIONAL_CHAIN),
+        FontFamily::Monospace => (1, MONOSPACE_CHAIN),
+        FontFamily::Name(_) => (2, BOLD_CHAIN),
+    }
+}
+
+/// 字型裡沒有這個字就回 `None`。
+fn glyph_overhang(data: &[u8], index: u32, c: char, slant: f32) -> Option<f32> {
+    let font = FontRef::from_index(data, index).ok()?;
+    let glyph = font.charmap().map(c).filter(|glyph| glyph.to_u32() != 0)?;
+    let (size, location) = (Size::unscaled(), LocationRef::default());
+    let em = f32::from(font.metrics(size, location).units_per_em).max(1.0);
+    let advance = font.glyph_metrics(size, location).advance_width(glyph)?;
+    let mut corner = TopRight {
+        at: (0.0, 0.0),
+        x: f32::MIN,
+        y: f32::MIN,
+    };
+    font.outline_glyphs()
+        .get(glyph)?
+        .draw(DrawSettings::unhinted(size, location), &mut corner)
+        .ok()?;
+    Some(((corner.x + slant * corner.y - advance) / em).max(0.0))
+}
+
+/// 沿著外框走，記下外框的右緣和頂端。Windows 量模擬斜體的字時傾斜的是這個方框，不是筆畫本身。
+/// 曲線取幾個點就夠準。
+struct TopRight {
+    at: (f32, f32),
+    x: f32,
+    y: f32,
+}
+
+impl TopRight {
+    fn visit(&mut self, x: f32, y: f32) {
+        self.x = self.x.max(x);
+        self.y = self.y.max(y);
+    }
+
+    /// 貝茲曲線：`points` 是控制點和終點。
+    fn curve<const N: usize>(&mut self, points: [(f32, f32); N]) {
+        const STEPS: u8 = 8;
+        let from = self.at;
+        for step in 1..=STEPS {
+            let t = f32::from(step) / f32::from(STEPS);
+            // 反覆在相鄰兩點之間內插，直到剩一點
+            let mut row: Vec<(f32, f32)> = std::iter::once(from).chain(points).collect();
+            while row.len() > 1 {
+                row = row
+                    .windows(2)
+                    .map(|p| {
+                        (
+                            p[0].0 + (p[1].0 - p[0].0) * t,
+                            p[0].1 + (p[1].1 - p[0].1) * t,
+                        )
+                    })
+                    .collect();
+            }
+            self.visit(row[0].0, row[0].1);
+        }
+        self.at = points[N - 1];
+    }
+}
+
+impl OutlinePen for TopRight {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.at = (x, y);
+        self.visit(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.move_to(x, y);
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.curve([(cx, cy), (x, y)]);
+    }
+
+    fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+        self.curve([(ax, ay), (bx, by), (x, y)]);
+    }
+
+    fn close(&mut self) {}
+}
+
+// ---------------------------------------------------------------- 垂直度量
 
 /// 字型的垂直度量，以 em 為單位（descent 取正值）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,8 +289,14 @@ impl VerticalMetrics {
 /// 讀字型檔的垂直度量。規則和 egui（以及原版的 Qt）相同：OS/2 設了 USE_TYPO_METRICS 就用
 /// typo 值，否則用 hhea。`index` 是 TTC 檔裡第幾個字型，單一字型檔給 0。
 pub fn vertical_metrics(data: &[u8], index: u32) -> Option<VerticalMetrics> {
-    let u16_at = |at: usize| data.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
-    let u32_at = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let u16_at = |at: usize| {
+        data.get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    let u32_at = |at: usize| {
+        data.get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
     let i16_at = |at: usize| u16_at(at).map(u16::cast_signed);
     let start = if data.get(..4) == Some(b"ttcf") {
         if index >= u32_at(8)? {
@@ -102,7 +310,11 @@ pub fn vertical_metrics(data: &[u8], index: u32) -> Option<VerticalMetrics> {
     let table = |tag: &[u8; 4]| -> Option<usize> {
         (0..count).find_map(|i| {
             let record = start + 12 + 16 * i;
-            if data.get(record..record + 4)? == tag { u32_at(record + 8).map(|at| at as usize) } else { None }
+            if data.get(record..record + 4)? == tag {
+                u32_at(record + 8).map(|at| at as usize)
+            } else {
+                None
+            }
         })
     };
     let units_per_em = f32::from(u16_at(table(b"head")? + 18)?);
@@ -110,7 +322,8 @@ pub fn vertical_metrics(data: &[u8], index: u32) -> Option<VerticalMetrics> {
         return None;
     }
     let hhea = table(b"hhea")?;
-    let (mut ascent, mut descent, mut gap) = (i16_at(hhea + 4)?, i16_at(hhea + 6)?, i16_at(hhea + 8)?);
+    let (mut ascent, mut descent, mut gap) =
+        (i16_at(hhea + 4)?, i16_at(hhea + 6)?, i16_at(hhea + 8)?);
     if let Some(os2) = table(b"OS/2") {
         const USE_TYPO_METRICS: u16 = 1 << 7;
         if u16_at(os2 + 62).is_some_and(|selection| selection & USE_TYPO_METRICS != 0) {
@@ -126,12 +339,9 @@ pub fn vertical_metrics(data: &[u8], index: u32) -> Option<VerticalMetrics> {
 
 /// 上面那些字型的度量。
 static METRICS: LazyLock<Vec<VerticalMetrics>> = LazyLock::new(|| {
-    let dir = fonts_dir();
-    ALL.iter()
-        .filter_map(|face| {
-            let (_, blob) = load(&dir, face)?;
-            vertical_metrics((*blob).as_ref(), face.index)
-        })
+    LOADED
+        .iter()
+        .filter_map(|(face, _, blob)| vertical_metrics((**blob).as_ref(), face.index))
         .collect()
 });
 
@@ -157,7 +367,13 @@ mod tests {
     use super::*;
 
     /// 只有 head、hhea、OS/2 三張表的最小字型檔；`ttc` 時包成只有一個字型的 TTC。
-    fn font(units_per_em: u16, hhea: [i16; 3], typo: [i16; 3], use_typo: bool, ttc: bool) -> Vec<u8> {
+    fn font(
+        units_per_em: u16,
+        hhea: [i16; 3],
+        typo: [i16; 3],
+        use_typo: bool,
+        ttc: bool,
+    ) -> Vec<u8> {
         fn put16(data: &mut [u8], at: usize, v: u16) {
             data[at..at + 2].copy_from_slice(&v.to_be_bytes());
         }
@@ -166,7 +382,11 @@ mod tests {
         }
         let base = if ttc { 16 } else { 0 };
         let directory = 12 + 3 * 16;
-        let (head_at, hhea_at, os2_at) = (base + directory, base + directory + 54, base + directory + 54 + 36);
+        let (head_at, hhea_at, os2_at) = (
+            base + directory,
+            base + directory + 54,
+            base + directory + 54 + 36,
+        );
         let mut data = vec![0u8; os2_at + 78];
         if ttc {
             data[..4].copy_from_slice(b"ttcf");
@@ -174,7 +394,10 @@ mod tests {
             put32(&mut data, 12, base);
         }
         put16(&mut data, base + 4, 3);
-        for (i, (tag, at)) in [(b"head", head_at), (b"hhea", hhea_at), (b"OS/2", os2_at)].into_iter().enumerate() {
+        for (i, (tag, at)) in [(b"head", head_at), (b"hhea", hhea_at), (b"OS/2", os2_at)]
+            .into_iter()
+            .enumerate()
+        {
             let record = base + 12 + 16 * i;
             data[record..record + 4].copy_from_slice(tag);
             put32(&mut data, record + 8, at);
@@ -193,13 +416,27 @@ mod tests {
     #[test]
     fn hhea_metrics_are_used_by_default() {
         let data = font(1000, [800, -200, 200], [700, -300, 0], false, false);
-        assert_eq!(vertical_metrics(&data, 0), Some(VerticalMetrics { ascent: 0.8, descent: 0.2, gap: 0.2 }));
+        assert_eq!(
+            vertical_metrics(&data, 0),
+            Some(VerticalMetrics {
+                ascent: 0.8,
+                descent: 0.2,
+                gap: 0.2
+            })
+        );
     }
 
     #[test]
     fn typo_metrics_win_when_the_font_asks_for_them() {
         let data = font(1000, [800, -200, 200], [700, -300, 0], true, false);
-        assert_eq!(vertical_metrics(&data, 0), Some(VerticalMetrics { ascent: 0.7, descent: 0.3, gap: 0.0 }));
+        assert_eq!(
+            vertical_metrics(&data, 0),
+            Some(VerticalMetrics {
+                ascent: 0.7,
+                descent: 0.3,
+                gap: 0.0
+            })
+        );
     }
 
     #[test]
@@ -217,9 +454,92 @@ mod tests {
     }
 
     #[test]
+    fn declared_overhang_matches_qt() {
+        // 原版的 QFontMetricsF.minRightBearing，字級 1000px
+        for (family, qt) in [
+            (FontFamily::Proportional, 0.9277),
+            (FontFamily::Name(BOLD.into()), 0.0786),
+            (FontFamily::Monospace, 1.6211),
+        ] {
+            let ours = declared_overhang(&family);
+            assert!((ours - qt).abs() < 0.0001, "{family:?}：{ours}，原版 {qt}");
+        }
+    }
+
+    #[test]
+    fn overhang_matches_qt() {
+        // 原版的 QFontMetricsF.rightBearing，字級 32px（負的才算凸出）
+        let near = |family: &FontFamily, italic, expected: &[(char, f32)]| {
+            for &(c, qt) in expected {
+                let ours = overhang(family, c, italic) * 32.0;
+                assert!(
+                    (ours - qt).abs() < 0.15,
+                    "{c} 斜體 {italic}：{ours}，原版 {qt}"
+                );
+            }
+        };
+        let upright = [
+            ('斜', 0.0),
+            ('。', 0.0),
+            ('f', 0.55),
+            ('T', 0.0),
+            ('a', 0.0),
+            ('/', 0.25),
+        ];
+        near(&FontFamily::Proportional, false, &upright);
+        let italic = [
+            ('斜', 7.03),
+            ('體', 6.86),
+            ('。', 0.0),
+            ('f', 9.36),
+            ('T', 7.58),
+            ('a', 3.56),
+            ('/', 8.47),
+            ('」', 0.0),
+        ];
+        near(&FontFamily::Proportional, true, &italic);
+        let code = [('斜', 7.47), ('體', 7.38), ('。', 0.0)];
+        near(&FontFamily::Monospace, true, &code);
+        near(
+            &FontFamily::Monospace,
+            false,
+            &[('斜', 0.0), ('f', 0.0), ('/', 0.0)],
+        );
+        // 等寬的英數是近似值（真正的斜體字形不一樣）
+        for (c, qt) in [('f', 1.48), ('T', 1.19), ('/', 1.88)] {
+            let ours = overhang(&FontFamily::Monospace, c, true) * 32.0;
+            assert!((ours - qt).abs() < 0.6, "{c}：{ours}，原版 {qt}");
+        }
+    }
+
+    #[test]
+    fn curves_reach_their_real_edge_not_the_control_point() {
+        let mut corner = TopRight {
+            at: (0.0, 0.0),
+            x: f32::MIN,
+            y: f32::MIN,
+        };
+        corner.quad_to(10.0, 5.0, 0.0, 10.0);
+        assert!(
+            (corner.x - 5.0).abs() < 1e-4 && (corner.y - 10.0).abs() < 1e-4,
+            "{} {}",
+            corner.x,
+            corner.y
+        );
+    }
+
+    #[test]
     fn the_closest_known_face_is_found() {
-        let mono = VerticalMetrics { ascent: 0.928, descent: 0.234, gap: 0.0 };
-        let ming = VerticalMetrics { ascent: 0.801, descent: 0.199, gap: 0.199 };
+        let mono = VerticalMetrics {
+            ascent: 0.928,
+            descent: 0.234,
+            gap: 0.0,
+        };
+        let ming = VerticalMetrics {
+            ascent: 0.801,
+            descent: 0.199,
+            gap: 0.199,
+        };
         let table = [mono, ming];
         assert_eq!(closest(&table, 0.80, 1.20), Some(ming));
         assert_eq!(closest(&table, 0.93, 1.16), Some(mono));

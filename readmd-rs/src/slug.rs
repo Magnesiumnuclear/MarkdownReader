@@ -9,7 +9,10 @@ use crate::pytext::{is_py_space, is_py_word, py_strip};
 
 /// `re.sub(r'[^\w\s-]', '', text).strip().lower()`，再把連續的 `-` 與空白換成一個 `-`。
 pub fn slugify(text: &str) -> String {
-    let kept: String = text.chars().filter(|&c| is_py_word(c) || is_py_space(c) || c == '-').collect();
+    let kept: String = text
+        .chars()
+        .filter(|&c| is_py_word(c) || is_py_space(c) || c == '-')
+        .collect();
     let lowered = py_strip(&kept).to_lowercase();
     let mut out = String::with_capacity(lowered.len());
     let mut in_separator = false;
@@ -92,9 +95,17 @@ mod tests {
         for id in ["x_007", "x_99", "x_18446744073709551615", "x_000"] {
             set.unique(id.to_owned());
         }
-        assert_eq!(set.unique("x_007".to_owned()), "x_8", "前導 0 照 int() 去掉");
+        assert_eq!(
+            set.unique("x_007".to_owned()),
+            "x_8",
+            "前導 0 照 int() 去掉"
+        );
         assert_eq!(set.unique("x_99".to_owned()), "x_100");
-        assert_eq!(set.unique("x_18446744073709551615".to_owned()), "x_18446744073709551616", "超過 u64 也照加");
+        assert_eq!(
+            set.unique("x_18446744073709551615".to_owned()),
+            "x_18446744073709551616",
+            "超過 u64 也照加"
+        );
         assert_eq!(set.unique("x_000".to_owned()), "x_1");
     }
 

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// 本地時間 `YYYY-MM-DD HH:MM:SS`（狀態列的修改時間、error.log 的時間戳）。
 pub fn local_time(time: SystemTime) -> String {
@@ -31,14 +31,60 @@ pub fn on_any_monitor(rect: [i32; 4]) -> bool {
 }
 
 /// 開檔對話框（單選）。在另一條執行緒跑，結果交給 `done`；對話框以目前作用中的視窗為擁有者。
-pub fn pick_file(initial_dir: Option<PathBuf>, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+pub fn pick_file(
+    initial_dir: Option<PathBuf>,
+    done: impl FnOnce(Option<PathBuf>) + Send + 'static,
+) {
     let owner = imp::active_window();
-    let spawned = std::thread::Builder::new().name("readmd-dialog".into()).spawn(move || {
-        done(imp::open_dialog(owner, initial_dir.as_deref()));
-    });
+    let spawned = std::thread::Builder::new()
+        .name("readmd-dialog".into())
+        .spawn(move || {
+            done(imp::open_dialog(owner, initial_dir.as_deref()));
+        });
     if spawned.is_err() {
         // 開不了執行緒就當作取消（不會發生在正常系統上）
     }
+}
+
+/// 抓著視窗的哪裡拖：標題列（移動）或邊緣、角落（縮放）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grip {
+    Move,
+    North,
+    South,
+    East,
+    West,
+    NorthEast,
+    NorthWest,
+    SouthEast,
+    SouthWest,
+}
+
+/// 滑鼠左鍵按著時呼叫：接下來由系統移動或縮放視窗，直到放開（貼齊螢幕邊緣等行為和一般視窗一樣）。
+/// 只能在視窗所在的執行緒呼叫。送的系統指令和原版（Qt 的 `startSystemMove`、`startSystemResize`）一樣。
+///
+/// 不用 egui 的 `StartDrag`／`BeginResize`：winit 要等系統送出「結束移動」才清掉「拖曳中」的記號，
+/// 按下後很快放開、系統來不及進入移動狀態時記號會留著，之後就再也拖不動。
+pub fn begin_move_or_resize(hwnd: u64, grip: Grip) {
+    imp::begin_move_or_resize(hwnd as isize, grip);
+}
+
+/// 立刻結束這個行程，跳過正常結束時的收尾（DLL 卸載等約 50 毫秒）。
+/// 只能在沒有東西要存、沒有別的執行緒在做事時用。
+pub fn exit_now() -> ! {
+    imp::terminate_self();
+    std::process::exit(0)
+}
+
+/// 系統設定的雙擊間隔。
+pub fn double_click_time() -> Duration {
+    imp::double_click_time()
+}
+
+/// 視窗外緣：不要系統的圓角（原版是直角），框線用 `rgb` 這個顏色。
+/// 回傳系統會不會畫框線；Windows 10 沒有這個設定，要自己畫。
+pub fn set_window_edge(hwnd: u64, rgb: [u8; 3]) -> bool {
+    imp::set_window_edge(hwnd as isize, rgb)
 }
 
 /// 程式內部錯誤的對話框（panic hook 用）。
@@ -59,22 +105,41 @@ mod imp {
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND, RECT, SYSTEMTIME};
-    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
-    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
-    use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DwmSetWindowAttribute,
     };
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+        PAGE_READONLY, UnmapViewOfFile,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetActiveWindow, GetDoubleClickTime, ReleaseCapture,
+    };
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows_sys::Win32::UI::Shell::{ILFree, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SW_SHOWNORMAL};
+    use windows_sys::Win32::UI::Shell::{
+        ILFree, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HTCAPTION, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, PostMessageW, SC_MOVE,
+        SC_SIZE, SW_SHOWNORMAL, WM_LBUTTONUP, WM_SYSCOMMAND, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+        WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+    };
+
+    use super::Grip;
 
     fn wide(text: &OsStr) -> Vec<u16> {
         text.encode_wide().chain(std::iter::once(0)).collect()
@@ -88,12 +153,16 @@ mod imp {
             Ok(d) => EPOCH_DIFF + (d.as_nanos() / 100) as u64,
             Err(_) => EPOCH_DIFF,
         };
-        let file_time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let file_time = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
         let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
         let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
         // SAFETY：兩個指標都指向區域變數。
         let ok = unsafe {
-            FileTimeToSystemTime(&file_time, &mut utc) != 0 && SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) != 0
+            FileTimeToSystemTime(&file_time, &mut utc) != 0
+                && SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) != 0
         };
         let t = if ok { local } else { utc };
         [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond]
@@ -103,7 +172,16 @@ mod imp {
         let verb = wide(OsStr::new("open"));
         let file = wide(OsStr::new(target));
         // SAFETY：字串都以 NUL 結尾，活到呼叫結束。回傳值大於 32 表示成功。
-        let result = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
         result as isize > 32
     }
 
@@ -118,7 +196,8 @@ mod imp {
         let com = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
         let mut pidl: *mut ITEMIDLIST = null_mut();
         // SAFETY：`target` 以 NUL 結尾；`pidl` 是輸出位址，成功時拿到要自己釋放的項目清單。
-        let parsed = unsafe { SHParseDisplayName(target.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) };
+        let parsed =
+            unsafe { SHParseDisplayName(target.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) };
         let shown = parsed == 0 && !pidl.is_null() && {
             // SAFETY：`pidl` 是剛解析出的有效項目清單，用完以 ILFree 釋放一次。
             let result = unsafe { SHOpenFolderAndSelectItems(pidl, 0, null(), 0) };
@@ -133,9 +212,57 @@ mod imp {
     }
 
     pub fn on_any_monitor([left, top, right, bottom]: [i32; 4]) -> bool {
-        let rect = RECT { left, top, right, bottom };
+        let rect = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
         // SAFETY：`rect` 是區域變數；只查詢、不保留回傳的螢幕代碼。
         !unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) }.is_null()
+    }
+
+    pub fn begin_move_or_resize(hwnd: isize, grip: Grip) {
+        // 移動和縮放是系統指令加上抓著的位置
+        let command = match grip {
+            Grip::Move => SC_MOVE | HTCAPTION,
+            Grip::North => SC_SIZE | WMSZ_TOP,
+            Grip::South => SC_SIZE | WMSZ_BOTTOM,
+            Grip::East => SC_SIZE | WMSZ_RIGHT,
+            Grip::West => SC_SIZE | WMSZ_LEFT,
+            Grip::NorthEast => SC_SIZE | WMSZ_TOPRIGHT,
+            Grip::NorthWest => SC_SIZE | WMSZ_TOPLEFT,
+            Grip::SouthEast => SC_SIZE | WMSZ_BOTTOMRIGHT,
+            Grip::SouthWest => SC_SIZE | WMSZ_BOTTOMLEFT,
+        };
+        // SAFETY：訊息不帶指標，視窗代碼無效時只會失敗。
+        unsafe {
+            ReleaseCapture();
+            // 放開滑鼠的訊息會被系統的移動迴圈收走，所以先補一個給介面，免得它以為鍵還按著
+            PostMessageW(hwnd as HWND, WM_LBUTTONUP, 0, 0);
+            PostMessageW(hwnd as HWND, WM_SYSCOMMAND, command as usize, 0);
+        }
+    }
+
+    pub fn terminate_self() {
+        // SAFETY：GetCurrentProcess 回傳的是不必關閉的假代碼，永遠指自己；成功的話不會回來。
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    }
+
+    pub fn double_click_time() -> Duration {
+        // SAFETY：沒有參數。
+        Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
+    }
+
+    pub fn set_window_edge(hwnd: isize, [r, g, b]: [u8; 3]) -> bool {
+        let set = |attribute: i32, value: u32| {
+            let (data, size) = ((&raw const value).cast(), size_of::<u32>() as u32);
+            // SAFETY：`value` 是 4 位元組的區域變數；視窗代碼無效或系統不支援時只會回傳錯誤碼。
+            unsafe { DwmSetWindowAttribute(hwnd as HWND, attribute as u32, data, size) == 0 }
+        };
+        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND as u32);
+        // COLORREF 是 0x00BBGGRR
+        set(DWMWA_BORDER_COLOR, u32::from_le_bytes([r, g, b, 0]))
     }
 
     pub fn active_window() -> isize {
@@ -149,7 +276,12 @@ mod imp {
 
     pub fn open_dialog(owner: isize, initial_dir: Option<&Path>) -> Option<PathBuf> {
         // SAFETY：這條執行緒專門跑對話框，結束前配對 CoUninitialize。
-        let com = unsafe { CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+        let com = unsafe {
+            CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
         let filter: Vec<u16> = FILTER.encode_utf16().collect();
         let title = wide(OsStr::new("開啟 Markdown 檔案"));
         let dir = initial_dir.map(|d| wide(d.as_os_str()));
@@ -163,7 +295,11 @@ mod imp {
         ofn.nMaxFile = buffer.len() as u32;
         ofn.lpstrInitialDir = dir.as_ref().map_or(null(), |d| d.as_ptr());
         ofn.lpstrTitle = title.as_ptr();
-        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+        ofn.Flags = OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_HIDEREADONLY
+            | OFN_NOCHANGEDIR;
         // SAFETY：所有指標指向上面的區域緩衝區，對話框結束前都有效。
         let picked = unsafe { GetOpenFileNameW(&mut ofn) } != 0;
         if com >= 0 {
@@ -181,7 +317,14 @@ mod imp {
         let title = wide(OsStr::new(title));
         let text = wide(OsStr::new(text));
         // SAFETY：字串以 NUL 結尾。
-        unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+            )
+        };
     }
 
     /// 唯讀對映的檔案內容；程式結束前不會釋放（字型一直在用）。
@@ -210,10 +353,13 @@ mod imp {
 
     pub fn map_file(path: &Path) -> Option<Arc<dyn AsRef<[u8]> + Send + Sync>> {
         let file = std::fs::File::open(path).ok()?;
-        let len = usize::try_from(file.metadata().ok()?.len()).ok().filter(|&n| n > 0)?;
+        let len = usize::try_from(file.metadata().ok()?.len())
+            .ok()
+            .filter(|&n| n > 0)?;
         // SAFETY：handle 來自上面開好的檔案；對映物件在取得視圖後就可以關掉（視圖會保留它）。
         unsafe {
-            let mapping = CreateFileMappingW(file.as_raw_handle(), null(), PAGE_READONLY, 0, 0, null());
+            let mapping =
+                CreateFileMappingW(file.as_raw_handle(), null(), PAGE_READONLY, 0, 0, null());
             if mapping.is_null() {
                 return None;
             }
@@ -245,6 +391,14 @@ mod imp {
     pub fn on_any_monitor(_rect: [i32; 4]) -> bool {
         true
     }
+    pub fn begin_move_or_resize(_hwnd: isize, _grip: super::Grip) {}
+    pub fn terminate_self() {}
+    pub fn double_click_time() -> std::time::Duration {
+        std::time::Duration::from_millis(500)
+    }
+    pub fn set_window_edge(_hwnd: isize, _rgb: [u8; 3]) -> bool {
+        false
+    }
     pub fn active_window() -> isize {
         0
     }
@@ -260,7 +414,6 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn local_time_has_fixed_shape() {

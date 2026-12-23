@@ -22,7 +22,9 @@ fn main() {
     let doc = if name == "::welcome" {
         pages::welcome()
     } else if let Some(target) = name.strip_prefix("::error:") {
-        let Err(error) = document::read_text_file(Path::new(target)) else { panic!("這個路徑讀得到，沒有錯誤頁") };
+        let Err(error) = document::read_text_file(Path::new(target)) else {
+            panic!("這個路徑讀得到，沒有錯誤頁")
+        };
         pages::error(&error, Path::new(target))
     } else {
         markdown::parse(&document::read_text_file(&path).expect("讀不到檔案").text)
@@ -36,7 +38,14 @@ fn main() {
 
     let width = view_w - 60.0;
     let base_dir = path.parent().map(Path::to_path_buf);
-    let mut sizes = |p: &Path| image::ImageReader::open(p).ok()?.with_guessed_format().ok()?.into_dimensions().ok();
+    let mut sizes = |p: &Path| {
+        image::ImageReader::open(p)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()
+    };
     let mut env = Env {
         font_pt,
         line_height_percent,
@@ -45,8 +54,12 @@ fn main() {
         viewport_width: view_w,
         base_dir: base_dir.as_deref(),
         // 和原版比對時要用同一個螢幕縮放比例（破圖替代框的大小跟著它進位）
-        pixels_per_point: std::env::var("DUMP_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+        pixels_per_point: std::env::var("DUMP_PPP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0),
         image_size: &mut sizes,
+        color_now: true,
     };
     let mut layout = Layout::new(&flat, width);
     ctx.fonts_mut(|f| {
@@ -54,14 +67,37 @@ fn main() {
     });
     println!("doc height {:.1}", layout.height());
     for item in &layout.items {
+        if let Paint::Image { .. } | Paint::Broken { .. } = &item.paint {
+            let (min, size) = (item.rect.min, item.rect.size());
+            println!(
+                "image y={:7.1} h={:6.1} x={:6.1} w={:6.1}",
+                min.y, size.y, min.x, size.x
+            );
+        }
         if let Paint::Text(text) = &item.paint {
-            let rows: Vec<(f32, f32)> = text.galley.rows.iter().take(3).map(|r| (r.pos.y, r.rect().height())).collect();
+            let rows: Vec<(f32, f32)> = text
+                .galley
+                .rows
+                .iter()
+                .take(3)
+                .map(|r| (r.pos.y, r.rect().height()))
+                .collect();
             let snippet: String = text.galley.job.text.chars().take(20).collect();
-            println!("text y={:7.1} h={:6.1} x={:6.1} rows={rows:?} {snippet:?}", item.rect.min.y, item.rect.height(), item.rect.min.x);
+            println!(
+                "text y={:7.1} h={:6.1} x={:6.1} rows={rows:?} {snippet:?}",
+                item.rect.min.y,
+                item.rect.height(),
+                item.rect.min.x
+            );
             if std::env::var_os("DUMP_ROWS").is_some() {
                 for row in &text.galley.rows {
                     let line: String = row.glyphs.iter().map(|g| g.chr).collect();
-                    println!("    row x={:6.1} y={:6.1} w={:6.1} {line:?}", item.rect.min.x + row.pos.x, row.pos.y, row.rect().width());
+                    println!(
+                        "    row x={:6.1} y={:6.1} w={:6.1} {line:?}",
+                        item.rect.min.x + row.pos.x,
+                        row.pos.y,
+                        row.rect().width()
+                    );
                 }
             }
         }

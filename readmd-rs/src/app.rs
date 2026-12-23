@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, KeyboardShortcut, Modifiers, Order, Pos2, Rect,
-    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, UiBuilder, Vec2, ViewportCommand, WidgetText, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, KeyboardShortcut, Modifiers,
+    Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, UiBuilder, Vec2,
+    ViewportCommand, WidgetText, pos2, vec2,
 };
 
 use crate::config;
 use crate::document::{self, DocumentError, DocumentMeta};
+use crate::icons;
 use crate::ipc::{BurstRouter, Route};
 use crate::layout::{self, Env, Flat, Layout, Paint};
 use crate::links::{self, LinkAction, RealFs};
@@ -24,8 +26,9 @@ use crate::search::{self, FindState, Position};
 use crate::settings::{self, Prefs, Settings, ThemeMode};
 use crate::tabs::{self, ClosedTab, ClosedTabs, OpenStep};
 use crate::theme::{self, Palette, Theme};
+use crate::title_bar::{self, TitleAction, TitleBar};
 use crate::watch::{self, Stamp, Watcher};
-use crate::win32;
+use crate::win32::{self, Grip};
 
 /// 背景執行緒送進主執行緒的事件。
 pub enum Incoming {
@@ -35,8 +38,6 @@ pub enum Incoming {
     FilesChanged,
     /// 開檔對話框的結果。
     Picked(Option<PathBuf>),
-    /// 語法高亮資料載好了。
-    SyntaxReady,
     /// 背景解好的圖片（`None`＝解不開）。帶著請求當時的世代，清過快取之後才到的舊結果不收。
     Image(PathBuf, u64, Option<egui::ColorImage>),
 }
@@ -106,6 +107,8 @@ struct Tab {
     stale: bool,
     /// 大檔已經先顯示過「正在載入」，這一幀可以讀了。
     busy_shown: bool,
+    /// 程式碼先畫沒上色的，在背景上色。只用在新開的文件：重載、換主題時先變成沒上色再變回來會閃一下。
+    color_later: bool,
     flat: Arc<Flat>,
     layout: Option<Layout>,
     key: Option<LayoutKey>,
@@ -129,6 +132,7 @@ impl Tab {
             missing: false,
             stale: false,
             busy_shown: false,
+            color_later: false,
             flat: Arc::new(flat),
             layout: None,
             key: None,
@@ -146,15 +150,22 @@ impl Tab {
     }
 
     fn display_name(&self) -> String {
-        self.path.as_deref().map_or_else(|| "新分頁".to_owned(), tabs::display_name)
+        self.path
+            .as_deref()
+            .map_or_else(|| "新分頁".to_owned(), tabs::display_name)
     }
 
     fn base_dir(&self) -> Option<PathBuf> {
-        self.path.as_deref().and_then(Path::parent).map(Path::to_path_buf)
+        self.path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
     }
 
     fn max_scroll(&self, view_h: f32) -> f32 {
-        self.layout.as_ref().map_or(0.0, |l| (l.height() - view_h).max(0.0))
+        self.layout
+            .as_ref()
+            .map_or(0.0, |l| (l.height() - view_h).max(0.0))
     }
 
     fn scroll_ratio(&self, view_h: f32) -> f32 {
@@ -242,6 +253,12 @@ pub struct ReadmdApp {
     geometry: Option<[f32; 4]>,
     maximized: bool,
     title: String,
+    title_bar: TitleBar,
+    hwnd: Option<u64>,
+    /// 系統會用我們給的顏色畫視窗框線（Windows 11）；不會的話自己畫。
+    system_edge: bool,
+    /// 閱讀區的捲軸在畫面上的範圍（文件比視窗長時才有）；視窗邊緣的縮放感應區要讓開它。
+    scrollbar: Option<Rect>,
     /// 下一次排版完成後跳到目前命中。
     goto_current: bool,
     last_view_width: f32,
@@ -259,19 +276,17 @@ impl ReadmdApp {
         let selection = Arc::new(Mutex::new(String::new()));
         ctx.add_plugin(SelectionTap(Arc::clone(&selection)));
 
-        let Startup { paths, settings, inbox, sender, server } = startup;
+        let Startup {
+            paths,
+            settings,
+            inbox,
+            sender,
+            server,
+        } = startup;
         let prefs = Prefs::read(&settings);
         let theme = theme::resolve(prefs.theme_mode, theme::system_theme());
         apply_style(ctx, theme, prefs.theme_mode == ThemeMode::System);
 
-        {
-            let sender = sender.clone();
-            let ctx = ctx.clone();
-            crate::highlight::load_in_background(move || {
-                let _ = sender.send(Incoming::SyntaxReady);
-                ctx.request_repaint();
-            });
-        }
         let watcher = prefs.auto_reload.then(|| {
             let sender = sender.clone();
             let ctx = ctx.clone();
@@ -281,6 +296,8 @@ impl ReadmdApp {
             })
         });
 
+        // Windows 上視窗的識別碼就是 HWND
+        let hwnd = cc.winit_window().map(|window| u64::from(window.id()));
         let mut app = Self {
             find: FindUi {
                 visible: false,
@@ -313,11 +330,16 @@ impl ReadmdApp {
             geometry: None,
             maximized: false,
             title: String::new(),
+            title_bar: TitleBar::default(),
+            hwnd,
+            system_edge: false,
+            scrollbar: None,
             goto_current: false,
             last_view_width: 0.0,
             last_active_id: 0,
             atlas_fill: 0.0,
         };
+        app.update_window_edge();
         app.open_initial_tabs(paths);
         app
     }
@@ -360,7 +382,10 @@ impl ReadmdApp {
             self.burst.begin();
             self.open_paths(&paths[1..], false);
         } else if !self.tabs.is_empty() {
-            let saved = self.settings.get(settings::KEY_ACTIVE_TAB).and_then(|v| v.trim().parse::<usize>().ok());
+            let saved = self
+                .settings
+                .get(settings::KEY_ACTIVE_TAB)
+                .and_then(|v| v.trim().parse::<usize>().ok());
             self.active = saved.unwrap_or(0).min(self.tabs.len() - 1);
         } else {
             let tab = self.welcome_tab();
@@ -371,7 +396,9 @@ impl ReadmdApp {
 
     fn index_of_path(&self, path: &Path) -> Option<usize> {
         let key = tabs::normcase(path);
-        self.tabs.iter().position(|t| t.path.as_deref().is_some_and(|p| tabs::normcase(p) == key))
+        self.tabs
+            .iter()
+            .position(|t| t.path.as_deref().is_some_and(|p| tabs::normcase(p) == key))
     }
 
     /// 切到某個分頁（`activate_tab`）：搜尋列開著就關掉（命中是針對舊文件算的）。
@@ -450,7 +477,11 @@ impl ReadmdApp {
         let view_h = self.view_rect.height();
         let tab = self.tabs.remove(index);
         if let Some(path) = tab.path.clone() {
-            self.closed.remember(ClosedTab { path, scroll: tab.scroll_ratio(view_h), index });
+            self.closed.remember(ClosedTab {
+                path,
+                scroll: tab.scroll_ratio(view_h),
+                index,
+            });
         }
         self.active = tabs::active_after_close(index, self.active, self.tabs.len());
         self.status_message = None;
@@ -515,6 +546,7 @@ impl ReadmdApp {
                 tab.stamp = stamp;
                 tab.retry_stamp = None;
                 tab.missing = false;
+                tab.color_later = !matches!(tab.content, Content::Doc(_));
                 tab.set_content(Content::Doc(loaded.meta), Flat::new(doc));
                 true
             }
@@ -654,21 +686,17 @@ impl ReadmdApp {
                 Incoming::FilesChanged => self.check_changed_files(Instant::now()),
                 Incoming::Picked(Some(path)) => self.open_path(&path, None),
                 Incoming::Picked(None) => {}
-                Incoming::SyntaxReady => {
-                    // 有程式碼的文件重排一次（第一次排版時高亮資料可能還沒好）
-                    for tab in &mut self.tabs {
-                        if tab.flat.has_code {
-                            tab.key = None;
-                        }
-                    }
-                }
                 Incoming::Image(path, epoch, image) => {
                     if epoch != self.image_epoch {
                         continue; // 重載前就開始解的舊檔案
                     }
                     let entry = self.images.entry(path.clone()).or_default();
                     entry.texture = match image {
-                        Some(image) => Texture::Ready(ctx.load_texture(path.to_string_lossy(), image, TextureOptions::LINEAR)),
+                        Some(image) => Texture::Ready(ctx.load_texture(
+                            path.to_string_lossy(),
+                            image,
+                            TextureOptions::LINEAR,
+                        )),
                         None => Texture::Failed,
                     };
                 }
@@ -702,7 +730,12 @@ impl ReadmdApp {
 
     fn handle_drops(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| config::is_supported_suffix(p)).collect()
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| config::is_supported_suffix(p))
+                .collect()
         });
         if !dropped.is_empty() {
             self.open_paths(&dropped, true);
@@ -726,7 +759,15 @@ impl ReadmdApp {
     fn set_theme(&mut self, ctx: &egui::Context, theme: Theme) {
         self.theme = theme;
         apply_style(ctx, theme, self.prefs.theme_mode == ThemeMode::System);
+        self.update_window_edge();
         self.after_rerender();
+    }
+
+    fn update_window_edge(&mut self) {
+        let [r, g, b, _] = self.theme.palette().border.to_array();
+        self.system_edge = self
+            .hwnd
+            .is_some_and(|hwnd| win32::set_window_edge(hwnd, [r, g, b]));
     }
 
     fn set_font(&mut self, pt: f32) {
@@ -747,7 +788,11 @@ impl ReadmdApp {
     }
 
     fn show_find(&mut self, ctx: &egui::Context) {
-        let selected = self.selection.lock().map(|s| s.trim().to_owned()).unwrap_or_default();
+        let selected = self
+            .selection
+            .lock()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
         let has_selection = ctx
             .with_plugin::<egui::text_selection::LabelSelectionState, _>(|s| s.has_selection())
             .unwrap_or(false);
@@ -773,7 +818,9 @@ impl ReadmdApp {
     fn recompute_find(&mut self, jump: bool) {
         let flat = self.units();
         let anchor = self.tabs[self.active].cursor;
-        self.find.state.recompute(flat.units.iter().map(String::as_str), anchor);
+        self.find
+            .state
+            .recompute(flat.units.iter().map(String::as_str), anchor);
         if jump {
             self.goto_current = true;
         }
@@ -782,7 +829,9 @@ impl ReadmdApp {
     fn step_find(&mut self, forward: bool) {
         let flat = self.units();
         let anchor = self.tabs[self.active].cursor;
-        self.find.state.step(forward, flat.units.iter().map(String::as_str), anchor);
+        self.find
+            .state
+            .step(forward, flat.units.iter().map(String::as_str), anchor);
         self.goto_current = true;
     }
 
@@ -795,10 +844,14 @@ impl ReadmdApp {
         }
         let flat = self.units();
         let anchor = self.tabs[self.active].cursor;
-        self.find.state.set_options(options, flat.units.iter().map(String::as_str), anchor);
+        self.find
+            .state
+            .set_options(options, flat.units.iter().map(String::as_str), anchor);
         self.goto_current = true;
-        self.settings.set(settings::KEY_FIND_CASE, options.case_sensitive);
-        self.settings.set(settings::KEY_FIND_WHOLE, options.whole_words);
+        self.settings
+            .set(settings::KEY_FIND_CASE, options.case_sensitive);
+        self.settings
+            .set(settings::KEY_FIND_WHOLE, options.whole_words);
         let _ = self.settings.save();
     }
 }
@@ -869,7 +922,17 @@ fn collect_actions(ctx: &egui::Context, find_visible: bool, find_focused: bool) 
         take(Modifiers::NONE, Key::F11, Action::Maximize);
         take(ctrl, Key::T, Action::NewTab);
         take(ctrl, Key::W, Action::CloseTab);
-        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        let digits = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+        ];
         for (i, key) in digits.into_iter().enumerate() {
             take(ctrl, key, Action::Number(i + 1));
         }
@@ -883,12 +946,36 @@ fn collect_actions(ctx: &egui::Context, find_visible: bool, find_focused: bool) 
         }
         take(Modifiers::NONE, Key::Escape, Action::Escape);
         if !find_focused {
-            take(Modifiers::NONE, Key::ArrowUp, Action::Scroll(ScrollKey::LineUp));
-            take(Modifiers::NONE, Key::ArrowDown, Action::Scroll(ScrollKey::LineDown));
-            take(Modifiers::NONE, Key::PageUp, Action::Scroll(ScrollKey::PageUp));
-            take(Modifiers::NONE, Key::PageDown, Action::Scroll(ScrollKey::PageDown));
-            take(Modifiers::SHIFT, Key::Space, Action::Scroll(ScrollKey::PageUp));
-            take(Modifiers::NONE, Key::Space, Action::Scroll(ScrollKey::PageDown));
+            take(
+                Modifiers::NONE,
+                Key::ArrowUp,
+                Action::Scroll(ScrollKey::LineUp),
+            );
+            take(
+                Modifiers::NONE,
+                Key::ArrowDown,
+                Action::Scroll(ScrollKey::LineDown),
+            );
+            take(
+                Modifiers::NONE,
+                Key::PageUp,
+                Action::Scroll(ScrollKey::PageUp),
+            );
+            take(
+                Modifiers::NONE,
+                Key::PageDown,
+                Action::Scroll(ScrollKey::PageDown),
+            );
+            take(
+                Modifiers::SHIFT,
+                Key::Space,
+                Action::Scroll(ScrollKey::PageUp),
+            );
+            take(
+                Modifiers::NONE,
+                Key::Space,
+                Action::Scroll(ScrollKey::PageDown),
+            );
             take(Modifiers::NONE, Key::Home, Action::Scroll(ScrollKey::Home));
             take(Modifiers::NONE, Key::End, Action::Scroll(ScrollKey::End));
         }
@@ -913,7 +1000,8 @@ impl ReadmdApp {
             Action::Theme => {
                 let theme = self.theme.other();
                 self.prefs.theme_mode = theme.mode();
-                self.settings.set(settings::KEY_THEME_MODE, theme.mode().as_str());
+                self.settings
+                    .set(settings::KEY_THEME_MODE, theme.mode().as_str());
                 let _ = self.settings.save();
                 self.set_theme(ctx, theme);
             }
@@ -922,7 +1010,8 @@ impl ReadmdApp {
             Action::FontReset => self.set_font(config::DEFAULT_FONT_PT),
             Action::ToggleStatus => {
                 self.prefs.status_visible = !self.prefs.status_visible;
-                self.settings.set(settings::KEY_STATUS_VISIBLE, self.prefs.status_visible);
+                self.settings
+                    .set(settings::KEY_STATUS_VISIBLE, self.prefs.status_visible);
                 let _ = self.settings.save();
             }
             Action::Maximize => ctx.send_viewport_cmd(ViewportCommand::Maximized(!self.maximized)),
@@ -995,6 +1084,37 @@ impl ReadmdApp {
         });
     }
 
+    // ------------------------------------------------------------ 標題列
+
+    fn title_bar(&mut self, ui: &mut egui::Ui) {
+        let tab = &self.tabs[self.active];
+        // 標題列只寫檔名，視窗標題（工作列、Alt+Tab）後面還有程式名稱
+        let title = match (&tab.content, &tab.path) {
+            (Content::Welcome, _) | (_, None) => config::APP_DISPLAY_NAME.to_owned(),
+            (_, Some(path)) => tabs::display_name(path),
+        };
+        let Some(action) = self.title_bar.show(ui, self.theme, &title, self.maximized) else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        match action {
+            TitleAction::Open => self.run_action(&ctx, Action::Open),
+            TitleAction::Find => self.run_action(&ctx, Action::Find),
+            TitleAction::ToggleTheme => self.run_action(&ctx, Action::Theme),
+            TitleAction::ToggleMaximize => self.run_action(&ctx, Action::Maximize),
+            TitleAction::Minimize => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+            // 關整個視窗；關分頁是 Ctrl+W 和分頁上的叉
+            TitleAction::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
+            TitleAction::Move => self.grab_window(Grip::Move),
+        }
+    }
+
+    fn grab_window(&self, grip: Grip) {
+        if let Some(hwnd) = self.hwnd {
+            win32::begin_move_or_resize(hwnd, grip);
+        }
+    }
+
     // ------------------------------------------------------------ 分頁列
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
@@ -1002,91 +1122,145 @@ impl ReadmdApp {
         let mut clicked = None;
         let mut close = None;
         let mut new_tab = false;
-        egui::Panel::top("readmd-tabs").exact_size(TAB_HEIGHT + 1.0).frame(egui::Frame::NONE).show(ui, |ui| {
-            let bar = ui.max_rect();
-            let painter = ui.painter().clone();
-            painter.rect_filled(bar, 0.0, palette.surface);
-            painter.hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, palette.border));
-            let font = FontId::proportional(12.0);
-            let tabs_right = bar.right() - NEW_TAB_WIDTH;
-            let mut x = bar.left();
-            let active_changed = self.tabs.get(self.active).is_some_and(|t| t.id != self.last_active_id);
-            let mut active_rect = None;
-            egui::ScrollArea::horizontal()
-                .id_salt("readmd-tab-scroll")
-                .max_width(tabs_right - bar.left())
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    let origin = ui.max_rect().left();
-                    x = origin;
-                    for (index, tab) in self.tabs.iter().enumerate() {
-                        let name = tab.display_name();
-                        let label = elide_middle(ui, &name, &font, TAB_LABEL_WIDTH);
-                        let label_w = label.size().x;
-                        let width = (12.0 + label_w + 5.0).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
-                        let rect = Rect::from_min_size(pos2(x, bar.top()), vec2(width, TAB_HEIGHT));
-                        x += width;
-                        let response = ui.allocate_rect(rect, Sense::click());
-                        let is_active = index == self.active;
-                        let hovered = response.hovered();
-                        let bg = if is_active {
-                            palette.window_bg
-                        } else if hovered {
-                            palette.hover_bg
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 0.0, bg);
-                        if is_active {
-                            p.rect_filled(Rect::from_min_size(rect.min, vec2(width, 2.0)), 0.0, palette.accent);
-                            active_rect = Some(rect);
-                        }
-                        p.vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, palette.border));
-                        let color = if is_active { palette.text } else { palette.text_muted };
-                        let text_pos = pos2(rect.left() + 12.0, rect.top() + 2.0 + (TAB_HEIGHT - 2.0 - label.size().y) / 2.0);
-                        p.galley(text_pos, label, color);
-                        // 關閉鈕：作用中分頁恆顯示，其他分頁滑過時才顯示
-                        let close_rect = Rect::from_min_size(
-                            pos2(rect.right() - 1.0 - 5.0 - 18.0, rect.top() + 2.0 + (TAB_HEIGHT - 2.0 - 18.0) / 2.0),
-                            Vec2::splat(18.0),
-                        );
-                        let close_response = ui.interact(close_rect, Id::unique(("readmd-tab-close", tab.id)), Sense::click());
-                        if is_active || hovered || close_response.hovered() {
-                            let under = if is_active { palette.window_bg } else { palette.tab_close_bg };
-                            let fade = Rect::from_min_max(pos2(close_rect.left() - 16.0, rect.top() + 2.0), pos2(rect.right() - 1.0, rect.bottom()));
-                            paint_fade(ui.painter(), fade, under);
-                            if close_response.hovered() {
-                                ui.painter().rect_filled(close_rect, 3.0, palette.pressed_bg);
+        egui::Panel::top("readmd-tabs")
+            .exact_size(TAB_HEIGHT + 1.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let bar = ui.max_rect();
+                let painter = ui.painter().clone();
+                painter.rect_filled(bar, 0.0, palette.surface);
+                painter.hline(
+                    bar.x_range(),
+                    bar.bottom() - 0.5,
+                    Stroke::new(1.0, palette.border),
+                );
+                let font = FontId::proportional(12.0);
+                let tabs_right = bar.right() - NEW_TAB_WIDTH;
+                let mut x = bar.left();
+                let active_changed = self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|t| t.id != self.last_active_id);
+                let mut active_rect = None;
+                egui::ScrollArea::horizontal()
+                    .id_salt("readmd-tab-scroll")
+                    .max_width(tabs_right - bar.left())
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        let origin = ui.max_rect().left();
+                        x = origin;
+                        for (index, tab) in self.tabs.iter().enumerate() {
+                            let name = tab.display_name();
+                            let label = elide_middle(ui, &name, &font, TAB_LABEL_WIDTH);
+                            let label_w = label.size().x;
+                            let width = (12.0 + label_w + 5.0).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
+                            let rect =
+                                Rect::from_min_size(pos2(x, bar.top()), vec2(width, TAB_HEIGHT));
+                            x += width;
+                            let response = ui.allocate_rect(rect, Sense::click());
+                            let is_active = index == self.active;
+                            let hovered = response.hovered();
+                            let bg = if is_active {
+                                palette.window_bg
+                            } else if hovered {
+                                palette.hover_bg
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let p = ui.painter();
+                            p.rect_filled(rect, 0.0, bg);
+                            if is_active {
+                                p.rect_filled(
+                                    Rect::from_min_size(rect.min, vec2(width, 2.0)),
+                                    0.0,
+                                    palette.accent,
+                                );
+                                active_rect = Some(rect);
                             }
-                            // 原版的叉是 16 單位的圖（4→12、線寬 1.3）畫成 10px：半長 2.5、線寬 0.81
-                            paint_cross(ui.painter(), close_rect.center(), 2.5, 1.3 * 10.0 / 16.0, palette.icon);
+                            p.vline(
+                                rect.right() - 0.5,
+                                rect.y_range(),
+                                Stroke::new(1.0, palette.border),
+                            );
+                            let color = if is_active {
+                                palette.text
+                            } else {
+                                palette.text_muted
+                            };
+                            let text_pos = pos2(
+                                rect.left() + 12.0,
+                                rect.top() + 2.0 + (TAB_HEIGHT - 2.0 - label.size().y) / 2.0,
+                            );
+                            p.galley(text_pos, label, color);
+                            // 關閉鈕：作用中分頁恆顯示，其他分頁滑過時才顯示
+                            let close_rect = Rect::from_min_size(
+                                pos2(
+                                    rect.right() - 1.0 - 5.0 - 18.0,
+                                    rect.top() + 2.0 + (TAB_HEIGHT - 2.0 - 18.0) / 2.0,
+                                ),
+                                Vec2::splat(18.0),
+                            );
+                            let close_response = ui.interact(
+                                close_rect,
+                                Id::unique(("readmd-tab-close", tab.id)),
+                                Sense::click(),
+                            );
+                            if is_active || hovered || close_response.hovered() {
+                                let under = if is_active {
+                                    palette.window_bg
+                                } else {
+                                    palette.tab_close_bg
+                                };
+                                let fade = Rect::from_min_max(
+                                    pos2(close_rect.left() - 16.0, rect.top() + 2.0),
+                                    pos2(rect.right() - 1.0, rect.bottom()),
+                                );
+                                paint_fade(ui.painter(), fade, under);
+                                if close_response.hovered() {
+                                    ui.painter()
+                                        .rect_filled(close_rect, 3.0, palette.pressed_bg);
+                                }
+                                // 原版的叉是 16 單位的圖（4→12、線寬 1.3）畫成 10px：半長 2.5、線寬 0.81
+                                paint_cross(
+                                    ui.painter(),
+                                    close_rect.center(),
+                                    2.5,
+                                    1.3 * 10.0 / 16.0,
+                                    palette.icon,
+                                );
+                            }
+                            if close_response.clicked() {
+                                close = Some(index);
+                            } else if response.clicked() {
+                                clicked = Some(index);
+                            } else if response.middle_clicked() {
+                                close = Some(index);
+                            }
+                            let tip = tab.path.as_deref().map_or_else(
+                                || "尚未開啟檔案".to_owned(),
+                                |p| p.display().to_string(),
+                            );
+                            response.on_hover_text(tip);
                         }
-                        if close_response.clicked() {
-                            close = Some(index);
-                        } else if response.clicked() {
-                            clicked = Some(index);
-                        } else if response.middle_clicked() {
-                            close = Some(index);
+                        if active_changed && let Some(rect) = active_rect {
+                            ui.scroll_to_rect(rect, None);
                         }
-                        let tip = tab.path.as_deref().map_or_else(|| "尚未開啟檔案".to_owned(), |p| p.display().to_string());
-                        response.on_hover_text(tip);
-                    }
-                    if active_changed && let Some(rect) = active_rect {
-                        ui.scroll_to_rect(rect, None);
-                    }
-                });
-            let plus = Rect::from_min_size(pos2(tabs_right, bar.top()), vec2(NEW_TAB_WIDTH, TAB_HEIGHT));
-            let response = ui.interact(plus, Id::unique("readmd-new-tab"), Sense::click());
-            if response.hovered() {
-                ui.painter().rect_filled(plus, 3.0, palette.pressed_bg);
-            }
-            // 原版的加號是 16px 的圖：3.5→12.5、線寬 1.4
-            paint_plus(ui.painter(), plus.center(), 4.5, palette.icon);
-            if response.on_hover_text("開新分頁 (Ctrl+T)").clicked() {
-                new_tab = true;
-            }
-        });
+                    });
+                let plus = Rect::from_min_size(
+                    pos2(tabs_right, bar.top()),
+                    vec2(NEW_TAB_WIDTH, TAB_HEIGHT),
+                );
+                let response = ui.interact(plus, Id::unique("readmd-new-tab"), Sense::click());
+                if response.hovered() {
+                    ui.painter().rect_filled(plus, 3.0, palette.pressed_bg);
+                }
+                // 原版的加號是 16px 的圖：3.5→12.5、線寬 1.4
+                paint_plus(ui.painter(), plus.center(), 4.5, palette.icon);
+                if response.on_hover_text("開新分頁 (Ctrl+T)").clicked() {
+                    new_tab = true;
+                }
+            });
         if let Some(tab) = self.tabs.get(self.active) {
             self.last_active_id = tab.id;
         }
@@ -1116,7 +1290,10 @@ impl ReadmdApp {
             return (path, message.clone());
         }
         if tab.needs_load() {
-            return (path, format!("{STATUS_SEPARATOR}正在載入 {}…", tab.display_name()));
+            return (
+                path,
+                format!("{STATUS_SEPARATOR}正在載入 {}…", tab.display_name()),
+            );
         }
         let text = match &tab.content {
             Content::Doc(_) if tab.missing => "檔案已不存在（顯示的是最後讀到的內容）".to_owned(),
@@ -1130,8 +1307,17 @@ impl ReadmdApp {
                 ];
                 format!("{STATUS_SEPARATOR}{}", fields.join(STATUS_SEPARATOR))
             }
-            Content::Error(_) => format!("無法讀取：{}", tab.path.as_deref().map(Path::display).map(|d| d.to_string()).unwrap_or_default()),
-            Content::Welcome | Content::Unloaded => "尚未開啟檔案 — 按 Ctrl+O 或直接拖放 .md 檔到視窗".to_owned(),
+            Content::Error(_) => format!(
+                "無法讀取：{}",
+                tab.path
+                    .as_deref()
+                    .map(Path::display)
+                    .map(|d| d.to_string())
+                    .unwrap_or_default()
+            ),
+            Content::Welcome | Content::Unloaded => {
+                "尚未開啟檔案 — 按 Ctrl+O 或直接拖放 .md 檔到視窗".to_owned()
+            }
         };
         (path, text)
     }
@@ -1139,32 +1325,56 @@ impl ReadmdApp {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let palette = self.theme.palette();
         let (path, text) = self.status_text();
-        egui::Panel::bottom("readmd-status").exact_size(23.0).frame(egui::Frame::NONE).show(ui, |ui| {
-            let bar = ui.max_rect();
-            ui.painter().rect_filled(bar, 0.0, palette.surface);
-            ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, palette.border));
-            let font = FontId::proportional(11.0);
-            let mut x = bar.left() + 12.0 + 4.0;
-            if let Some(path) = path {
-                let shown = path.display().to_string();
-                let galley = ui.painter().layout_no_wrap(shown, font.clone(), palette.text_muted);
-                let rect = Rect::from_min_size(pos2(x, bar.center().y - galley.size().y / 2.0), galley.size());
-                let response = ui.interact(rect, Id::unique("readmd-status-path"), Sense::click());
-                let color = if response.hovered() { palette.accent } else { palette.text_muted };
-                ui.painter().galley(rect.min, galley, color);
-                if response.hovered() {
-                    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, palette.accent));
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        egui::Panel::bottom("readmd-status")
+            .exact_size(24.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let bar = ui.max_rect();
+                ui.painter().rect_filled(bar, 0.0, palette.surface);
+                ui.painter().hline(
+                    bar.x_range(),
+                    bar.top() + 0.5,
+                    Stroke::new(1.0, palette.border),
+                );
+                let font = FontId::proportional(11.0);
+                let mut x = bar.left() + 12.0 + 4.0;
+                if let Some(path) = path {
+                    let shown = path.display().to_string();
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(shown, font.clone(), palette.text_muted);
+                    let rect = Rect::from_min_size(
+                        pos2(x, bar.center().y - galley.size().y / 2.0),
+                        galley.size(),
+                    );
+                    let response =
+                        ui.interact(rect, Id::unique("readmd-status-path"), Sense::click());
+                    let color = if response.hovered() {
+                        palette.accent
+                    } else {
+                        palette.text_muted
+                    };
+                    ui.painter().galley(rect.min, galley, color);
+                    if response.hovered() {
+                        ui.painter().hline(
+                            rect.x_range(),
+                            rect.bottom(),
+                            Stroke::new(1.0, palette.accent),
+                        );
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if response.on_hover_text("在檔案總管中顯示").clicked() {
+                        win32::reveal_in_explorer(&path);
+                    }
+                    x = rect.right() + 8.0;
                 }
-                if response.on_hover_text("在檔案總管中顯示").clicked() {
-                    win32::reveal_in_explorer(&path);
-                }
-                x = rect.right() + 8.0;
-            }
-            let galley = ui.painter().layout_no_wrap(text, font, palette.text_muted);
-            let pos = pos2(x, bar.center().y - galley.size().y / 2.0);
-            ui.painter().with_clip_rect(bar).galley(pos, galley, palette.text_muted);
-        });
+                let galley = ui.painter().layout_no_wrap(text, font, palette.text_muted);
+                let pos = pos2(x, bar.center().y - galley.size().y / 2.0);
+                ui.painter()
+                    .with_clip_rect(bar)
+                    .galley(pos, galley, palette.text_muted);
+            });
     }
 
     // ------------------------------------------------------------ 閱讀區
@@ -1198,13 +1408,17 @@ impl ReadmdApp {
             self.last_view_width = view_w;
             self.width_changed_at = Some(now);
         }
-        let settled = self.width_changed_at.is_none_or(|t| now.duration_since(t) >= RESIZE_SETTLE);
+        let settled = self
+            .width_changed_at
+            .is_none_or(|t| now.duration_since(t) >= RESIZE_SETTLE);
         let index = self.active;
         let Self { tabs, images, .. } = self;
         let tab = &mut tabs[index];
         let rebuild = match (&tab.layout, &tab.key) {
             (Some(_), Some(old)) if *old == key => false,
-            (Some(_), Some(old)) if old.same_except_width(&key) && tab.layout_cost > QUICK_LAYOUT && !settled => {
+            (Some(_), Some(old))
+                if old.same_except_width(&key) && tab.layout_cost > QUICK_LAYOUT && !settled =>
+            {
                 ctx.request_repaint_after(RESIZE_SETTLE);
                 false
             }
@@ -1217,6 +1431,20 @@ impl ReadmdApp {
                     tab.pending_ratio = Some(ratio);
                 }
             }
+            tab.color_later = tab.color_later
+                && match (&tab.layout, &tab.key) {
+                    // 還沒上色就要重排：繼續等背景（背景只算開檔時的主題）
+                    (Some(layout), Some(old)) => layout.awaits_colors() && old.theme == key.theme,
+                    _ => {
+                        let ctx = ctx.clone();
+                        tab.flat.has_code
+                            && tab
+                                .flat
+                                .color_in_background(key.theme == Theme::Dark, move || {
+                                    ctx.request_repaint()
+                                })
+                    }
+                };
             tab.layout = Some(Layout::new(&tab.flat, key.width));
             tab.key = Some(key);
             tab.layout_cost = Duration::ZERO;
@@ -1248,6 +1476,7 @@ impl ReadmdApp {
                 base_dir: base_dir.as_deref(),
                 pixels_per_point: key.pixels_per_point,
                 image_size: &mut sizes,
+                color_now: !tab.color_later,
             };
             ctx.fonts_mut(|fonts| {
                 layout.advance(fonts, &flat, &mut env, budget);
@@ -1261,6 +1490,12 @@ impl ReadmdApp {
             if !layout.is_done() {
                 ctx.request_repaint();
             }
+        }
+        if layout.awaits_colors()
+            && ctx.fonts_mut(|fonts| layout.apply_colors(fonts, &flat, key.theme))
+        {
+            tab.key = None;
+            ctx.request_repaint();
         }
         if layout.is_done()
             && let Some(ratio) = tab.pending_ratio.take()
@@ -1285,11 +1520,19 @@ impl ReadmdApp {
         let Some(m) = self.find.state.current_match() else {
             return;
         };
-        let bar = self.find.bar_rect.map(|r| (r.top() - self.view_rect.top(), r.bottom() - self.view_rect.top()));
+        let bar = self.find.bar_rect.map(|r| {
+            (
+                r.top() - self.view_rect.top(),
+                r.bottom() - self.view_rect.top(),
+            )
+        });
         let index = self.active;
         let Self { tabs, images, .. } = self;
         let tab = &mut tabs[index];
-        tab.cursor = Position { unit: m.unit, char: m.start };
+        tab.cursor = Position {
+            unit: m.unit,
+            char: m.start,
+        };
         let flat = Arc::clone(&tab.flat);
         let base_dir = tab.base_dir();
         let (Some(layout), Some(key)) = (tab.layout.as_mut(), tab.key) else {
@@ -1305,15 +1548,25 @@ impl ReadmdApp {
             base_dir: base_dir.as_deref(),
             pixels_per_point: key.pixels_per_point,
             image_size: &mut sizes,
+            color_now: !tab.color_later,
         };
         ctx.fonts_mut(|fonts| layout.advance_to_unit(fonts, &flat, &mut env, m.unit));
-        let Some(item) = layout.unit_items.get(m.unit).copied().flatten().map(|i| &layout.items[i]) else {
+        let Some(item) = layout
+            .unit_items
+            .get(m.unit)
+            .copied()
+            .flatten()
+            .map(|i| &layout.items[i])
+        else {
             return;
         };
         let Paint::Text(text) = &item.paint else {
             return;
         };
-        let Some(rect) = layout::range_rects(&text.galley, m.start, m.start + m.len).first().copied() else {
+        let Some(rect) = layout::range_rects(&text.galley, m.start, m.start + m.len)
+            .first()
+            .copied()
+        else {
             return;
         };
         let rect = rect.translate(item.rect.min.to_vec2());
@@ -1329,7 +1582,8 @@ impl ReadmdApp {
             value = (value + delta).clamp(0.0, max);
         }
         if let Some(bar) = bar
-            && let Some(delta) = search::reveal_delta(bar, (rect.top() - value, rect.bottom() - value), value, max)
+            && let Some(delta) =
+                search::reveal_delta(bar, (rect.top() - value, rect.bottom() - value), value, max)
         {
             value += delta;
         }
@@ -1351,7 +1605,15 @@ impl ReadmdApp {
             let index = self.active;
             let mut events = DrawEvents::default();
             let output = {
-                let Self { tabs, find, images, image_epoch, sender, theme, .. } = self;
+                let Self {
+                    tabs,
+                    find,
+                    images,
+                    image_epoch,
+                    sender,
+                    theme,
+                    ..
+                } = self;
                 let tab = &mut tabs[index];
                 let mut area = egui::ScrollArea::vertical()
                     .id_salt(("readmd-doc", tab.id))
@@ -1366,7 +1628,11 @@ impl ReadmdApp {
                     };
                     ui.set_min_size(vec2(viewport.width(), layout.height()));
                     let origin = ui.max_rect().min + vec2(margin, 0.0);
-                    let matches = if find.visible { find.state.matches() } else { &[] };
+                    let matches = if find.visible {
+                        find.state.matches()
+                    } else {
+                        &[]
+                    };
                     let current = find.state.current_index();
                     let ctx = DrawCtx {
                         palette: theme.palette(),
@@ -1381,6 +1647,8 @@ impl ReadmdApp {
                 })
             };
             self.tabs[index].scroll = output.state.clamped_offset().y;
+            let overflows = output.content_size.y > output.inner_rect.height();
+            self.scrollbar = overflows.then(|| area.with_min_x(area.right() - SCROLLBAR_SPACE));
             self.handle_draw_events(&ctx, events);
         });
     }
@@ -1392,11 +1660,18 @@ impl ReadmdApp {
         }
         let links = Arc::clone(&tab.flat);
         let base_dir = tab.base_dir();
-        self.hover_link = events.hovered.and_then(|i| links.links.get(i as usize)).map(|href| links::hover_text(href));
+        self.hover_link = events
+            .hovered
+            .and_then(|i| links.links.get(i as usize))
+            .map(|href| links::hover_text(href));
         if self.hover_link.is_some() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
-        let Some(href) = events.clicked.and_then(|i| links.links.get(i as usize)).cloned() else {
+        let Some(href) = events
+            .clicked
+            .and_then(|i| links.links.get(i as usize))
+            .cloned()
+        else {
             return;
         };
         match links::classify(&href, base_dir.as_deref(), &RealFs) {
@@ -1408,7 +1683,9 @@ impl ReadmdApp {
             LinkAction::OpenWithSystem(path) => {
                 win32::shell_open(&path.to_string_lossy());
             }
-            LinkAction::NotFound(path) => self.status_message = Some(format!("找不到連結目標：{path}")),
+            LinkAction::NotFound(path) => {
+                self.status_message = Some(format!("找不到連結目標：{path}"))
+            }
         }
     }
 
@@ -1429,65 +1706,107 @@ impl ReadmdApp {
         if std::mem::take(&mut self.find.select_all) {
             let mut state = egui::text_edit::TextEditState::load(ctx, input_id).unwrap_or_default();
             let end = self.find.text.chars().count();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(end),
-            )));
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(end),
+                )));
             state.store(ctx, input_id);
         }
         let area = self.view_rect;
         let width = FIND_BAR_WIDTH.min(area.width() - 16.0).max(200.0);
-        let pos = pos2(area.right() - config::FIND_BAR_OFFSET.0 - SCROLLBAR_SPACE - width, area.top() + config::FIND_BAR_OFFSET.1);
+        let pos = pos2(
+            area.right() - config::FIND_BAR_OFFSET.0 - SCROLLBAR_SPACE - width,
+            area.top() + config::FIND_BAR_OFFSET.1,
+        );
         let mut actions = Vec::new();
-        let response = egui::Area::new(Id::unique("readmd-find-bar")).order(Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(palette.surface)
-                .stroke(Stroke::new(1.0, palette.border))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.set_width(width - 16.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let status = self.find.state.status_text();
-                        let status_galley = ui.painter().layout_no_wrap(status, FontId::proportional(11.0), palette.text_muted);
-                        let buttons = 5.0 * 26.0 + 5.0 * 4.0;
-                        let input_w = (ui.available_width() - buttons - status_galley.size().x - 12.0 - 4.0).max(60.0);
-                        let edit = egui::TextEdit::singleline(&mut self.find.text)
-                            .id(input_id)
-                            .hint_text("搜尋文件內容…")
-                            .font(FontId::proportional(12.0))
-                            .desired_width(input_w)
-                            .return_key(None)
-                            .margin(egui::Margin::symmetric(8, 3));
-                        let output = ui.add(edit);
-                        if std::mem::take(&mut self.find.focus) {
-                            output.request_focus();
-                        }
-                        if output.changed() {
-                            actions.push(FindAction::Input);
-                        }
-                        let (rect, _) = ui.allocate_exact_size(vec2(status_galley.size().x + 12.0, 26.0), Sense::hover());
-                        ui.painter().galley(pos2(rect.left() + 6.0, rect.center().y - status_galley.size().y / 2.0), status_galley, palette.text_muted);
-                        let options = self.find.state.options();
-                        if icon_button(ui, palette, "Aa", options.case_sensitive).on_hover_text("區分大小寫 (Alt+C)").clicked() {
-                            actions.push(FindAction::Option(true));
-                        }
-                        if icon_button(ui, palette, "ab", options.whole_words).on_hover_text("全字拼寫相符 (Alt+W)").clicked() {
-                            actions.push(FindAction::Option(false));
-                        }
-                        if icon_button(ui, palette, "↑", false).on_hover_text("上一個 (Shift+Enter)").clicked() {
-                            actions.push(FindAction::Step(false));
-                        }
-                        if icon_button(ui, palette, "↓", false).on_hover_text("下一個 (Enter)").clicked() {
-                            actions.push(FindAction::Step(true));
-                        }
-                        if icon_button(ui, palette, "✕", false).on_hover_text("關閉搜尋 (Esc)").clicked() {
-                            actions.push(FindAction::Close);
-                        }
+        let response = egui::Area::new(Id::unique("readmd-find-bar"))
+            .order(Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(palette.surface)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 16.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let status = self.find.state.status_text();
+                            let status_galley = ui.painter().layout_no_wrap(
+                                status,
+                                FontId::proportional(11.0),
+                                palette.text_muted,
+                            );
+                            let buttons = 5.0 * 26.0 + 5.0 * 4.0;
+                            let input_w = (ui.available_width()
+                                - buttons
+                                - status_galley.size().x
+                                - 12.0
+                                - 4.0)
+                                .max(60.0);
+                            let edit = egui::TextEdit::singleline(&mut self.find.text)
+                                .id(input_id)
+                                .hint_text("搜尋文件內容…")
+                                .font(FontId::proportional(12.0))
+                                .desired_width(input_w)
+                                .return_key(None)
+                                .margin(egui::Margin::symmetric(8, 3));
+                            let output = ui.add(edit);
+                            if std::mem::take(&mut self.find.focus) {
+                                output.request_focus();
+                            }
+                            if output.changed() {
+                                actions.push(FindAction::Input);
+                            }
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(status_galley.size().x + 12.0, 26.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().galley(
+                                pos2(
+                                    rect.left() + 6.0,
+                                    rect.center().y - status_galley.size().y / 2.0,
+                                ),
+                                status_galley,
+                                palette.text_muted,
+                            );
+                            let options = self.find.state.options();
+                            if icon_button(ui, palette, "Aa", options.case_sensitive)
+                                .on_hover_text("區分大小寫 (Alt+C)")
+                                .clicked()
+                            {
+                                actions.push(FindAction::Option(true));
+                            }
+                            if icon_button(ui, palette, "ab", options.whole_words)
+                                .on_hover_text("全字拼寫相符 (Alt+W)")
+                                .clicked()
+                            {
+                                actions.push(FindAction::Option(false));
+                            }
+                            if icon_button(ui, palette, "↑", false)
+                                .on_hover_text("上一個 (Shift+Enter)")
+                                .clicked()
+                            {
+                                actions.push(FindAction::Step(false));
+                            }
+                            if icon_button(ui, palette, "↓", false)
+                                .on_hover_text("下一個 (Enter)")
+                                .clicked()
+                            {
+                                actions.push(FindAction::Step(true));
+                            }
+                            if icon_button(ui, palette, "✕", false)
+                                .on_hover_text("關閉搜尋 (Esc)")
+                                .clicked()
+                            {
+                                actions.push(FindAction::Close);
+                            }
+                        });
                     });
-                });
-        });
+            });
         self.find.bar_rect = Some(response.response.rect);
         for action in actions {
             match action {
@@ -1556,11 +1875,30 @@ impl eframe::App for ReadmdApp {
         self.handle_drops(&ctx);
         self.ensure_active_loaded(&ctx);
         self.update_title(&ctx);
-        self.tab_bar(ui);
-        if self.prefs.status_visible {
-            self.status_bar(ui);
+        let window = ui.max_rect();
+        // 最大化時系統不畫框線
+        title_bar::paint_frame(
+            ui,
+            window,
+            self.theme.palette(),
+            self.maximized || !self.system_edge,
+        );
+        ui.scope_builder(
+            UiBuilder::new().max_rect(window.shrink(title_bar::FRAME_INSET)),
+            |ui| {
+                self.title_bar(ui);
+                self.tab_bar(ui);
+                if self.prefs.status_visible {
+                    self.status_bar(ui);
+                }
+                self.reading_area(ui, now);
+            },
+        );
+        if !self.maximized
+            && let Some(grip) = title_bar::resize_edges(ui, window, self.scrollbar)
+        {
+            self.grab_window(grip);
         }
-        self.reading_area(ui, now);
         if self.burst.rendering() && !self.tabs[self.active].needs_load() {
             self.burst.start_batch(Instant::now());
         }
@@ -1574,10 +1912,16 @@ impl eframe::App for ReadmdApp {
         if !self.maximized
             && let Some(geometry) = self.geometry
         {
-            self.settings.set(settings::KEY_GEOMETRY, settings::format_geometry(geometry));
+            self.settings
+                .set(settings::KEY_GEOMETRY, settings::format_geometry(geometry));
         }
         if self.prefs.restore_tabs && !self.tabs.is_empty() {
-            let paths: Vec<String> = self.tabs.iter().filter_map(|t| t.path.as_ref()).map(|p| p.display().to_string()).collect();
+            let paths: Vec<String> = self
+                .tabs
+                .iter()
+                .filter_map(|t| t.path.as_ref())
+                .map(|p| p.display().to_string())
+                .collect();
             let active = self.tabs[self.active]
                 .path
                 .as_ref()
@@ -1627,7 +1971,12 @@ fn draw_items(
                 painter.rect_filled(rect, 0.0, *color);
             }
             Paint::Frame(color) => {
-                painter.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0, *color), StrokeKind::Middle);
+                painter.rect_stroke(
+                    rect.shrink(0.5),
+                    0.0,
+                    Stroke::new(1.0, *color),
+                    StrokeKind::Middle,
+                );
             }
             Paint::Checkbox { checked } => paint_checkbox(&painter, rect, *checked, dc.palette),
             Paint::Bullet(color) => {
@@ -1637,7 +1986,12 @@ fn draw_items(
                 let entry = images.entry(path.clone()).or_default();
                 match &entry.texture {
                     Texture::Ready(texture) => {
-                        painter.image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                        painter.image(
+                            texture.id(),
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
                     }
                     Texture::NotRequested => {
                         entry.texture = Texture::Loading;
@@ -1645,34 +1999,69 @@ fn draw_items(
                     }
                     Texture::Loading => {}
                     Texture::Failed => {
-                        painter.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(1.0, dc.palette.text_muted), StrokeKind::Inside);
+                        painter.rect_stroke(
+                            rect.shrink(1.0),
+                            6.0,
+                            Stroke::new(1.0, dc.palette.text_muted),
+                            StrokeKind::Inside,
+                        );
                     }
                 }
-                link_hit(ui, rect, ("img", dc.tab_id, index), item_link(&item.paint), events);
+                link_hit(
+                    ui,
+                    rect,
+                    ("img", dc.tab_id, index),
+                    item_link(&item.paint),
+                    events,
+                );
             }
             Paint::Broken { title, path, .. } => {
                 paint_broken(&painter, rect, title, path, dc.palette);
-                link_hit(ui, rect, ("broken", dc.tab_id, index), item_link(&item.paint), events);
+                link_hit(
+                    ui,
+                    rect,
+                    ("broken", dc.tab_id, index),
+                    item_link(&item.paint),
+                    events,
+                );
             }
             Paint::Text(text) => {
                 if let Some(unit) = text.unit {
                     let start = dc.matches.partition_point(|m| m.unit < unit);
-                    for (k, m) in dc.matches.iter().enumerate().skip(start).take_while(|(_, m)| m.unit == unit) {
-                        let color = if Some(k) == dc.current { dc.palette.find_current_bg } else { dc.palette.find_match_bg };
+                    for (k, m) in dc
+                        .matches
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take_while(|(_, m)| m.unit == unit)
+                    {
+                        let color = if Some(k) == dc.current {
+                            dc.palette.find_current_bg
+                        } else {
+                            dc.palette.find_match_bg
+                        };
                         for r in layout::range_rects(&text.galley, m.start, m.start + m.len) {
                             painter.rect_filled(r.translate(rect.min.to_vec2()), 0.0, color);
                         }
                     }
                 }
-                let label = egui::Label::new(WidgetText::Galley(Arc::clone(&text.galley))).selectable(true).sense(Sense::click());
+                let label = egui::Label::new(WidgetText::Galley(Arc::clone(&text.galley)))
+                    .selectable(true)
+                    .sense(Sense::click());
                 let response = ui
-                    .scope_builder(UiBuilder::new().id_salt(("item", dc.tab_id, index)).max_rect(rect), |ui| ui.add(label))
+                    .scope_builder(
+                        UiBuilder::new()
+                            .id_salt(("item", dc.tab_id, index))
+                            .max_rect(rect),
+                        |ui| ui.add(label),
+                    )
                     .inner;
                 let pointer = response.hover_pos();
                 if !text.links.is_empty()
                     && let Some(pointer) = pointer
                     && let Some(ch) = layout::char_at(&text.galley, pointer - rect.min.to_vec2())
-                    && let Some((_, link)) = text.links.iter().find(|(range, _)| range.contains(&ch))
+                    && let Some((_, link)) =
+                        text.links.iter().find(|(range, _)| range.contains(&ch))
                 {
                     events.hovered = Some(*link);
                     if response.clicked() {
@@ -1683,7 +2072,10 @@ fn draw_items(
                     && let (Some(unit), Some(pos)) = (text.unit, response.interact_pointer_pos())
                 {
                     let cursor = text.galley.cursor_from_pos(pos - rect.min);
-                    events.cursor = Some(Position { unit, char: cursor.index.0 });
+                    events.cursor = Some(Position {
+                        unit,
+                        char: cursor.index.0,
+                    });
                 }
             }
         }
@@ -1697,7 +2089,13 @@ fn item_link(paint: &Paint) -> Option<u32> {
     }
 }
 
-fn link_hit(ui: &mut egui::Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, link: Option<u32>, events: &mut DrawEvents) {
+fn link_hit(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    link: Option<u32>,
+    events: &mut DrawEvents,
+) {
     let Some(link) = link else {
         return;
     };
@@ -1711,66 +2109,130 @@ fn link_hit(ui: &mut egui::Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::
 }
 
 fn image_size(images: &mut HashMap<PathBuf, ImageEntry>, path: &Path) -> Option<(u32, u32)> {
-    *images.entry(path.to_path_buf()).or_default().size.get_or_insert_with(|| {
-        image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()
-    })
+    *images
+        .entry(path.to_path_buf())
+        .or_default()
+        .size
+        .get_or_insert_with(|| {
+            image::ImageReader::open(path)
+                .ok()?
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()
+        })
 }
 
 fn request_image(sender: &Sender<Incoming>, ctx: &egui::Context, path: PathBuf, epoch: u64) {
     let sender = sender.clone();
     let ctx = ctx.clone();
-    let _ = std::thread::Builder::new().name("readmd-image".into()).spawn(move || {
-        let image = decode_image(&path);
-        let _ = sender.send(Incoming::Image(path, epoch, image));
-        ctx.request_repaint();
-    });
+    let _ = std::thread::Builder::new()
+        .name("readmd-image".into())
+        .spawn(move || {
+            let image = decode_image(&path);
+            let _ = sender.send(Incoming::Image(path, epoch, image));
+            ctx.request_repaint();
+        });
 }
 
 fn decode_image(path: &Path) -> Option<egui::ColorImage> {
-    let image = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let image = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
     let rgba = image.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_raw(),
+    ))
 }
 
 fn paint_checkbox(painter: &egui::Painter, rect: Rect, checked: bool, palette: &Palette) {
     let side = rect.width() - 2.5;
     let bx = Rect::from_min_size(rect.min + vec2(1.0, 1.5), Vec2::splat(side));
     if checked {
-        painter.rect(bx, 3.0, palette.accent, Stroke::new(1.2, palette.accent), StrokeKind::Middle);
+        painter.rect(
+            bx,
+            3.0,
+            palette.accent,
+            Stroke::new(1.2, palette.accent),
+            StrokeKind::Middle,
+        );
         let point = |fx: f32, fy: f32| pos2(bx.left() + fx * side, bx.top() + fy * side);
-        painter.line(vec![point(0.24, 0.50), point(0.43, 0.70), point(0.76, 0.30)], Stroke::new(1.8, Color32::WHITE));
+        painter.line(
+            vec![point(0.24, 0.50), point(0.43, 0.70), point(0.76, 0.30)],
+            Stroke::new(1.8, Color32::WHITE),
+        );
     } else {
-        painter.rect_stroke(bx, 3.0, Stroke::new(1.3, palette.text_muted), StrokeKind::Middle);
+        painter.rect_stroke(
+            bx,
+            3.0,
+            Stroke::new(1.3, palette.text_muted),
+            StrokeKind::Middle,
+        );
     }
 }
 
-fn paint_broken(painter: &egui::Painter, rect: Rect, title: &Arc<egui::Galley>, path: &Arc<egui::Galley>, palette: &Palette) {
-    let frame = Rect::from_min_max(rect.min + vec2(1.0, 1.0), rect.max - vec2(2.0, 2.0));
-    let stroke = Stroke::new(1.0, palette.text_muted);
-    let corners = [frame.left_top(), frame.right_top(), frame.right_bottom(), frame.left_bottom(), frame.left_top()];
-    for pair in corners.windows(2) {
-        painter.extend(egui::Shape::dashed_line(&[pair[0], pair[1]], stroke, 4.0, 3.0));
-    }
-    // 破圖圖示：一個框加一道斜線
-    let icon = Rect::from_min_size(pos2(rect.left() + 14.0, rect.center().y - 12.0), Vec2::splat(24.0));
-    painter.rect_stroke(icon.shrink(3.0), 2.0, stroke, StrokeKind::Middle);
-    painter.line_segment([icon.left_bottom() + vec2(5.0, -6.0), icon.right_top() + vec2(-5.0, 6.0)], stroke);
+fn paint_broken(
+    painter: &egui::Painter,
+    rect: Rect,
+    title: &Arc<egui::Galley>,
+    path: &Arc<egui::Galley>,
+    palette: &Palette,
+) {
+    let mut frame = icons::rounded_rect(
+        rect.left() + 1.0,
+        rect.top() + 1.0,
+        rect.width() - 3.0,
+        rect.height() - 3.0,
+        6.0,
+    );
+    frame.push(frame[0]);
+    painter.extend(egui::Shape::dashed_line(
+        &frame,
+        Stroke::new(1.0, palette.text_muted),
+        4.0,
+        2.0,
+    ));
+    let icon = Rect::from_min_size(
+        pos2(rect.left() + 14.0, rect.center().y - 12.0),
+        Vec2::splat(24.0),
+    );
+    icons::paint_in(painter, icon, icons::Icon::ImageBroken, palette.text_muted);
     let x = rect.left() + 48.0;
     painter.galley(pos2(x, rect.top() + 14.0), Arc::clone(title), palette.text);
-    painter.galley(pos2(x, rect.top() + 14.0 + title.size().y + 4.0), Arc::clone(path), palette.text_muted);
+    painter.galley(
+        pos2(x, rect.top() + 14.0 + title.size().y + 4.0),
+        Arc::clone(path),
+        palette.text_muted,
+    );
 }
 
 fn paint_cross(painter: &egui::Painter, center: Pos2, half: f32, width: f32, color: Color32) {
     let stroke = Stroke::new(width, color);
-    painter.line_segment([center + vec2(-half, -half), center + vec2(half, half)], stroke);
-    painter.line_segment([center + vec2(-half, half), center + vec2(half, -half)], stroke);
+    painter.line_segment(
+        [center + vec2(-half, -half), center + vec2(half, half)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(-half, half), center + vec2(half, -half)],
+        stroke,
+    );
 }
 
 fn paint_plus(painter: &egui::Painter, center: Pos2, half: f32, color: Color32) {
     let stroke = Stroke::new(1.4, color);
-    painter.line_segment([center + vec2(-half, 0.0), center + vec2(half, 0.0)], stroke);
-    painter.line_segment([center + vec2(0.0, -half), center + vec2(0.0, half)], stroke);
+    painter.line_segment(
+        [center + vec2(-half, 0.0), center + vec2(half, 0.0)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(0.0, -half), center + vec2(0.0, half)],
+        stroke,
+    );
 }
 
 /// 關閉鈕底下的漸層襯底：左邊全透明，到 41% 變成實色。
@@ -1802,19 +2264,41 @@ fn icon_button(ui: &mut egui::Ui, palette: &Palette, glyph: &str, checked: bool)
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, 4.0, bg);
-    let color = if checked { palette.accent } else { palette.icon };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(13.0), color);
+    let color = if checked {
+        palette.accent
+    } else {
+        palette.icon
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(13.0),
+        color,
+    );
     if glyph == "ab" {
         // 全字：字下加一條底線
         let y = rect.center().y + 7.0;
-        ui.painter().hline(rect.center().x - 7.0..=rect.center().x + 7.0, y, Stroke::new(1.0, color));
+        ui.painter().hline(
+            rect.center().x - 7.0..=rect.center().x + 7.0,
+            y,
+            Stroke::new(1.0, color),
+        );
     }
     response
 }
 
-/// 檔名太長時中間省略（分頁標籤 130 px）。
-fn elide_middle(ui: &egui::Ui, text: &str, font: &FontId, max_width: f32) -> Arc<egui::Galley> {
-    let layout = |s: String| ui.painter().layout_no_wrap(s, font.clone(), Color32::PLACEHOLDER);
+/// 文字太長時中間省略（分頁標籤、標題列）。
+pub(crate) fn elide_middle(
+    ui: &egui::Ui,
+    text: &str,
+    font: &FontId,
+    max_width: f32,
+) -> Arc<egui::Galley> {
+    let layout = |s: String| {
+        ui.painter()
+            .layout_no_wrap(s, font.clone(), Color32::PLACEHOLDER)
+    };
     let full = layout(text.to_owned());
     if full.size().x <= max_width {
         return full;
@@ -1824,7 +2308,11 @@ fn elide_middle(ui: &egui::Ui, text: &str, font: &FontId, max_width: f32) -> Arc
     let make = |keep: usize| {
         let right = keep / 2;
         let left = keep - right;
-        let s: String = chars[..left].iter().chain(std::iter::once(&'…')).chain(chars[chars.len() - right..].iter()).collect();
+        let s: String = chars[..left]
+            .iter()
+            .chain(std::iter::once(&'…'))
+            .chain(chars[chars.len() - right..].iter())
+            .collect();
         s
     };
     while lo < hi {
@@ -1862,7 +2350,11 @@ fn apply_style(ctx: &egui::Context, theme: Theme, follow_system: bool) {
         (false, Theme::Dark) => egui::ThemePreference::Dark,
         (false, Theme::Light) => egui::ThemePreference::Light,
     });
-    let mut visuals = if theme == Theme::Dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let mut visuals = if theme == Theme::Dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     visuals.panel_fill = p.window_bg;
     visuals.window_fill = p.surface;
     visuals.window_stroke = Stroke::new(1.0, p.border);
@@ -1898,9 +2390,15 @@ fn apply_style(ctx: &egui::Context, theme: Theme, follow_system: bool) {
             ..egui::style::ScrollStyle::solid()
         };
         style.interaction.selectable_labels = true;
-        style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(12.0));
-        style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.0));
-        style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(12.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(12.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, FontId::proportional(11.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, FontId::proportional(12.0));
     });
 }
 

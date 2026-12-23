@@ -91,7 +91,11 @@ rs = data.get("rust_inprocess", {})
 py = data.get("python_inprocess", {})
 docs = [d for d in rs if not d.startswith("_")]
 if docs:
-    out.append(f"Rust 背景載入語法集：{rs.get('_startup')}")
+    out.append(f"Rust 載入語法集：{rs.get('_startup', {}).get('syntax_load_ms')} ms")
+    out += ["", "### Rust 冷啟動後的程式碼上色（在背景，ms，最小／中位數）", "", "| 文件 | 第一塊 | 全部 |", "|---|---|---|"]
+    for name, record in rs.items():
+        if any(clean(record.get("cold_color_all"))):
+            out.append(f"| {name} | {cell(record['cold_color_first'])} | {cell(record['cold_color_all'])} |")
     out.append("")
     out.append("### 行程內：開檔（ms，最小／中位數）")
     out.append("")

@@ -51,8 +51,14 @@ pub fn find_all(text: &str, needle: &str, options: SearchOptions) -> Vec<Range<u
     if needle.is_empty() {
         return Vec::new();
     }
-    let hay: String = text.chars().map(|c| fold(c, options.case_sensitive)).collect();
-    let pattern: String = needle.chars().map(|c| fold(c, options.case_sensitive)).collect();
+    let hay: String = text
+        .chars()
+        .map(|c| fold(c, options.case_sensitive))
+        .collect();
+    let pattern: String = needle
+        .chars()
+        .map(|c| fold(c, options.case_sensitive))
+        .collect();
     let pattern_chars = pattern.chars().count();
     let mut found = Vec::new();
     let (mut byte_from, mut char_from) = (0usize, 0usize);
@@ -88,12 +94,22 @@ fn is_whole_word(hay: &str, start: usize, end: usize) -> bool {
 }
 
 /// 依文件順序在所有單位裡找。
-pub fn find_in_units<'a>(units: impl IntoIterator<Item = &'a str>, needle: &str, options: SearchOptions) -> Vec<Match> {
+pub fn find_in_units<'a>(
+    units: impl IntoIterator<Item = &'a str>,
+    needle: &str,
+    options: SearchOptions,
+) -> Vec<Match> {
     units
         .into_iter()
         .enumerate()
         .flat_map(|(unit, text)| {
-            find_all(text, needle, options).into_iter().map(move |r| Match { unit, start: r.start, len: r.end - r.start })
+            find_all(text, needle, options)
+                .into_iter()
+                .map(move |r| Match {
+                    unit,
+                    start: r.start,
+                    len: r.end - r.start,
+                })
         })
         .collect()
 }
@@ -110,7 +126,10 @@ pub struct FindState {
 
 impl FindState {
     pub fn new(options: SearchOptions) -> Self {
-        Self { options, ..Self::default() }
+        Self {
+            options,
+            ..Self::default()
+        }
     }
 
     pub fn input(&self) -> &str {
@@ -165,13 +184,23 @@ impl FindState {
         self.current = if self.matches.is_empty() {
             None
         } else {
-            let first_after = self.matches.iter().position(|m| Position { unit: m.unit, char: m.start } >= anchor);
+            let first_after = self.matches.iter().position(|m| {
+                Position {
+                    unit: m.unit,
+                    char: m.start,
+                } >= anchor
+            });
             Some(first_after.unwrap_or(0))
         };
     }
 
     /// Enter／Shift+Enter：先兌現還在等的防抖，再循環前進或後退一筆。
-    pub fn step<'a>(&mut self, forward: bool, units: impl IntoIterator<Item = &'a str> + Clone, anchor: Position) {
+    pub fn step<'a>(
+        &mut self,
+        forward: bool,
+        units: impl IntoIterator<Item = &'a str> + Clone,
+        anchor: Position,
+    ) {
         let flushed = self.deadline.is_some();
         if flushed {
             self.recompute(units.clone(), anchor);
@@ -184,11 +213,20 @@ impl FindState {
         }
         let len = self.matches.len();
         let current = self.current.unwrap_or(0);
-        self.current = Some(if forward { (current + 1) % len } else { (current + len - 1) % len });
+        self.current = Some(if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        });
     }
 
     /// 切換選項：不進防抖，立刻重算。
-    pub fn set_options<'a>(&mut self, options: SearchOptions, units: impl IntoIterator<Item = &'a str>, anchor: Position) {
+    pub fn set_options<'a>(
+        &mut self,
+        options: SearchOptions,
+        units: impl IntoIterator<Item = &'a str>,
+        anchor: Position,
+    ) {
         self.options = options;
         self.recompute(units, anchor);
     }
@@ -204,7 +242,10 @@ impl FindState {
     /// （錨點在開頭、游標在結尾），關閉時取消選取、游標留在結尾，
     /// 所以再開搜尋列時是從「目前那筆之後」找起。
     pub fn deactivate(&mut self) -> Option<Position> {
-        let end = self.current_match().map(|m| Position { unit: m.unit, char: m.start + m.len });
+        let end = self.current_match().map(|m| Position {
+            unit: m.unit,
+            char: m.start + m.len,
+        });
         self.deadline = None;
         self.matches.clear();
         self.current = None;
@@ -218,7 +259,11 @@ impl FindState {
         } else if self.matches.is_empty() {
             "無相符".to_owned()
         } else {
-            format!("{} / {}", self.current.map_or(0, |c| c + 1), self.matches.len())
+            format!(
+                "{} / {}",
+                self.current.map_or(0, |c| c + 1),
+                self.matches.len()
+            )
         }
     }
 }
@@ -264,28 +309,58 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    const FIND_OPTIONS_DOC: [&str; 4] = ["Cat", "cat category concat cat.", "The the THE theme", "搜尋 搜尋列 全文搜尋"];
+    const FIND_OPTIONS_DOC: [&str; 4] = [
+        "Cat",
+        "cat category concat cat.",
+        "The the THE theme",
+        "搜尋 搜尋列 全文搜尋",
+    ];
 
     fn count(needle: &str, case_sensitive: bool, whole_words: bool) -> usize {
-        find_in_units(FIND_OPTIONS_DOC, needle, SearchOptions { case_sensitive, whole_words }).len()
+        find_in_units(
+            FIND_OPTIONS_DOC,
+            needle,
+            SearchOptions {
+                case_sensitive,
+                whole_words,
+            },
+        )
+        .len()
     }
 
     fn texts(needle: &str, case_sensitive: bool) -> std::collections::BTreeSet<String> {
-        let options = SearchOptions { case_sensitive, whole_words: false };
+        let options = SearchOptions {
+            case_sensitive,
+            whole_words: false,
+        };
         find_in_units(FIND_OPTIONS_DOC, needle, options)
             .iter()
-            .map(|m| FIND_OPTIONS_DOC[m.unit].chars().skip(m.start).take(m.len).collect())
+            .map(|m| {
+                FIND_OPTIONS_DOC[m.unit]
+                    .chars()
+                    .skip(m.start)
+                    .take(m.len)
+                    .collect()
+            })
             .collect()
     }
 
     fn zeta_doc() -> Vec<String> {
-        std::iter::once("搜尋效能".to_owned()).chain((0..400).map(|i| format!("第 {i} 段 zeta 內容。"))).collect()
+        std::iter::once("搜尋效能".to_owned())
+            .chain((0..400).map(|i| format!("第 {i} 段 zeta 內容。")))
+            .collect()
     }
 
     #[test]
     fn defaults_are_off() {
         // 原標籤：預設不區分大小寫、不限全字
-        assert_eq!(SearchOptions::default(), SearchOptions { case_sensitive: false, whole_words: false });
+        assert_eq!(
+            SearchOptions::default(),
+            SearchOptions {
+                case_sensitive: false,
+                whole_words: false
+            }
+        );
     }
 
     #[test]
@@ -319,23 +394,38 @@ mod tests {
 
     #[test]
     fn matches_do_not_overlap_and_underscore_separates_words() {
-        assert_eq!(find_all("aaaa", "aa", SearchOptions::default()), vec![0..2, 2..4]);
-        let whole = SearchOptions { whole_words: true, ..SearchOptions::default() };
+        assert_eq!(
+            find_all("aaaa", "aa", SearchOptions::default()),
+            vec![0..2, 2..4]
+        );
+        let whole = SearchOptions {
+            whole_words: true,
+            ..SearchOptions::default()
+        };
         assert_eq!(find_all("my_var", "var", whole), vec![3..6]);
-        assert_eq!(find_all("a\u{a0}b", "a b", SearchOptions::default()), vec![0..3]);
+        assert_eq!(
+            find_all("a\u{a0}b", "a b", SearchOptions::default()),
+            vec![0..3]
+        );
     }
 
     #[test]
     fn whole_word_rejection_skips_past_candidate_end() {
         // Qt 的怪行為：全字不成立時從候選結尾的下一個字元再找，緊接的候選會被略過
-        let whole = SearchOptions { whole_words: true, ..SearchOptions::default() };
+        let whole = SearchOptions {
+            whole_words: true,
+            ..SearchOptions::default()
+        };
         assert_eq!(find_all("c++c++ c++", "c++", whole), vec![7..10]);
     }
 
     #[test]
     fn case_folding_keeps_positions() {
         // İ 轉小寫是兩個字元，保持原字，位置不錯開
-        assert_eq!(find_all("İx Ab", "ab", SearchOptions::default()), vec![3..5]);
+        assert_eq!(
+            find_all("İx Ab", "ab", SearchOptions::default()),
+            vec![3..5]
+        );
     }
 
     #[test]
@@ -399,12 +489,25 @@ mod tests {
         // 「第 10 段 zeta」的 zeta 從第 7 個字元開始；錨點正好在起點時選到那一筆（大於等於）
         let anchor = Position { unit: 11, char: 7 };
         state.recompute(doc.iter().map(String::as_str), anchor);
-        assert_eq!(state.current_match(), Some(Match { unit: 11, start: 7, len: 4 }));
+        assert_eq!(
+            state.current_match(),
+            Some(Match {
+                unit: 11,
+                start: 7,
+                len: 4
+            })
+        );
         // 錨點在起點後一格：換成下一段那筆
-        state.recompute(doc.iter().map(String::as_str), Position { unit: 11, char: 8 });
+        state.recompute(
+            doc.iter().map(String::as_str),
+            Position { unit: 11, char: 8 },
+        );
         assert_eq!(state.current_match().map(|m| m.unit), Some(12));
         // 錨點在最後一筆之後：回到第一筆
-        state.recompute(doc.iter().map(String::as_str), Position { unit: 999, char: 0 });
+        state.recompute(
+            doc.iter().map(String::as_str),
+            Position { unit: 999, char: 0 },
+        );
         assert_eq!(state.current_index(), Some(0));
     }
 
@@ -415,7 +518,14 @@ mod tests {
         state.set_input("the", Instant::now());
         state.recompute(FIND_OPTIONS_DOC, Position::default());
         assert_eq!(state.matches().len(), 4);
-        state.set_options(SearchOptions { case_sensitive: true, whole_words: false }, FIND_OPTIONS_DOC, Position::default());
+        state.set_options(
+            SearchOptions {
+                case_sensitive: true,
+                whole_words: false,
+            },
+            FIND_OPTIONS_DOC,
+            Position::default(),
+        );
         assert_eq!(state.matches().len(), 2);
     }
 
@@ -439,7 +549,13 @@ mod tests {
         state.step(true, FIND_OPTIONS_DOC, Position::default());
         let second = state.matches()[1];
         let end = state.deactivate().expect("有目前那筆");
-        assert_eq!(end, Position { unit: second.unit, char: second.start + second.len });
+        assert_eq!(
+            end,
+            Position {
+                unit: second.unit,
+                char: second.start + second.len
+            }
+        );
         state.recompute(FIND_OPTIONS_DOC, end);
         assert_eq!(state.current_match(), Some(state.matches()[2]));
     }
@@ -451,7 +567,11 @@ mod tests {
         assert_eq!(center_delta(view, 300.0, 20.0), None, "已在中段");
         assert_eq!(center_delta(view, 10.0, 20.0), Some(10.0 + 10.0 - 300.0));
         assert_eq!(center_delta(view, 590.0, 20.0), Some(590.0 + 10.0 - 300.0));
-        assert_eq!(center_delta(view, 2000.0, 20.0), Some(2000.0 + 10.0 - 300.0), "畫面外");
+        assert_eq!(
+            center_delta(view, 2000.0, 20.0),
+            Some(2000.0 + 10.0 - 300.0),
+            "畫面外"
+        );
         assert_eq!(center_delta(100.0, 10.0, 40.0), None, "視窗太矮不處理");
     }
 
@@ -459,8 +579,16 @@ mod tests {
     fn bar_makes_way_for_covered_match() {
         // 原標籤：被面板壓住的相符項會自動讓開
         let bar = (10.0, 50.0);
-        assert_eq!(reveal_delta(bar, (100.0, 120.0), 0.0, 1000.0), None, "沒蓋到");
-        assert_eq!(reveal_delta(bar, (50.0, 60.0), 0.0, 1000.0), None, "剛好貼著面板底邊不算蓋到");
+        assert_eq!(
+            reveal_delta(bar, (100.0, 120.0), 0.0, 1000.0),
+            None,
+            "沒蓋到"
+        );
+        assert_eq!(
+            reveal_delta(bar, (50.0, 60.0), 0.0, 1000.0),
+            None,
+            "剛好貼著面板底邊不算蓋到"
+        );
         // 命中在面板上半部：往上推比較短（20-10+8=18 對 50-12+8=46）
         assert_eq!(reveal_delta(bar, (12.0, 20.0), 500.0, 1000.0), Some(18.0));
         // 命中在面板下半部：往下推比較短（55-10+8=53 對 50-40+8=18）

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::config;
 use crate::document::DocumentError;
-use crate::markdown::{Align, Block, Chunk, Document, Inline, NoticeKind, Style, parse_fragment};
+use crate::markdown::{Align, Block, Document, Inline, NoticeKind, Style, parse_fragment};
 
 /// 歡迎頁的快速鍵表（原版 16 列，刪掉不移植的貼上、設定、釘選、返回 4 列）。
 const SHORTCUTS: [(&str, &str); 12] = [
@@ -13,7 +13,10 @@ const SHORTCUTS: [(&str, &str); 12] = [
     ("Ctrl + T", "開一個空白分頁"),
     ("Ctrl + W", "關閉目前分頁；只剩一個時關閉視窗"),
     ("Ctrl + Shift + T", "重開剛關掉的分頁"),
-    ("Ctrl + Tab / Ctrl + Shift + Tab", "切換到下一個／上一個分頁"),
+    (
+        "Ctrl + Tab / Ctrl + Shift + Tab",
+        "切換到下一個／上一個分頁",
+    ),
     ("Ctrl + 1 … 9", "跳到第 1…8 個分頁，Ctrl + 9 跳到最後一個"),
     ("F5 / Ctrl + R", "重新載入目前檔案"),
     ("Ctrl + F", "在文件中搜尋"),
@@ -24,22 +27,37 @@ const SHORTCUTS: [(&str, &str); 12] = [
 ];
 
 fn notice(kind: NoticeKind, markdown: &str) -> Block {
-    Block::Notice { kind, blocks: parse_fragment(markdown).blocks }
+    Block::Notice {
+        kind,
+        blocks: parse_fragment(markdown).blocks,
+    }
 }
 
 fn heading(level: u8, text: &str) -> Block {
-    Block::PageTitle { level, content: Inline::plain(text) }
+    Block::PageTitle {
+        level,
+        content: Inline::plain(text),
+    }
 }
 
 /// 原版的 `<span class="mono">`：等寬字，沒有行內碼的底色。
 fn mono(text: &str) -> Inline {
     let mut inline = Inline::default();
-    inline.push(text, Style { mono: true, ..Style::default() });
+    inline.push(
+        text,
+        Style {
+            mono: true,
+            ..Style::default()
+        },
+    );
     inline
 }
 
 pub fn welcome() -> Document {
-    let rows = SHORTCUTS.iter().map(|(key, action)| vec![mono(key), Inline::plain(action)]).collect();
+    let rows = SHORTCUTS
+        .iter()
+        .map(|(key, action)| vec![mono(key), Inline::plain(action)])
+        .collect();
     Document {
         blocks: vec![
             heading(1, config::APP_DISPLAY_NAME),
@@ -61,20 +79,38 @@ pub fn welcome() -> Document {
 }
 
 pub fn error(error: &DocumentError, path: &Path) -> Document {
-    let detail = Block::Paragraph { chunks: vec![Chunk::Text(mono(&error.detail(path)))], tight: false };
+    let detail = Block::Paragraph {
+        content: mono(&error.detail(path)),
+        tight: false,
+    };
     let mut blocks = vec![
         heading(1, error.title()),
-        Block::Notice { kind: NoticeKind::Info, blocks: vec![detail] },
+        Block::Notice {
+            kind: NoticeKind::Info,
+            blocks: vec![detail],
+        },
     ];
-    let muted = |text: &str| Block::Notice { kind: NoticeKind::Muted, blocks: parse_fragment(text).blocks };
+    let muted = |text: &str| Block::Notice {
+        kind: NoticeKind::Muted,
+        blocks: parse_fragment(text).blocks,
+    };
     blocks.push(muted(error.hint()));
-    blocks.push(muted("可用按鍵：**Ctrl+O** 開啟其他檔案、**F5** 重新載入、**Ctrl+W** 關閉分頁。"));
-    Document { blocks, links: Vec::new(), has_code: false }
+    blocks.push(muted(
+        "可用按鍵：**Ctrl+O** 開啟其他檔案、**F5** 重新載入、**Ctrl+W** 關閉分頁。",
+    ));
+    Document {
+        blocks,
+        links: Vec::new(),
+        has_code: false,
+    }
 }
 
 /// 大於 5 MiB 的文件最前面加一條黃色警告。
 pub fn add_large_file_notice(doc: &mut Document, size_text: &str) {
-    let warn = notice(NoticeKind::Warn, &format!("**大型文件（{size_text}）**<br>內容較多，排版與捲動可能較慢。"));
+    let warn = notice(
+        NoticeKind::Warn,
+        &format!("**大型文件（{size_text}）**<br>內容較多，排版與捲動可能較慢。"),
+    );
     doc.blocks.insert(0, warn);
 }
 
@@ -85,12 +121,23 @@ mod tests {
     #[test]
     fn welcome_has_title_hint_and_twelve_shortcuts() {
         let doc = welcome();
-        assert!(matches!(&doc.blocks[0], Block::PageTitle { level: 1, content } if content.text == "Markdown 閱讀器"));
-        let Block::Notice { blocks, .. } = &doc.blocks[1] else { panic!() };
-        let Block::Paragraph { chunks, .. } = &blocks[0] else { panic!() };
-        let Chunk::Text(text) = &chunks[0] else { panic!() };
-        assert!(text.text.contains("拖曳到這個視窗") && text.text.contains('\n'), "{:?}", text.text);
-        let Block::Table { rows, .. } = &doc.blocks[3] else { panic!() };
+        assert!(
+            matches!(&doc.blocks[0], Block::PageTitle { level: 1, content } if content.text == "Markdown 閱讀器")
+        );
+        let Block::Notice { blocks, .. } = &doc.blocks[1] else {
+            panic!()
+        };
+        let Block::Paragraph { content: text, .. } = &blocks[0] else {
+            panic!()
+        };
+        assert!(
+            text.text.contains("拖曳到這個視窗") && text.text.contains('\n'),
+            "{:?}",
+            text.text
+        );
+        let Block::Table { rows, .. } = &doc.blocks[3] else {
+            panic!()
+        };
         assert_eq!(rows.len(), 12);
         assert!(!format!("{doc:?}").contains("Ctrl + V"), "貼上不移植");
     }
@@ -98,7 +145,9 @@ mod tests {
     #[test]
     fn error_page_shows_title_detail_and_keys() {
         let doc = error(&DocumentError::NotFound, Path::new(r"C:\x\a.md"));
-        assert!(matches!(&doc.blocks[0], Block::PageTitle { level: 1, content } if content.text == "找不到檔案"));
+        assert!(
+            matches!(&doc.blocks[0], Block::PageTitle { level: 1, content } if content.text == "找不到檔案")
+        );
         let dump = format!("{doc:?}");
         assert!(dump.contains(r"C:\\x\\a.md"));
         assert!(dump.contains("請確認路徑是否正確"));
@@ -109,7 +158,13 @@ mod tests {
     fn large_file_notice_goes_first() {
         let mut doc = crate::markdown::parse("# 內文\n");
         add_large_file_notice(&mut doc, "6.0 MB");
-        assert!(matches!(&doc.blocks[0], Block::Notice { kind: NoticeKind::Warn, .. }));
+        assert!(matches!(
+            &doc.blocks[0],
+            Block::Notice {
+                kind: NoticeKind::Warn,
+                ..
+            }
+        ));
         assert!(format!("{:?}", doc.blocks[0]).contains("大型文件（6.0 MB）"));
     }
 }

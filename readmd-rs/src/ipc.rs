@@ -57,7 +57,9 @@ pub struct BurstRouter {
 impl BurstRouter {
     /// 判斷這個路徑屬於哪一種。空路徑永遠不算同一批。
     pub fn route(&self, path: &str, now: Instant) -> Route {
-        if !path.is_empty() && (self.rendering || self.deadline.is_some_and(|deadline| now < deadline)) {
+        if !path.is_empty()
+            && (self.rendering || self.deadline.is_some_and(|deadline| now < deadline))
+        {
             Route::Background
         } else {
             Route::Foreground
@@ -102,16 +104,17 @@ mod win {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
-        GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
     };
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PeekNamedPipe, WaitNamedPipeW,
     };
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -130,7 +133,10 @@ mod win {
     pub(super) const MAX_MESSAGE: usize = 128 * 1024;
 
     fn wide(text: &str) -> Vec<u16> {
-        OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     /// 這個行程該用的管道名稱（讀環境變數與登入工作階段編號；查不到編號用 0）。
@@ -204,7 +210,13 @@ mod win {
         let mut written = 0u32;
         // SAFETY: 緩衝區與長度一致，`written` 是有效的輸出位址，同步寫入不用 OVERLAPPED。
         let ok = unsafe {
-            WriteFile(handle.0, bytes.as_ptr(), bytes.len() as u32, &mut written, std::ptr::null_mut())
+            WriteFile(
+                handle.0,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
         };
         ok != 0 && written as usize == bytes.len()
     }
@@ -250,7 +262,12 @@ mod win {
     impl std::error::Error for ServerError {}
 
     fn create_instance(path: &[u16], first: bool) -> Result<Handle, ServerError> {
-        let open_mode = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+        let open_mode = PIPE_ACCESS_DUPLEX
+            | if first {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
         // SAFETY: `path` 以 0 結尾；預設安全性描述元（空指標）。
         let handle = unsafe {
             CreateNamedPipeW(
@@ -270,7 +287,9 @@ mod win {
             if first && code == ERROR_ACCESS_DENIED {
                 return Err(ServerError::AlreadyRunning);
             }
-            return Err(ServerError::Os(std::io::Error::from_raw_os_error(code as i32)));
+            return Err(ServerError::Os(std::io::Error::from_raw_os_error(
+                code as i32,
+            )));
         }
         Ok(Handle(handle))
     }
@@ -285,7 +304,14 @@ mod win {
             let mut available = 0u32;
             // SAFETY: 只查可讀位元組數，其餘輸出參數給空指標。
             let ok = unsafe {
-                PeekNamedPipe(pipe.0, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut available, std::ptr::null_mut())
+                PeekNamedPipe(
+                    pipe.0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
             };
             if ok == 0 {
                 break; // 對方已關閉且資料讀完（ERROR_BROKEN_PIPE）或其他錯誤
@@ -297,7 +323,15 @@ mod win {
             let mut read = 0u32;
             let want = available.min(chunk.len() as u32);
             // SAFETY: 讀入長度不超過 `chunk`；PeekNamedPipe 保證有這麼多資料，不會卡住。
-            let ok = unsafe { ReadFile(pipe.0, chunk.as_mut_ptr(), want, &mut read, std::ptr::null_mut()) };
+            let ok = unsafe {
+                ReadFile(
+                    pipe.0,
+                    chunk.as_mut_ptr(),
+                    want,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
             if ok == 0 {
                 break; // 對方在兩次呼叫之間關閉（ERROR_BROKEN_PIPE）
             }
@@ -319,7 +353,10 @@ mod win {
 
     impl Server {
         /// 建立第一個管道實例（`FILE_FLAG_FIRST_PIPE_INSTANCE`：兩個行程同時冷啟動時只有一個搶得到）。
-        pub fn start(pipe: &str, deliver: impl Fn(String) + Send + 'static) -> Result<Self, ServerError> {
+        pub fn start(
+            pipe: &str,
+            deliver: impl Fn(String) + Send + 'static,
+        ) -> Result<Self, ServerError> {
             let path = wide(&pipe_path(pipe));
             let first = create_instance(&path, true)?;
             let stop = Arc::new(AtomicBool::new(false));
@@ -331,7 +368,11 @@ mod win {
                     .spawn(move || serve(first, &path, &stop, deliver))
                     .map_err(ServerError::Os)?
             };
-            Ok(Self { stop, path, thread: Some(thread) })
+            Ok(Self {
+                stop,
+                path,
+                thread: Some(thread),
+            })
         }
 
         /// 停止接新連線（晚到的轉交會連不上，改成自己開視窗）。
@@ -395,7 +436,11 @@ mod tests {
     fn pipe_name_uses_session_or_override() {
         // 原標籤：管道名稱帶登入工作階段編號／MDREADER_PIPE_NAME 環境變數會整個換掉管道名稱
         assert_eq!(pipe_name(None, 3), "readmd-rs.SingleInstance.3");
-        assert_eq!(pipe_name(Some(""), 0), "readmd-rs.SingleInstance.0", "空字串視為未設定");
+        assert_eq!(
+            pipe_name(Some(""), 0),
+            "readmd-rs.SingleInstance.0",
+            "空字串視為未設定"
+        );
         assert_eq!(pipe_name(Some("Test.42"), 3), "Test.42");
         assert_eq!(pipe_path("x"), r"\\.\pipe\x");
     }
@@ -407,8 +452,15 @@ mod tests {
         assert_eq!(encode(Some("C:/doc0.md")), b"C:/doc0.md\n");
         assert_eq!(decode(b"C:/doc0.md\n"), "C:/doc0.md");
         assert_eq!(decode(b"\n"), "");
-        assert_eq!(decode("D:/我的 文件/測試 檔.md\n".as_bytes()), "D:/我的 文件/測試 檔.md");
-        assert_eq!(decode(b"C:/a.md"), "C:/a.md", "沒有換行（對方先斷線）也交件");
+        assert_eq!(
+            decode("D:/我的 文件/測試 檔.md\n".as_bytes()),
+            "D:/我的 文件/測試 檔.md"
+        );
+        assert_eq!(
+            decode(b"C:/a.md"),
+            "C:/a.md",
+            "沒有換行（對方先斷線）也交件"
+        );
         assert_eq!(decode(b"  C:/a.md \r\n"), "C:/a.md");
         assert_eq!(decode(b"\xff\xfeabc\n"), "\u{FFFD}\u{FFFD}abc");
         assert_eq!(decode(b"a.md\nb.md\n"), "a.md\nb.md", "不拆行");
@@ -451,7 +503,11 @@ mod tests {
         let mut router = BurstRouter::default();
         router.handled("a.md", at(t, 1.0)); // 第一個檔案做了 1 秒才完成
         assert_eq!(router.route("b.md", at(t, 1.05)), Route::Background);
-        assert_eq!(router.route("b.md", at(t, 1.4)), Route::Foreground, "剛好 0.4 秒就算新的一批");
+        assert_eq!(
+            router.route("b.md", at(t, 1.4)),
+            Route::Foreground,
+            "剛好 0.4 秒就算新的一批"
+        );
     }
 
     #[test]
@@ -485,10 +541,18 @@ mod tests {
         let mut router = BurstRouter::default();
         router.begin();
         assert!(router.rendering());
-        assert_eq!(router.route("b.md", at(t, 5.0)), Route::Background, "還沒排好，多久都算同一批");
+        assert_eq!(
+            router.route("b.md", at(t, 5.0)),
+            Route::Background,
+            "還沒排好，多久都算同一批"
+        );
         router.handled("b.md", at(t, 5.0));
         assert!(router.rendering(), "後續檔案不會結束等待");
-        assert_eq!(router.route("", at(t, 5.0)), Route::Foreground, "空訊息照樣叫到前面");
+        assert_eq!(
+            router.route("", at(t, 5.0)),
+            Route::Foreground,
+            "空訊息照樣叫到前面"
+        );
         router.start_batch(at(t, 6.0));
         assert!(!router.rendering());
         assert_eq!(router.route("c.md", at(t, 6.3)), Route::Background);
@@ -512,21 +576,39 @@ mod tests {
             let name = unique_name("order");
             let received = Arc::new(Mutex::new(Vec::new()));
             let sink = Arc::clone(&received);
-            let mut server = Server::start(&name, move |text| sink.lock().unwrap().push(text)).unwrap();
+            let mut server =
+                Server::start(&name, move |text| sink.lock().unwrap().push(text)).unwrap();
             let mut slowest = Duration::ZERO;
             for i in 0..3 {
                 let start = Instant::now();
                 assert!(send_one(&name, Some(&format!("C:/doc{i}.md"))));
                 slowest = slowest.max(start.elapsed());
             }
-            assert!(wait_until(Duration::from_secs(2), || received.lock().unwrap().len() == 3));
-            assert_eq!(*received.lock().unwrap(), ["C:/doc0.md", "C:/doc1.md", "C:/doc2.md"]);
+            assert!(wait_until(Duration::from_secs(2), || received
+                .lock()
+                .unwrap()
+                .len()
+                == 3));
+            assert_eq!(
+                *received.lock().unwrap(),
+                ["C:/doc0.md", "C:/doc1.md", "C:/doc2.md"]
+            );
             assert!(slowest < Duration::from_millis(200), "最慢一次 {slowest:?}");
             assert!(send_one(&name, None));
             let long = format!("D:/{}/深/長/路徑.md", "a".repeat(200));
-            assert!(send_all(&name, &["D:/我的 文件/測試 檔.md".to_owned(), long.clone()]));
-            assert!(wait_until(Duration::from_secs(2), || received.lock().unwrap().len() == 6));
-            assert_eq!(received.lock().unwrap()[3..], ["".to_owned(), "D:/我的 文件/測試 檔.md".to_owned(), long]);
+            assert!(send_all(
+                &name,
+                &["D:/我的 文件/測試 檔.md".to_owned(), long.clone()]
+            ));
+            assert!(wait_until(Duration::from_secs(2), || received
+                .lock()
+                .unwrap()
+                .len()
+                == 6));
+            assert_eq!(
+                received.lock().unwrap()[3..],
+                ["".to_owned(), "D:/我的 文件/測試 檔.md".to_owned(), long]
+            );
             server.shutdown();
         }
 
@@ -535,17 +617,25 @@ mod tests {
             let name = unique_name("big");
             let received = Arc::new(Mutex::new(Vec::new()));
             let sink = Arc::clone(&received);
-            let mut server = Server::start(&name, move |text| sink.lock().unwrap().push(text)).unwrap();
+            let mut server =
+                Server::start(&name, move |text| sink.lock().unwrap().push(text)).unwrap();
             let huge = "x".repeat(super::super::win::MAX_MESSAGE + 1);
             let _ = send_one(&name, Some(&huge)); // 伺服器讀到上限就斷線，這邊寫入可能失敗
             assert!(send_one(&name, Some("C:/ok.md")));
-            assert!(wait_until(Duration::from_secs(3), || !received.lock().unwrap().is_empty()));
+            assert!(wait_until(Duration::from_secs(3), || !received
+                .lock()
+                .unwrap()
+                .is_empty()));
             std::thread::sleep(Duration::from_millis(50));
             assert_eq!(*received.lock().unwrap(), ["C:/ok.md"]);
             // 剛好在上限內的照收（路徑本身加一個換行）
             let fits = "y".repeat(super::super::win::MAX_MESSAGE - 1);
             assert!(send_one(&name, Some(&fits)));
-            assert!(wait_until(Duration::from_secs(3), || received.lock().unwrap().len() == 2));
+            assert!(wait_until(Duration::from_secs(3), || received
+                .lock()
+                .unwrap()
+                .len()
+                == 2));
             assert_eq!(received.lock().unwrap()[1].len(), fits.len());
             server.shutdown();
         }
@@ -554,7 +644,10 @@ mod tests {
         fn second_server_on_same_name_is_refused() {
             let name = unique_name("first");
             let _server = Server::start(&name, |_| {}).unwrap();
-            assert!(matches!(Server::start(&name, |_| {}), Err(ServerError::AlreadyRunning)));
+            assert!(matches!(
+                Server::start(&name, |_| {}),
+                Err(ServerError::AlreadyRunning)
+            ));
         }
 
         #[test]
@@ -566,7 +659,11 @@ mod tests {
             let start = Instant::now();
             assert!(!send_one(&name, Some("C:/none.md")));
             assert!(!send_all(&name, &["C:/none.md".to_owned()]));
-            assert!(start.elapsed() < Duration::from_millis(25), "{:?}", start.elapsed());
+            assert!(
+                start.elapsed() < Duration::from_millis(25),
+                "{:?}",
+                start.elapsed()
+            );
         }
     }
 }

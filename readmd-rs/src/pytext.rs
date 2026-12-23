@@ -41,7 +41,9 @@ mod tests {
 
     #[test]
     fn file_separator_chars_count_as_space() {
-        for c in ['\u{1c}', '\u{1d}', '\u{1e}', '\u{1f}', '\u{3000}', '\u{a0}', '\u{2028}', '\u{85}'] {
+        for c in [
+            '\u{1c}', '\u{1d}', '\u{1e}', '\u{1f}', '\u{3000}', '\u{a0}', '\u{2028}', '\u{85}',
+        ] {
             assert!(is_py_space(c), "{c:?}");
         }
         // 零寬空格兩邊都不算空白

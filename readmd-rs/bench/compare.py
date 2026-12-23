@@ -315,6 +315,15 @@ def rust_inprocess(docs: list[Path], runs: int) -> dict:
             results[record.pop("doc")] = record
         else:
             results["_startup"] = record
+    # 新行程第一次上色：app 冷啟動先畫沒上色的程式碼，顏色大約晚這麼久才出現（第一塊、全部）
+    for doc in docs:
+        firsts, alls = [], []
+        for _ in range(5):
+            out, _err = run_probe([str(RS_BENCH), "0", "", str(doc)], timeout=1800)
+            first, everything = json.loads(out.splitlines()[0])["cold_color_ms"]
+            firsts.append(first)
+            alls.append(everything)
+        results.get(doc.stem, {}).update({"cold_color_first": firsts, "cold_color_all": alls})
     return results
 
 

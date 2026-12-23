@@ -20,11 +20,15 @@ pub fn split_front_matter(text: &str) -> (Option<FrontMatter>, &str) {
     if py_rstrip(lines[0]) != "---" {
         return (None, text);
     }
-    let Some(close) = (1..lines.len()).find(|&i| matches!(py_rstrip(lines[i]), "---" | "...")) else {
+    let Some(close) = (1..lines.len()).find(|&i| matches!(py_rstrip(lines[i]), "---" | "..."))
+    else {
         return (None, text);
     };
     let inner = &lines[1..close];
-    if inner.iter().any(|raw| !py_strip(raw).is_empty() && !looks_like_yaml_line(raw)) {
+    if inner
+        .iter()
+        .any(|raw| !py_strip(raw).is_empty() && !looks_like_yaml_line(raw))
+    {
         return (None, text);
     }
     let rows = parse(inner);
@@ -78,21 +82,33 @@ fn strip_quotes(s: &str) -> &str {
 fn render_value(v: &str) -> String {
     let v = py_strip(v);
     if v.len() >= 2 && v.starts_with('[') && v.ends_with(']') {
-        let items: Vec<&str> = v[1..v.len() - 1].split(',').map(strip_quotes).filter(|x| !x.is_empty()).collect();
+        let items: Vec<&str> = v[1..v.len() - 1]
+            .split(',')
+            .map(strip_quotes)
+            .filter(|x| !x.is_empty())
+            .collect();
         return items.join("、");
     }
     strip_quotes(v).to_owned()
 }
 
 fn render_block(block: &[&str]) -> String {
-    let items: Vec<&str> = block.iter().copied().filter(|l| !py_strip(l).is_empty()).collect();
+    let items: Vec<&str> = block
+        .iter()
+        .copied()
+        .filter(|l| !py_strip(l).is_empty())
+        .collect();
     if items.is_empty() {
         return String::new();
     }
     let stripped: Vec<&str> = items.iter().map(|l| py_strip(l)).collect();
     if stripped.iter().all(|s| is_list_item(s)) {
         // 這裡不過濾空項（「-」單獨一行會留下空的一格），與行內清單不同，照原版
-        return stripped.iter().map(|s| strip_quotes(py_strip(&s[1..]))).collect::<Vec<_>>().join("、");
+        return stripped
+            .iter()
+            .map(|s| strip_quotes(py_strip(&s[1..])))
+            .collect::<Vec<_>>()
+            .join("、");
     }
     stripped.join("\n")
 }
@@ -103,7 +119,12 @@ fn parse(inner: &[&str]) -> Vec<(String, String)> {
     while i < inner.len() {
         let raw = inner[i];
         let s = py_strip(raw);
-        if s.is_empty() || s.starts_with('#') || is_indented(raw) || is_list_item(s) || !is_key_line(raw) {
+        if s.is_empty()
+            || s.starts_with('#')
+            || is_indented(raw)
+            || is_list_item(s)
+            || !is_key_line(raw)
+        {
             i += 1;
             continue;
         }
@@ -134,7 +155,10 @@ mod tests {
     use super::*;
 
     fn rows(text: &str) -> Vec<(String, String)> {
-        split_front_matter(text).0.map(|fm| fm.rows).unwrap_or_default()
+        split_front_matter(text)
+            .0
+            .map(|fm| fm.rows)
+            .unwrap_or_default()
     }
 
     fn pair(k: &str, v: &str) -> (String, String) {
@@ -145,21 +169,33 @@ mod tests {
     fn basic_key_values_become_a_table() {
         // 原標籤：front matter 基本鍵值顯示成小型屬性表
         let (fm, body) = split_front_matter("---\ntitle: 我的文章\nauthor: Sam\n---\n# 內文\n");
-        assert_eq!(fm.unwrap().rows, vec![pair("title", "我的文章"), pair("author", "Sam")]);
+        assert_eq!(
+            fm.unwrap().rows,
+            vec![pair("title", "我的文章"), pair("author", "Sam")]
+        );
         assert_eq!(body, "# 內文\n");
     }
 
     #[test]
     fn block_and_inline_lists_join_with_ideographic_comma() {
         // 原標籤：front matter 區塊清單與行內清單都以「、」併呈
-        assert_eq!(rows("---\ntags:\n  - python\n  - qt\n---\nx\n"), vec![pair("tags", "python、qt")]);
-        assert_eq!(rows("---\nlangs: [zh, en]\n---\nx\n"), vec![pair("langs", "zh、en")]);
+        assert_eq!(
+            rows("---\ntags:\n  - python\n  - qt\n---\nx\n"),
+            vec![pair("tags", "python、qt")]
+        );
+        assert_eq!(
+            rows("---\nlangs: [zh, en]\n---\nx\n"),
+            vec![pair("langs", "zh、en")]
+        );
     }
 
     #[test]
     fn paired_quotes_are_stripped() {
         // 原標籤：front matter 值的成對引號被剝除
-        assert_eq!(rows("---\ntitle: \"帶引號\"\n---\nx\n"), vec![pair("title", "帶引號")]);
+        assert_eq!(
+            rows("---\ntitle: \"帶引號\"\n---\nx\n"),
+            vec![pair("title", "帶引號")]
+        );
         assert_eq!(rows("---\na: 'x\n---\n"), vec![pair("a", "'x")]);
     }
 
@@ -188,7 +224,10 @@ mod tests {
     #[test]
     fn html_in_values_stays_literal() {
         // 原標籤：front matter 值裡的 HTML/Markdown 被 escape 不解析
-        assert_eq!(rows("---\ntitle: <b>粗</b>\n---\nx\n"), vec![pair("title", "<b>粗</b>")]);
+        assert_eq!(
+            rows("---\ntitle: <b>粗</b>\n---\nx\n"),
+            vec![pair("title", "<b>粗</b>")]
+        );
     }
 
     #[test]
@@ -242,20 +281,41 @@ mod tests {
     #[test]
     fn preserved_quirks() {
         // key: | 的區塊純量：值就是字面「|」，後面的縮排內容消失
-        assert_eq!(rows("---\ns: |\n  第一行\n  第二行\nn: 1\n---\n"), vec![pair("s", "|"), pair("n", "1")]);
+        assert_eq!(
+            rows("---\ns: |\n  第一行\n  第二行\nn: 1\n---\n"),
+            vec![pair("s", "|"), pair("n", "1")]
+        );
         // 行尾註解不剝
-        assert_eq!(rows("---\nk: v  # note\n---\n"), vec![pair("k", "v  # note")]);
+        assert_eq!(
+            rows("---\nk: v  # note\n---\n"),
+            vec![pair("k", "v  # note")]
+        );
         // 區塊清單的空項不過濾；行內清單的空項會過濾
-        assert_eq!(rows("---\nk:\n- a\n-\n- b\n---\n"), vec![pair("k", "a、、b")]);
+        assert_eq!(
+            rows("---\nk:\n- a\n-\n- b\n---\n"),
+            vec![pair("k", "a、、b")]
+        );
         assert_eq!(rows("---\nk: [a, , '']\n---\n"), vec![pair("k", "a")]);
         // 巢狀 map 與註解行都當多行內容
-        assert_eq!(rows("---\nk:\n  a: 1\n  # c\n---\n"), vec![pair("k", "a: 1\n# c")]);
+        assert_eq!(
+            rows("---\nk:\n  a: 1\n  # c\n---\n"),
+            vec![pair("k", "a: 1\n# c")]
+        );
         // 空值且後面沒有內容：仍成一列、值為空
-        assert_eq!(rows("---\nk:\nj: 2\n---\n"), vec![pair("k", ""), pair("j", "2")]);
+        assert_eq!(
+            rows("---\nk:\nj: 2\n---\n"),
+            vec![pair("k", ""), pair("j", "2")]
+        );
         // 引號內的逗號會被切壞
-        assert_eq!(rows("---\nk: [a, \"b, c\"]\n---\n"), vec![pair("k", "a、\"b、c\"")]);
+        assert_eq!(
+            rows("---\nk: [a, \"b, c\"]\n---\n"),
+            vec![pair("k", "a、\"b、c\"")]
+        );
         // 重複鍵各保留一列
-        assert_eq!(rows("---\na: 1\na: 2\n---\n"), vec![pair("a", "1"), pair("a", "2")]);
+        assert_eq!(
+            rows("---\na: 1\na: 2\n---\n"),
+            vec![pair("a", "1"), pair("a", "2")]
+        );
     }
 
     #[test]

@@ -10,17 +10,19 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::text::{CharIndex, LayoutJob, TextFormat};
-use eframe::egui::{Align as HAlign, Color32, FontFamily, FontId, Galley, Pos2, Rect, Stroke, Vec2, pos2, vec2};
-use eframe::epaint::text::FontsView;
+use eframe::egui::{
+    Align as HAlign, Color32, FontFamily, FontId, Galley, Pos2, Rect, Stroke, Vec2, pos2, vec2,
+};
+use eframe::epaint::text::{FontsView, PlacedRow};
 
 use crate::config;
 use crate::highlight;
-use crate::markdown::{Align, Block, Chunk, DefItem, Document, Image, Inline, NoticeKind};
+use crate::markdown::{Align, Block, DefItem, Document, Image, Inline, NoticeKind, OBJECT};
 use crate::theme::{Palette, Theme};
 
 /// 粗體字型家族的名稱（`fonts.rs` 註冊）。
@@ -34,6 +36,8 @@ enum Role {
     Body,
     /// 緊湊清單裡沒有 `<p>` 的文字：上下不留段落間距。
     Tight,
+    /// 只有一張圖片的段落（`<p class="imgblock">`）：有自己的上下邊距，行高不加倍。
+    Figure,
     Heading(u8),
     /// 程式產生的頁面的標題（`Block::PageTitle`）。
     PageTitle(u8),
@@ -52,7 +56,12 @@ enum Frame {
     Notice(NoticeKind),
     List,
     /// `last`：是清單的最後一項（原版會把清單的下邊距掛在這一項自己的文字上）。
-    Item { marker: Marker, task: Option<bool>, anchor: Option<String>, last: bool },
+    Item {
+        marker: Marker,
+        task: Option<bool>,
+        anchor: Option<String>,
+        last: bool,
+    },
     DefList,
     Definition,
     Footnotes,
@@ -68,11 +77,27 @@ enum TableKind {
 enum Node {
     Open(Frame),
     Close,
-    Text { role: Role, inline: Inline, unit: usize, id: Option<String> },
-    Image { image: Image, alone: bool },
-    Code { lang: String, lines: Vec<String>, first_unit: usize },
-    Table { kind: TableKind, aligns: Vec<Align>, cells: Vec<Vec<Inline>>, header: bool, first_unit: usize },
-    Rule { footnote: bool },
+    Text {
+        role: Role,
+        inline: Inline,
+        unit: usize,
+        id: Option<String>,
+    },
+    Code {
+        lang: String,
+        lines: Vec<String>,
+        first_unit: usize,
+    },
+    Table {
+        kind: TableKind,
+        aligns: Vec<Align>,
+        cells: Vec<Vec<Inline>>,
+        header: bool,
+        first_unit: usize,
+    },
+    Rule {
+        footnote: bool,
+    },
 }
 
 /// 攤平後的文件：排版的輸入，也是搜尋的資料來源。
@@ -83,17 +108,18 @@ pub struct Flat {
     pub units: Vec<String>,
     pub links: Vec<String>,
     pub has_code: bool,
-    pub has_images: bool,
     highlights: HighlightCache,
 }
 
 type Spans = Vec<(Range<usize>, highlight::Token)>;
+type HighlightKey = (usize, bool);
 
-/// 程式碼區塊的高亮結果：(區塊的第一個文字單位, 是否深色) → 每一段的範圍與顏色。
+/// 程式碼區塊的高亮結果，跨執行緒共用。鍵是 (區塊的第一個文字單位, 是否深色) → 每一段的範圍與顏色
+/// （沒標語言、不認得的語言是 `None`，維持純文字）。
 /// syntect 很慢（一份 40 KB 的程式碼要兩百多毫秒），改寬度、字級時重排不必重跑；
 /// 換主題第一次要算，之後兩種主題都有了。原版也是每個主題的 HTML 各快取一份。
 #[derive(Default)]
-struct HighlightCache(Mutex<HashMap<(usize, bool), Arc<Spans>>>);
+struct HighlightCache(Mutex<HashMap<HighlightKey, Option<Arc<Spans>>>>);
 
 impl std::fmt::Debug for HighlightCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -104,7 +130,11 @@ impl std::fmt::Debug for HighlightCache {
 
 impl Flat {
     pub fn new(doc: Document) -> Self {
-        let mut flat = Self { links: doc.links, has_code: doc.has_code, ..Self::default() };
+        let mut flat = Self {
+            links: doc.links,
+            has_code: doc.has_code,
+            ..Self::default()
+        };
         flat.blocks(doc.blocks, 0);
         flat
     }
@@ -114,22 +144,78 @@ impl Flat {
         self.units.len() - 1
     }
 
-    /// 一個程式碼區塊的高亮（算過就用快取）。高亮資料還沒載好、或不認得這個語言時是 `None`。
-    fn highlighted(&self, first_unit: usize, lang: &str, code: &str, dark: bool) -> Option<Arc<Spans>> {
-        let highlighter = highlight::get()?;
-        if let Some(hit) = self.highlights.0.lock().ok().and_then(|cache| cache.get(&(first_unit, dark)).cloned()) {
-            return Some(hit);
+    /// 已經算好的高亮；還沒算是 `None`。
+    fn colors_ready(&self, first_unit: usize, dark: bool) -> Option<Option<Arc<Spans>>> {
+        self.highlights
+            .0
+            .lock()
+            .ok()?
+            .get(&(first_unit, dark))
+            .cloned()
+    }
+
+    /// 一個程式碼區塊的高亮：算過就用快取，否則現在算。
+    fn colors(
+        &self,
+        first_unit: usize,
+        lang: &str,
+        lines: &[String],
+        dark: bool,
+    ) -> Option<Arc<Spans>> {
+        if let Some(ready) = self.colors_ready(first_unit, dark) {
+            return ready;
         }
-        let spans = Arc::new(highlighter.highlight(code, lang, dark)?);
+        let spans = if lang.is_empty() {
+            None
+        } else {
+            highlight::get().highlight(&lines.join("\n"), lang, dark)
+        }
+        .map(Arc::new);
         if let Ok(mut cache) = self.highlights.0.lock() {
-            cache.insert((first_unit, dark), Arc::clone(&spans));
+            cache.insert((first_unit, dark), spans.clone());
         }
-        Some(spans)
+        spans
+    }
+
+    /// 在背景依文件順序替所有程式碼區塊上色，每算好一塊呼叫一次 `done`（畫面再用 `Layout::apply_colors` 補上）。
+    /// 文件換掉、分頁關掉（`Flat` 沒人用了）就停。執行緒開不起來回 `false`。
+    pub fn color_in_background(
+        self: &Arc<Self>,
+        dark: bool,
+        done: impl Fn() + Send + 'static,
+    ) -> bool {
+        let flat = Arc::downgrade(self);
+        let work = move || {
+            for at in 0.. {
+                let Some(flat) = flat.upgrade() else { return };
+                match flat.nodes.get(at) {
+                    Some(Node::Code {
+                        lang,
+                        lines,
+                        first_unit,
+                    }) => {
+                        flat.colors(*first_unit, lang, lines, dark);
+                        done();
+                    }
+                    Some(_) => {}
+                    None => return,
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("readmd-colors".into())
+            .spawn(work)
+            .is_ok()
     }
 
     fn text(&mut self, role: Role, inline: Inline, id: Option<String>) {
         let unit = self.unit(&inline.text);
-        self.nodes.push(Node::Text { role, inline, unit, id });
+        self.nodes.push(Node::Text {
+            role,
+            inline,
+            unit,
+            id,
+        });
     }
 
     fn blocks(&mut self, blocks: Vec<Block>, list_depth: usize) {
@@ -140,25 +226,27 @@ impl Flat {
 
     fn block(&mut self, block: Block, depth: usize) {
         match block {
-            Block::Heading { level, id, content } => self.text(Role::Heading(level), content, Some(id)),
+            Block::Heading { level, id, content } => {
+                self.text(Role::Heading(level), content, Some(id))
+            }
             Block::PageTitle { level, content } => self.text(Role::PageTitle(level), content, None),
-            Block::Paragraph { chunks, tight } => {
-                let alone = chunks.len() == 1 && matches!(chunks[0], Chunk::Image(ref i) if i.link.is_none());
-                for chunk in chunks {
-                    match chunk {
-                        Chunk::Text(inline) => self.text(if tight { Role::Tight } else { Role::Body }, inline, None),
-                        Chunk::Image(image) => {
-                            self.has_images = true;
-                            self.nodes.push(Node::Image { image, alone });
-                        }
-                    }
-                }
+            Block::Paragraph { content, tight } => {
+                let role = match (tight, content.is_lone_image()) {
+                    (true, _) => Role::Tight,
+                    (false, true) => Role::Figure,
+                    (false, false) => Role::Body,
+                };
+                self.text(role, content, None);
             }
             Block::Code { lang, code } => {
                 let lines: Vec<String> = code.split('\n').map(str::to_owned).collect();
                 let first_unit = self.units.len();
                 self.units.extend(lines.iter().cloned());
-                self.nodes.push(Node::Code { lang, lines, first_unit });
+                self.nodes.push(Node::Code {
+                    lang,
+                    lines,
+                    first_unit,
+                });
             }
             Block::Quote(inner) => self.framed(Frame::Quote, inner, depth),
             Block::Notice { kind, blocks } => self.framed(Frame::Notice(kind), blocks, depth),
@@ -170,18 +258,35 @@ impl Flat {
                         Some(first) => Marker::Number(first + i as u64),
                         None => Marker::Bullet(depth),
                     };
-                    let frame = Frame::Item { marker, task: item.task, anchor: None, last: i + 1 == count };
+                    let frame = Frame::Item {
+                        marker,
+                        task: item.task,
+                        anchor: None,
+                        last: i + 1 == count,
+                    };
                     self.framed(frame, item.blocks, depth + 1);
                 }
                 self.nodes.push(Node::Close);
             }
-            Block::Table { aligns, header, rows } => {
+            Block::Table {
+                aligns,
+                header,
+                rows,
+            } => {
                 let cells: Vec<Vec<Inline>> = std::iter::once(header).chain(rows).collect();
                 self.table(TableKind::Data, aligns, cells, true);
             }
             Block::FrontMatter(rows) => {
-                let cells = rows.into_iter().map(|(k, v)| vec![Inline::plain(&k), Inline::plain(&v)]).collect();
-                self.table(TableKind::FrontMatter, vec![Align::None, Align::None], cells, false);
+                let cells = rows
+                    .into_iter()
+                    .map(|(k, v)| vec![Inline::plain(&k), Inline::plain(&v)])
+                    .collect();
+                self.table(
+                    TableKind::FrontMatter,
+                    vec![Align::None, Align::None],
+                    cells,
+                    false,
+                );
             }
             Block::Rule => self.nodes.push(Node::Rule { footnote: false }),
             Block::DefList(items) => {
@@ -220,12 +325,24 @@ impl Flat {
         self.nodes.push(Node::Close);
     }
 
-    fn table(&mut self, kind: TableKind, aligns: Vec<Align>, cells: Vec<Vec<Inline>>, header: bool) {
+    fn table(
+        &mut self,
+        kind: TableKind,
+        aligns: Vec<Align>,
+        cells: Vec<Vec<Inline>>,
+        header: bool,
+    ) {
         let first_unit = self.units.len();
         for cell in cells.iter().flatten() {
             self.units.push(cell.text.clone());
         }
-        self.nodes.push(Node::Table { kind, aligns, cells, header, first_unit });
+        self.nodes.push(Node::Table {
+            kind,
+            aligns,
+            cells,
+            header,
+            first_unit,
+        });
     }
 }
 
@@ -248,9 +365,18 @@ pub enum Paint {
     Fill(Color32),
     /// 實線框（表格格線）。
     Frame(Color32),
-    Image { path: PathBuf, link: Option<u32> },
-    Broken { title: Arc<Galley>, path: Arc<Galley>, link: Option<u32> },
-    Checkbox { checked: bool },
+    Image {
+        path: PathBuf,
+        link: Option<u32>,
+    },
+    Broken {
+        title: Arc<Galley>,
+        path: Arc<Galley>,
+        link: Option<u32>,
+    },
+    Checkbox {
+        checked: bool,
+    },
     /// 清單的圓點（實心圓，畫滿這個矩形）。
     Bullet(Color32),
 }
@@ -276,6 +402,8 @@ pub struct Env<'a> {
     pub pixels_per_point: f32,
     /// 讀圖片尺寸（只讀檔頭）；讀不到回 `None`。
     pub image_size: &'a mut dyn FnMut(&Path) -> Option<(u32, u32)>,
+    /// 程式碼現在就上色；否則還沒算好的先畫成純文字，之後用 `Layout::apply_colors` 補。
+    pub color_now: bool,
 }
 
 impl Env<'_> {
@@ -347,6 +475,8 @@ pub struct Layout {
     /// Qt 會在那裡補一個高度 0 的空區塊，表格的下邊距和下一塊的上邊距才會相加；分隔線後面沒有。
     tight_after_table: bool,
     stack: Vec<Open>,
+    /// 還沒上色的程式碼區塊（節點編號）。
+    uncolored: Vec<usize>,
     done: bool,
 }
 
@@ -390,7 +520,11 @@ const FRONT_MATTER_MARGIN: (f32, f32) = (3.0, 18.0); // table.frontmatter 0.20em
 fn column_widths(minimum: &[f32], maximum: &[f32], available: f32) -> Vec<f32> {
     let fixed = |v: f32| (f64::from(v).ceil() * 64.0) as i64;
     let mut widths: Vec<i64> = minimum.iter().map(|&w| fixed(w)).collect();
-    let limits: Vec<i64> = maximum.iter().zip(&widths).map(|(&w, &min)| fixed(w).max(min)).collect();
+    let limits: Vec<i64> = maximum
+        .iter()
+        .zip(&widths)
+        .map(|(&w, &min)| fixed(w).max(min))
+        .collect();
     let columns = widths.len() as i64;
     let mut remaining = fixed(available) - widths.iter().sum::<i64>();
     let mut last = remaining;
@@ -440,6 +574,7 @@ impl Layout {
             root_fresh: true,
             tight_after_table: false,
             stack: Vec::new(),
+            uncolored: Vec::new(),
             done: false,
         }
     }
@@ -455,7 +590,13 @@ impl Layout {
     }
 
     /// 從上次停下的地方接著排；`budget` 用完就停（至少排一個節點）。回傳是否排完。
-    pub fn advance(&mut self, fonts: &mut FontsView<'_>, flat: &Flat, env: &mut Env<'_>, budget: Duration) -> bool {
+    pub fn advance(
+        &mut self,
+        fonts: &mut FontsView<'_>,
+        flat: &Flat,
+        env: &mut Env<'_>,
+        budget: Duration,
+    ) -> bool {
         if self.done {
             return true;
         }
@@ -474,10 +615,71 @@ impl Layout {
     }
 
     /// 排到某個文字單位為止（搜尋跳轉、錨點跳轉前要先排到那裡）。
-    pub fn advance_to_unit(&mut self, fonts: &mut FontsView<'_>, flat: &Flat, env: &mut Env<'_>, unit: usize) {
+    pub fn advance_to_unit(
+        &mut self,
+        fonts: &mut FontsView<'_>,
+        flat: &Flat,
+        env: &mut Env<'_>,
+        unit: usize,
+    ) {
         while !self.done && self.unit_items.get(unit).is_some_and(Option::is_none) {
             self.advance(fonts, flat, env, Duration::from_millis(50));
         }
+    }
+
+    /// 有排好但還沒上色的程式碼。
+    pub fn awaits_colors(&self) -> bool {
+        !self.uncolored.is_empty()
+    }
+
+    /// 背景算好的顏色補到已經排好的程式碼上。只換顏色（和斜體），位置不變。
+    /// 斜體的註解剛好在行尾時可能多折一行，後面的東西要跟著往下移：這時回 `true`，要整份重排。
+    pub fn apply_colors(&mut self, fonts: &mut FontsView<'_>, flat: &Flat, theme: Theme) -> bool {
+        let mut moved = false;
+        for at in std::mem::take(&mut self.uncolored) {
+            let Node::Code {
+                lines, first_unit, ..
+            } = &flat.nodes[at]
+            else {
+                continue;
+            };
+            let Some(colors) = flat.colors_ready(*first_unit, theme == Theme::Dark) else {
+                self.uncolored.push(at);
+                continue;
+            };
+            let Some(spans) = colors else {
+                continue;
+            };
+            let mut placed = self.unit_items[*first_unit..][..lines.len()]
+                .iter()
+                .flatten()
+                .copied()
+                .peekable();
+            let Some((plain, wrap)) =
+                placed
+                    .peek()
+                    .and_then(|&index| match &self.items[index].paint {
+                        Paint::Text(text) => {
+                            Some((text.job.sections[0].format.clone(), text.job.wrap.max_width))
+                        }
+                        _ => None,
+                    })
+            else {
+                continue;
+            };
+            for (job, index) in code_jobs(lines, Some(&spans), &plain, wrap)
+                .into_iter()
+                .zip(placed)
+            {
+                if let Paint::Text(text) = &mut self.items[index].paint {
+                    let galley = spread_rows(fonts, job.clone(), CODE_LINE_HEIGHT, 0.0, &[]).galley;
+                    moved |= galley.rows.len() != text.galley.rows.len();
+                    text.galley = galley;
+                    text.job = Arc::new(job);
+                }
+            }
+        }
+        moved
     }
 
     /// 和 `[top, bottom]` 相交的項目與它們的索引（依文件順序）。
@@ -492,10 +694,24 @@ impl Layout {
     }
 
     fn push(&mut self, rect: Rect, paint: Paint) -> usize {
-        let bottom = self.max_bottom.last().copied().unwrap_or(f32::MIN).max(rect.max.y);
+        let bottom = self
+            .max_bottom
+            .last()
+            .copied()
+            .unwrap_or(f32::MIN)
+            .max(rect.max.y);
         self.items.push(Item { rect, paint });
         self.max_bottom.push(bottom);
         self.items.len() - 1
+    }
+
+    /// 放好幾個項目，依頂端由上往下：`visible` 遇到頂端超過畫面下緣的項目就停，
+    /// 矮的圖片、核取方塊（貼著基線，頂端比較低）要放在高的後面。
+    fn push_sorted(&mut self, mut placed: Vec<(Rect, Paint)>) {
+        placed.sort_by(|(a, _), (b, _)| a.min.y.total_cmp(&b.min.y));
+        for (rect, paint) in placed {
+            self.push(rect, paint);
+        }
     }
 
     /// 背景與色條撐到目前位置（容器還沒關時，每次停下也要撐，畫面才不會缺一截）。
@@ -514,11 +730,17 @@ impl Layout {
     }
 
     fn frame_x(&self) -> (f32, f32) {
-        self.stack.last().map_or((DOC_MARGIN_X, self.width), |o| (o.x, o.width))
+        self.stack
+            .last()
+            .map_or((DOC_MARGIN_X, self.width), |o| (o.x, o.width))
     }
 
     fn color(&self, palette: &Palette) -> Color32 {
-        self.stack.iter().rev().find_map(|o| o.color).unwrap_or(palette.text)
+        self.stack
+            .iter()
+            .rev()
+            .find_map(|o| o.color)
+            .unwrap_or(palette.text)
     }
 
     /// 在引用裡（原版 `td.quotecell p` 有自己的上下邊距）。
@@ -531,9 +753,19 @@ impl Layout {
     fn begin_block(&mut self, margin_top: f32) -> f32 {
         self.start_document();
         // 儲存格（或文件）裡的第一塊：上邊距連同外層清單併進來的都不算
-        let cell_fresh = self.stack.iter().rev().find(|o| o.cell).map_or(self.root_fresh, |o| o.fresh);
+        let cell_fresh = self
+            .stack
+            .iter()
+            .rev()
+            .find(|o| o.cell)
+            .map_or(self.root_fresh, |o| o.fresh);
         let skip_top = cell_fresh || self.tight_after_table;
-        self.y += self.hard + if skip_top { 0.0 } else { self.pending.max(margin_top) };
+        self.y += self.hard
+            + if skip_top {
+                0.0
+            } else {
+                self.pending.max(margin_top)
+            };
         self.settle()
     }
 
@@ -581,10 +813,24 @@ impl Layout {
         match node {
             Node::Open(frame) => self.open(fonts, frame, env),
             Node::Close => self.close(),
-            Node::Text { role, inline, unit, id } => self.text(fonts, *role, inline, *unit, id.as_deref(), env),
-            Node::Image { image, alone } => self.image(fonts, image, *alone, env),
-            Node::Code { lang, lines, first_unit } => self.code(fonts, flat, lang, lines, *first_unit, env),
-            Node::Table { kind, aligns, cells, header, first_unit } => {
+            Node::Text {
+                role,
+                inline,
+                unit,
+                id,
+            } => self.text(fonts, *role, inline, *unit, id.as_deref(), env),
+            Node::Code {
+                lang,
+                lines,
+                first_unit,
+            } => self.code(fonts, flat, lang, lines, *first_unit, env),
+            Node::Table {
+                kind,
+                aligns,
+                cells,
+                header,
+                first_unit,
+            } => {
                 self.table(fonts, *kind, aligns, cells, *header, *first_unit, env);
             }
             Node::Rule { footnote } => {
@@ -593,10 +839,24 @@ impl Layout {
                 let (x, width) = self.frame_x();
                 // 原版的分隔線是空儲存格的下框線：儲存格裡有一個空行（td.rulecell 的 font-size: 0.10em
                 // 在 Qt 裡沒有作用，所以是內文字級的一整行）
-                let empty = LayoutJob::simple_singleline(String::new(), FontId::proportional(env.font_px()), Color32::TRANSPARENT);
-                let pitch = spread_rows(fonts, empty, env.line_height_percent as f32 / 100.0, 0.0).height;
+                let empty = LayoutJob::simple_singleline(
+                    String::new(),
+                    FontId::proportional(env.font_px()),
+                    Color32::TRANSPARENT,
+                );
+                let pitch = spread_rows(
+                    fonts,
+                    empty,
+                    env.line_height_percent as f32 / 100.0,
+                    0.0,
+                    &[],
+                )
+                .height;
                 let line = y + cell_height(pitch);
-                self.push(Rect::from_min_size(pos2(x, line), vec2(width, 1.0)), Paint::Fill(env.palette().border));
+                self.push(
+                    Rect::from_min_size(pos2(x, line), vec2(width, 1.0)),
+                    Paint::Fill(env.palette().border),
+                );
                 self.end_table(line + 1.0, RULE_MARGIN.1);
                 // 原版的 HTML 在分隔線的 </table> 後面沒有空白，Qt 不會在它後面補空區塊：
                 // 接著的一般區塊，上邊距不算（後面是表格型區塊就照加）
@@ -626,7 +886,10 @@ impl Layout {
         match frame {
             Frame::Quote => {
                 let top = self.begin_table(QUOTE_MARGIN.0, false);
-                open.stretch.push(self.push(Rect::from_min_size(pos2(x, top), vec2(4.0, 0.0)), Paint::Fill(palette.quote_bar)));
+                open.stretch.push(self.push(
+                    Rect::from_min_size(pos2(x, top), vec2(4.0, 0.0)),
+                    Paint::Fill(palette.quote_bar),
+                ));
                 open.x = x + 4.0 + 18.0;
                 open.width = (width - 4.0 - 36.0).max(40.0);
                 open.color = Some(palette.quote_text);
@@ -638,9 +901,19 @@ impl Layout {
             }
             Frame::Notice(kind @ (NoticeKind::Info | NoticeKind::Warn)) => {
                 let top = self.begin_table(NOTICE_MARGIN.0, false);
-                let (bar, pad_y) = if *kind == NoticeKind::Info { (palette.accent, 10.0) } else { (palette.warn_bar, 8.0) };
-                open.stretch.push(self.push(Rect::from_min_size(pos2(x, top), vec2(width, 0.0)), Paint::Fill(palette.code_bg)));
-                open.stretch.push(self.push(Rect::from_min_size(pos2(x, top), vec2(4.0, 0.0)), Paint::Fill(bar)));
+                let (bar, pad_y) = if *kind == NoticeKind::Info {
+                    (palette.accent, 10.0)
+                } else {
+                    (palette.warn_bar, 8.0)
+                };
+                open.stretch.push(self.push(
+                    Rect::from_min_size(pos2(x, top), vec2(width, 0.0)),
+                    Paint::Fill(palette.code_bg),
+                ));
+                open.stretch.push(self.push(
+                    Rect::from_min_size(pos2(x, top), vec2(4.0, 0.0)),
+                    Paint::Fill(bar),
+                ));
                 open.x = x + 4.0 + 18.0;
                 open.width = (width - 4.0 - 36.0).max(40.0);
                 open.cell = true;
@@ -695,7 +968,9 @@ impl Layout {
         match open.frame {
             Frame::Quote | Frame::Notice(NoticeKind::Info | NoticeKind::Warn) => {
                 // 儲存格裡最後一塊的下邊距不算；最後一塊是表格型區塊時它的下邊距照加
-                self.y = open.content_top + cell_height(self.y + self.hard - open.content_top) + open.padding_bottom;
+                self.y = open.content_top
+                    + cell_height(self.y + self.hard - open.content_top)
+                    + open.padding_bottom;
                 for &index in &open.stretch {
                     self.items[index].rect.max.y = self.y;
                 }
@@ -733,16 +1008,30 @@ impl Layout {
             Marker::Bullet(_) => {
                 let size = metrics.line_spacing() / 3.0;
                 let top = y + metrics.height() / 2.0 - size / 2.0;
-                self.push(Rect::from_min_size(pos2(x - metrics.space - size, top), Vec2::splat(size)), Paint::Bullet(color));
+                self.push(
+                    Rect::from_min_size(pos2(x - metrics.space - size, top), Vec2::splat(size)),
+                    Paint::Bullet(color),
+                );
                 return;
             }
             Marker::Number(n) => format!("{n}."),
         };
         let job = LayoutJob::simple_singleline(text, FontId::proportional(env.font_px()), color);
         let galley = fonts.layout_job(job);
-        let pos = pos2(x - metrics.space - galley.size().x, y + (row_height - galley.size().y) / 2.0);
+        let pos = pos2(
+            x - metrics.space - galley.size().x,
+            y + (row_height - galley.size().y) / 2.0,
+        );
         let job = Arc::new((*galley.job).clone());
-        self.push(Rect::from_min_size(pos, galley.size()), Paint::Text(TextItem { galley, job, unit: None, links: Vec::new() }));
+        self.push(
+            Rect::from_min_size(pos, galley.size()),
+            Paint::Text(TextItem {
+                galley,
+                job,
+                unit: None,
+                links: Vec::new(),
+            }),
+        );
     }
 
     fn task_box(&self) -> Option<bool> {
@@ -757,7 +1046,15 @@ impl Layout {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn text(&mut self, fonts: &mut FontsView<'_>, role: Role, inline: &Inline, unit: usize, id: Option<&str>, env: &mut Env<'_>) {
+    fn text(
+        &mut self,
+        fonts: &mut FontsView<'_>,
+        role: Role,
+        inline: &Inline,
+        unit: usize,
+        id: Option<&str>,
+        env: &mut Env<'_>,
+    ) {
         let palette = env.palette();
         let em = env.font_px();
         let (x, width) = self.frame_x();
@@ -771,13 +1068,21 @@ impl Layout {
             wrap: width,
             leading: 0.0,
         };
+        if role == Role::Figure {
+            style.line_height = 1.0;
+        }
         let headrule = matches!(role, Role::Heading(1 | 2));
         let (margin_top, margin_bottom) = match role {
-            Role::Body if self.in_quote() => QUOTE_P_MARGIN,
+            Role::Body | Role::Figure if self.in_quote() => QUOTE_P_MARGIN,
             Role::Body => P_MARGIN,
+            Role::Figure => IMAGE_MARGIN,
             Role::Tight | Role::DefTitle => (0.0, 0.0),
             Role::Heading(level) => {
-                style.size = if level == 6 { env.h6_px() } else { env.px(heading_scale(level)) };
+                style.size = if level == 6 {
+                    env.h6_px()
+                } else {
+                    env.px(heading_scale(level))
+                };
                 style.bold = true;
                 style.line_height = 1.28;
                 if level == 6 {
@@ -798,18 +1103,29 @@ impl Layout {
         };
         // 任務清單的核取方塊在原版是行首的行內圖片（底部貼齊基線），字緊接在它後面
         let task = self.task_box();
-        let checkbox = if task.is_some() { qt_image_extent(CHECKBOX, env.pixels_per_point) } else { 0.0 };
+        let checkbox = if task.is_some() {
+            qt_image_extent(CHECKBOX, env.pixels_per_point)
+        } else {
+            0.0
+        };
         style.leading = checkbox;
-        let (job, links) = inline_job(inline, &style);
-        let Rows { galley, height: pitch, first_ascent } = spread_rows(fonts, job.clone(), style.line_height, checkbox);
-        let y = if headrule { self.begin_table(margin_top, false) } else { self.begin_block(margin_top) };
-        let row_height = galley.rows.first().map_or(galley.size().y, |r| r.rect().height());
-        let first_row_y = galley.rows.first().map_or(0.0, |r| r.pos.y);
-        self.place_marker(fonts, y + first_row_y, row_height, env);
-        if let Some(checked) = task {
-            let box_y = y + (first_ascent - checkbox).max(0.0);
-            self.push(Rect::from_min_size(pos2(x, box_y), Vec2::splat(checkbox)), Paint::Checkbox { checked });
-        }
+        let pictures = measure_pictures(fonts, inline, width, env);
+        let (job, links) = inline_job(inline, &style, &pictures);
+        let Rows {
+            galley,
+            height: pitch,
+            baselines,
+        } = spread_rows(fonts, job.clone(), style.line_height, checkbox, &pictures);
+        let y = if headrule {
+            self.begin_table(margin_top, false)
+        } else {
+            self.begin_block(margin_top)
+        };
+        let row_height = galley
+            .rows
+            .first()
+            .map_or(galley.size().y, |r| r.rect().height());
+        self.place_marker(fonts, y, row_height, env);
         if let Some(id) = id {
             self.anchors.insert(id.to_owned(), y);
         }
@@ -820,56 +1136,45 @@ impl Layout {
         }
         let size = galley.size();
         let height = pitch.max(size.y);
+        let mut placed = place_pictures(
+            &galley,
+            &baselines,
+            pictures,
+            pos2(x, y),
+            env.pixels_per_point,
+        );
+        if let Some(checked) = task {
+            // 方塊和行內圖片一樣坐在基線上（第一行的高度已經把它算進去）
+            let box_y = y + baselines
+                .first()
+                .map_or(0.0, |baseline| baseline - checkbox);
+            placed.push((
+                Rect::from_min_size(pos2(x, box_y), Vec2::splat(checkbox)),
+                Paint::Checkbox { checked },
+            ));
+        }
         let index = self.push(
             Rect::from_min_size(pos2(x, y), vec2(size.x, height)),
-            Paint::Text(TextItem { galley, job: Arc::new(job), unit: Some(unit), links }),
+            Paint::Text(TextItem {
+                galley,
+                job: Arc::new(job),
+                unit: Some(unit),
+                links,
+            }),
         );
         self.unit_items[unit] = Some(index);
+        self.push_sorted(placed);
         let bottom = y + height;
         if headrule {
             // 原版 h1、h2 包在儲存格裡，底線是儲存格的下框線（padding-bottom 6px）
             let line = y + cell_height(height) + HEADRULE_PAD;
-            self.push(Rect::from_min_size(pos2(x, line), vec2(width, 1.0)), Paint::Fill(palette.border));
+            self.push(
+                Rect::from_min_size(pos2(x, line), vec2(width, 1.0)),
+                Paint::Fill(palette.border),
+            );
             self.end_table(line + 1.0, margin_bottom);
         } else {
             self.end_block(bottom, margin_bottom);
-        }
-    }
-
-    fn image(&mut self, fonts: &mut FontsView<'_>, image: &Image, alone: bool, env: &mut Env<'_>) {
-        let palette = env.palette();
-        let em = env.font_px();
-        let (x, width) = self.frame_x();
-        let (top, bottom) = if alone { IMAGE_MARGIN } else { P_MARGIN };
-        let path = resolve_image(&image.src, env.base_dir);
-        let size = path.as_deref().and_then(|p| (env.image_size)(p));
-        let limit = (env.viewport_width - config::IMAGE_SIDE_RESERVE).min(width);
-        let y = self.begin_block(top);
-        self.place_marker(fonts, y, em, env);
-        match (path, size) {
-            (Some(path), Some((w, h))) if w > 0 && h > 0 => {
-                let (mut w, mut h) = (w as f32, h as f32);
-                if limit > config::IMAGE_MIN_LIMIT && w > limit {
-                    h = (h * limit / w).round();
-                    w = limit;
-                }
-                self.push(Rect::from_min_size(pos2(x, y), vec2(w, h)), Paint::Image { path, link: image.link });
-                self.end_block(y + h, bottom);
-            }
-            _ => {
-                let title_text = if image.alt.is_empty() { "找不到圖片" } else { &image.alt };
-                let title = fonts.layout_job(LayoutJob::simple_singleline(title_text.to_owned(), FontId::proportional(14.0), palette.text));
-                let path_text = fonts.layout_job(LayoutJob::simple_singleline(image.src.clone(), FontId::monospace(11.0), palette.text_muted));
-                let (pad, icon, gap) = (14.0, 24.0, 10.0);
-                let text_w = title.size().x.max(path_text.size().x);
-                let max_w = (env.viewport_width - config::IMAGE_SIDE_RESERVE).max(200.0).min(width);
-                let w = (pad + icon + gap + text_w.ceil() + pad).min(max_w).floor();
-                // 原版用 QFontMetrics.height() 量字高：14px 的微軟正黑體 UI 是 18、11px 的 Consolas 是 13
-                let h = pad + (BROKEN_TITLE_HEIGHT + 4.0 + BROKEN_PATH_HEIGHT).max(icon) + pad;
-                let (w, h) = (qt_image_extent(w, env.pixels_per_point), qt_image_extent(h, env.pixels_per_point));
-                self.push(Rect::from_min_size(pos2(x, y), vec2(w, h)), Paint::Broken { title, path: path_text, link: image.link });
-                self.end_block(y + h, bottom);
-            }
         }
     }
 
@@ -887,61 +1192,50 @@ impl Layout {
         let (x, width) = self.frame_x();
         let top = self.begin_table(CODE_MARGIN.0, false);
         self.place_marker(fonts, top, em * 1.6, env);
-        let background = self.push(Rect::from_min_size(pos2(x, top), vec2(width, 0.0)), Paint::Fill(palette.code_bg));
+        let background = self.push(
+            Rect::from_min_size(pos2(x, top), vec2(width, 0.0)),
+            Paint::Fill(palette.code_bg),
+        );
         let (pad_x, pad_y) = (16.0, 10.0);
         // 原版 pre 的 font-size: 0.88em 在 Qt 裡沒有作用，程式碼和內文一樣大
         let size = em;
         let wrap = (width - 2.0 * pad_x).max(40.0);
-        let code = lines.join("\n");
-        let colors = flat.highlighted(first_unit, lang, &code, env.theme == Theme::Dark);
+        let dark = env.theme == Theme::Dark;
+        let colors = if env.color_now {
+            Some(flat.colors(first_unit, lang, lines, dark))
+        } else {
+            flat.colors_ready(first_unit, dark)
+        };
+        if colors.is_none() {
+            self.uncolored.push(self.next - 1);
+        }
+        let plain = TextFormat {
+            font_id: FontId::monospace(size),
+            color: palette.text,
+            ..TextFormat::default()
+        };
         let mut y = top + pad_y;
-        let mut offset = 0;
-        let mut span = 0;
-        for (i, line) in lines.iter().enumerate() {
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = wrap;
-            let format = |color: Color32, italics: bool| TextFormat {
-                font_id: FontId::monospace(size),
-                color,
-                italics,
-                ..TextFormat::default()
-            };
-            match &colors {
-                Some(spans) => {
-                    let end = offset + line.len();
-                    while span < spans.len() && spans[span].0.end <= offset {
-                        span += 1;
-                    }
-                    let mut at = offset;
-                    let mut k = span;
-                    while at < end && k < spans.len() {
-                        let (range, token) = &spans[k];
-                        let piece_end = range.end.min(end);
-                        if piece_end > at {
-                            job.append(&code[at..piece_end], 0.0, format(token.color, token.italic));
-                            at = piece_end;
-                        }
-                        if range.end <= end {
-                            k += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if at < end {
-                        job.append(&code[at..end], 0.0, format(palette.text, false));
-                    }
-                }
-                None => job.append(line, 0.0, format(palette.text, false)),
-            }
-            if line.is_empty() {
-                job.append("", 0.0, format(palette.text, false));
-            }
-            offset += line.len() + 1;
-            let Rows { galley, height: pitch, .. } = spread_rows(fonts, job.clone(), CODE_LINE_HEIGHT, 0.0);
+        for (i, job) in code_jobs(lines, colors.flatten().as_deref(), &plain, wrap)
+            .into_iter()
+            .enumerate()
+        {
+            let Rows {
+                galley,
+                height: pitch,
+                ..
+            } = spread_rows(fonts, job.clone(), CODE_LINE_HEIGHT, 0.0, &[]);
             let rect = Rect::from_min_size(pos2(x + pad_x, y), vec2(galley.size().x, pitch));
             y += pitch;
             let unit = first_unit + i;
-            let index = self.push(rect, Paint::Text(TextItem { galley, job: Arc::new(job), unit: Some(unit), links: Vec::new() }));
+            let index = self.push(
+                rect,
+                Paint::Text(TextItem {
+                    galley,
+                    job: Arc::new(job),
+                    unit: Some(unit),
+                    links: Vec::new(),
+                }),
+            );
             self.unit_items[unit] = Some(index);
         }
         let y = top + pad_y + cell_height(y - top - pad_y) + pad_y;
@@ -993,7 +1287,8 @@ impl Layout {
         // 所以欄的最小寬度是最寬的那個字）
         let mut natural = vec![0.0f32; columns];
         let mut widest_char = vec![0.0f32; columns];
-        let jobs: Vec<Vec<(LayoutJob, Vec<LinkSpan>)>> = cells
+        type CellJob = (LayoutJob, Vec<LinkSpan>, Vec<Picture>);
+        let jobs: Vec<Vec<CellJob>> = cells
             .iter()
             .enumerate()
             .map(|(r, row)| {
@@ -1001,20 +1296,21 @@ impl Layout {
                     .enumerate()
                     .map(|(c, cell)| {
                         let style = style_for(r, c);
-                        let (mut job, links) = inline_job(cell, &style);
+                        let pictures = measure_pictures(fonts, cell, width, env);
+                        let (mut job, links) = inline_job(cell, &style, &pictures);
                         if monospace_key && c == 0 {
                             for section in &mut job.sections {
                                 section.format.font_id.family = FontFamily::Monospace;
                             }
                         }
                         let galley = fonts.layout_job(job.clone());
-                        // 字寬照 Qt 存成 1/64 像素（捨去）；不換行的寬度是一行裡字寬的總和
-                        let advance = |g: &eframe::epaint::text::Glyph| (g.advance_width * 64.0).floor() / 64.0;
-                        for row in &galley.rows {
-                            natural[c] = natural[c].max(row.glyphs.iter().map(advance).sum());
-                            widest_char[c] = row.glyphs.iter().map(advance).fold(widest_char[c], f32::max);
+                        // 不換行的寬度是一行裡字寬的總和
+                        for row in crate::wrap::flat_rows(&galley) {
+                            natural[c] = natural[c].max(row.width(&galley.job));
+                            widest_char[c] =
+                                row.widths.iter().copied().fold(widest_char[c], f32::max);
                         }
-                        (job, links)
+                        (job, links, pictures)
                     })
                     .collect()
             })
@@ -1039,8 +1335,16 @@ impl Layout {
         // 表格外圈的框線另外占位置：左右看兩端那一欄，上下看有沒有任何一欄有框線
         let (outer_left, outer_right) = (borders[0], borders[columns - 1]);
         let outer = borders.iter().copied().fold(0.0, f32::max);
-        let maximum: Vec<f32> = natural.iter().enumerate().map(|(c, w)| w + cell_extra(c)).collect();
-        let minimum: Vec<f32> = widest_char.iter().enumerate().map(|(c, w)| w + cell_extra(c)).collect();
+        let maximum: Vec<f32> = natural
+            .iter()
+            .enumerate()
+            .map(|(c, w)| w + cell_extra(c))
+            .collect();
+        let minimum: Vec<f32> = widest_char
+            .iter()
+            .enumerate()
+            .map(|(c, w)| w + cell_extra(c))
+            .collect();
         let col_widths = column_widths(&minimum, &maximum, width - outer_left - outer_right);
         let starts: Vec<f32> = col_widths
             .iter()
@@ -1057,11 +1361,15 @@ impl Layout {
         for (r, row) in jobs.into_iter().enumerate() {
             let mut galleys = Vec::with_capacity(row.len());
             let mut content_h: f32 = 0.0;
-            for (c, (mut job, links)) in row.into_iter().enumerate() {
+            for (c, (mut job, links, pictures)) in row.into_iter().enumerate() {
                 job.wrap.max_width = (col_widths[c] - cell_extra(c)).max(10.0);
-                let Rows { galley, height: pitch, .. } = spread_rows(fonts, job.clone(), lh, 0.0);
+                let Rows {
+                    galley,
+                    height: pitch,
+                    baselines,
+                } = spread_rows(fonts, job.clone(), lh, 0.0, &pictures);
                 content_h = content_h.max(cell_height(pitch) + borders[c]);
-                galleys.push((galley, job, links));
+                galleys.push((galley, job, links, pictures, baselines));
             }
             // 每格占「上下內距 + 內容 + 上下框線各半」，一列取最高的那格
             let row_h = content_h + 2.0 * pad_y;
@@ -1069,7 +1377,10 @@ impl Layout {
                 let header_cell = (header && r == 0) || (kind == TableKind::FrontMatter && c == 0);
                 if borders[c] > 0.0 {
                     // 框線畫在格線上：這格的左、上框線在內容區外 1px
-                    let cell = Rect::from_min_size(pos2(starts[c] - 1.0, row_y - 1.0), vec2(col_widths[c] + 1.0, row_h + 1.0));
+                    let cell = Rect::from_min_size(
+                        pos2(starts[c] - 1.0, row_y - 1.0),
+                        vec2(col_widths[c] + 1.0, row_h + 1.0),
+                    );
                     if header_cell {
                         self.push(cell.shrink(0.5), Paint::Fill(palette.table_header_bg));
                     }
@@ -1077,11 +1388,14 @@ impl Layout {
                 } else if header_cell {
                     // 沒框線的格子：底色鋪滿到隔壁的框線為止
                     let right = starts[c] + col_widths[c] - edges[c + 1];
-                    let area = Rect::from_min_max(pos2(starts[c], row_y), pos2(right, row_y + row_h));
+                    let area =
+                        Rect::from_min_max(pos2(starts[c], row_y), pos2(right, row_y + row_h));
                     self.push(area, Paint::Fill(palette.table_header_bg));
                 }
             }
-            for (c, (galley, job, links)) in galleys.into_iter().enumerate() {
+            // 圖片等整列的文字都放好再放（見 `push_sorted`）
+            let mut placed = Vec::new();
+            for (c, (galley, job, links, pictures, baselines)) in galleys.into_iter().enumerate() {
                 let inner = col_widths[c] - cell_extra(c);
                 let factor = match aligns.get(c) {
                     Some(Align::Center) => 0.5,
@@ -1090,16 +1404,39 @@ impl Layout {
                     _ if kind == TableKind::Data && header && r == 0 => 0.5,
                     _ => 0.0,
                 };
-                let galley = if factor > 0.0 && galley.rows.len() > 1 { align_rows(&galley, inner, factor) } else { galley };
+                let galley = if factor > 0.0 && galley.rows.len() > 1 {
+                    align_rows(&galley, inner, factor)
+                } else {
+                    galley
+                };
                 let offset = ((inner - galley.size().x) * factor).max(0.0);
                 let rect = Rect::from_min_size(
-                    pos2(starts[c] + pad_x + edges[c] / 2.0 + offset, row_y + pad_y + borders[c] / 2.0),
+                    pos2(
+                        starts[c] + pad_x + edges[c] / 2.0 + offset,
+                        row_y + pad_y + borders[c] / 2.0,
+                    ),
                     galley.size(),
                 );
-                let index = self.push(rect, Paint::Text(TextItem { galley, job: Arc::new(job), unit: Some(unit), links }));
+                placed.extend(place_pictures(
+                    &galley,
+                    &baselines,
+                    pictures,
+                    rect.min,
+                    env.pixels_per_point,
+                ));
+                let index = self.push(
+                    rect,
+                    Paint::Text(TextItem {
+                        galley,
+                        job: Arc::new(job),
+                        unit: Some(unit),
+                        links,
+                    }),
+                );
                 self.unit_items[unit] = Some(index);
                 unit += 1;
             }
+            self.push_sorted(placed);
             // 這列比欄數少的格子（不規則表格）也要占掉單位編號
             unit = first_unit + cells[..=r].iter().map(Vec::len).sum::<usize>();
             row_y += row_h;
@@ -1148,10 +1485,21 @@ fn font_metrics(fonts: &mut FontsView<'_>, px: f32) -> FontMetrics {
     let probe = fonts.layout_job(LayoutJob::single_section(" ".to_owned(), format));
     match probe.rows.first().and_then(|r| r.glyphs.first()) {
         Some(glyph) => {
-            let [ascent, descent, leading] = face_metrics(glyph.font_ascent, glyph.font_height, px, px);
-            FontMetrics { ascent, descent, leading, space: (glyph.advance_width * 64.0).floor() / 64.0 }
+            let [ascent, descent, leading] =
+                face_metrics(glyph.font_ascent, glyph.font_height, px, px);
+            FontMetrics {
+                ascent,
+                descent,
+                leading,
+                space: (glyph.advance_width * 64.0).floor() / 64.0,
+            }
         }
-        None => FontMetrics { ascent: px, descent: 0.0, leading: 0.0, space: px / 4.0 },
+        None => FontMetrics {
+            ascent: px,
+            descent: 0.0,
+            leading: 0.0,
+            space: px / 4.0,
+        },
     }
 }
 
@@ -1161,14 +1509,35 @@ fn font_metrics(fonts: &mut FontsView<'_>, px: f32) -> FontMetrics {
 /// 換行，下一行的 `>\data` 仍然和「目錄」同一塊，跟著有新細明體的行高）。一行的高度是它碰到的各塊裡
 /// （上升＋行距）的最大值加上下降的最大值。Qt 先把字級四捨五入成整數像素再量（22pt＝29.33px 照 29px 量），
 /// `size` 是這段文字的字級。egui 自己的列高不是這樣算的，不能直接用。
-fn row_heights(fonts: &mut FontsView<'_>, galley: &Galley, size: f32, object: f32) -> Vec<RowHeight> {
+///
+/// 行內圖片坐在基線上：高度和字的上升高度（含行距）取大，沒有下降。`lead` 是第一行開頭核取方塊的高度。
+/// Qt 沒有設定行內物件的行距，留著預設值 −1；最後一行以外的行高把行距直接加進去，所以圖片在那些行
+/// 少算 1 像素（最後一行只加正的行距）。
+fn row_heights(
+    fonts: &mut FontsView<'_>,
+    galley: &Galley,
+    size: f32,
+    lead: f32,
+    pictures: &[Picture],
+) -> Vec<RowHeight> {
     if size <= 0.0 {
-        return galley.rows.iter().map(|row| RowHeight { height: row.rect().height(), ascent: row.rect().height() }).collect();
+        let whole = |row: &PlacedRow| RowHeight {
+            height: row.rect().height(),
+            text: row.rect().height(),
+            objects: 0.0,
+        };
+        return galley.rows.iter().map(whole).collect();
     }
     let px = size.round();
     let max3 = |a: [f32; 3], b: [f32; 3]| [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
     let ids = text_items(&galley.job);
-    let chars: Vec<char> = galley.job.text.chars().collect();
+    let chars = crate::wrap::chars(&galley.job);
+    let mut pictures = pictures.iter().peekable();
+    // 每一列最高的行內物件
+    let mut objects = vec![0.0f32; galley.rows.len()];
+    if let Some(first) = objects.first_mut() {
+        *first = lead;
+    }
     let mut items: HashMap<u32, [f32; 3]> = HashMap::new();
     // 每一列碰到的塊；空列記下它所在的樣式段
     let mut rows: Vec<Result<Vec<u32>, usize>> = Vec::with_capacity(galley.rows.len());
@@ -1176,9 +1545,12 @@ fn row_heights(fonts: &mut FontsView<'_>, galley: &Galley, size: f32, object: f3
     // 每列都從頭找一次是平方時間，所以一段只找一次。記下段尾，和段裡每一塊最後出現的位置
     let mut chunk: Option<(usize, Vec<(usize, u32)>)> = None;
     let mut char_index = 0;
-    for row in &galley.rows {
+    for (row, object) in galley.rows.iter().zip(&mut objects) {
         if row.glyphs.is_empty() {
-            let section = ids.get(char_index).or(ids.last()).map_or(0, |&(_, section)| section);
+            let section = ids
+                .get(char_index)
+                .or(ids.last())
+                .map_or(0, |&(_, section)| section);
             rows.push(Err(section));
             char_index += usize::from(row.ends_with_newline);
             continue;
@@ -1191,9 +1563,16 @@ fn row_heights(fonts: &mut FontsView<'_>, galley: &Galley, size: f32, object: f3
         // （`\path\error.log`，在 `.` 後硬斷時，這行也有後面「，」那一塊內文字型的高度）
         if end < chars.len() && chars[end] != '\n' && !crate::wrap::break_before(&chars, end) {
             // 上一段的段尾在這列開頭之後：中間沒有斷行點，從這裡找也會找到同一個段尾
-            if !chunk.as_ref().is_some_and(|(chunk_end, _)| *chunk_end > start) {
+            if !chunk
+                .as_ref()
+                .is_some_and(|(chunk_end, _)| *chunk_end > start)
+            {
                 let chunk_end = (start + 1..chars.len())
-                    .find(|&j| chars[j] == '\n' || crate::wrap::is_space(chars[j]) || crate::wrap::break_before(&chars, j))
+                    .find(|&j| {
+                        chars[j] == '\n'
+                            || crate::wrap::is_space(chars[j])
+                            || crate::wrap::break_before(&chars, j)
+                    })
                     .unwrap_or(chars.len());
                 let mut lasts: Vec<(usize, u32)> = Vec::new();
                 for (at, &(id, _)) in ids.iter().enumerate().take(chunk_end).skip(end) {
@@ -1213,13 +1592,29 @@ fn row_heights(fonts: &mut FontsView<'_>, galley: &Galley, size: f32, object: f3
         }
         // 行尾的空白只占寬度：Qt 換行時把它們另外記，那一塊的字型不算進這行的行高
         // （「`程式碼` 接著」在空白後換行時，這行只有程式碼字型的高度）
-        let trailing = row.glyphs.iter().rev().take_while(|g| crate::wrap::is_space(g.chr)).count();
-        let counted = if trailing < row.glyphs.len() { row.glyphs.len() - trailing } else { row.glyphs.len() };
+        let trailing = row
+            .glyphs
+            .iter()
+            .rev()
+            .take_while(|g| crate::wrap::is_space(g.chr))
+            .count();
+        let counted = if trailing < row.glyphs.len() {
+            row.glyphs.len() - trailing
+        } else {
+            row.glyphs.len()
+        };
         for (index, glyph) in row.glyphs.iter().enumerate() {
             let id = ids.get(char_index).map_or(u32::MAX, |&(id, _)| id);
+            let picture = pictures.next_if(|picture| picture.at == char_index);
             char_index += 1;
+            if let Some(picture) = picture {
+                *object = object.max(picture.size.y);
+                continue;
+            }
             let face = face_metrics(glyph.font_face_ascent, glyph.font_face_height, size, px);
-            let metrics = items.entry(id).or_insert_with(|| face_metrics(glyph.font_ascent, glyph.font_height, size, px));
+            let metrics = items
+                .entry(id)
+                .or_insert_with(|| face_metrics(glyph.font_ascent, glyph.font_height, size, px));
             *metrics = max3(*metrics, face);
             if index < counted && !present.contains(&id) {
                 present.push(id);
@@ -1230,10 +1625,12 @@ fn row_heights(fonts: &mut FontsView<'_>, galley: &Galley, size: f32, object: f3
         }
         rows.push(Ok(present));
     }
+    let last = galley.rows.len().saturating_sub(1);
     rows.iter()
         .zip(&galley.rows)
+        .zip(objects)
         .enumerate()
-        .map(|(index, (present, row))| {
+        .map(|(index, ((present, row), objects))| {
             let (top, bottom) = match present {
                 Ok(present) => {
                     let metrics = || present.iter().filter_map(|id| items.get(id));
@@ -1244,10 +1641,14 @@ fn row_heights(fonts: &mut FontsView<'_>, galley: &Galley, size: f32, object: f3
                 // 空行沒有字：Qt 用這個位置的主字型。排一個空白拿到它
                 Err(section) => match galley.job.sections.get(*section) {
                     Some(section) => {
-                        let probe = fonts.layout_job(LayoutJob::single_section(" ".to_owned(), section.format.clone()));
+                        let probe = fonts.layout_job(LayoutJob::single_section(
+                            " ".to_owned(),
+                            section.format.clone(),
+                        ));
                         match probe.rows.first().and_then(|r| r.glyphs.first()) {
                             Some(glyph) => {
-                                let [ascent, descent, gap] = face_metrics(glyph.font_ascent, glyph.font_height, size, px);
+                                let [ascent, descent, gap] =
+                                    face_metrics(glyph.font_ascent, glyph.font_height, size, px);
                                 (ascent + gap, descent)
                             }
                             None => (row.rect().height() * px / size, 0.0),
@@ -1256,16 +1657,146 @@ fn row_heights(fonts: &mut FontsView<'_>, galley: &Galley, size: f32, object: f3
                     None => (row.rect().height() * px / size, 0.0),
                 },
             };
-            let line_top = if index == 0 { top.max(object) } else { top };
-            RowHeight { height: (line_top + bottom - 1e-3).ceil(), ascent: top }
+            let object_top = if index == last {
+                objects
+            } else {
+                objects - 1.0
+            };
+            RowHeight {
+                height: (top.max(object_top) + bottom - 1e-3).ceil(),
+                text: top,
+                objects,
+            }
         })
         .collect()
 }
 
-/// [`row_heights`] 量出的一行：行高（像素，無條件進位）和字的上升高度（含行距）。
+/// [`row_heights`] 量出的一行。
 struct RowHeight {
+    /// 行高（像素，無條件進位）
     height: f32,
-    ascent: f32,
+    /// 字的上升高度（含行距）
+    text: f32,
+    /// 最高的行內物件（圖片、核取方塊）
+    objects: f32,
+}
+
+/// 一張行內圖片：在文字裡的位置（字元）、排版尺寸，和畫的方式。
+struct Picture {
+    at: usize,
+    size: Vec2,
+    paint: Paint,
+}
+
+/// 量出 `inline` 裡每張圖片的大小：太寬的等比縮到欄寬，讀不到的換成破圖替代框。
+fn measure_pictures(
+    fonts: &mut FontsView<'_>,
+    inline: &Inline,
+    width: f32,
+    env: &mut Env<'_>,
+) -> Vec<Picture> {
+    let mut chars = 0;
+    let mut byte = 0;
+    let mut pictures = Vec::with_capacity(inline.images.len());
+    for (at, image) in &inline.images {
+        chars += inline.text[byte..*at].chars().count();
+        byte = *at;
+        let (size, paint) = measure_picture(fonts, image, width, env);
+        pictures.push(Picture {
+            at: chars,
+            size,
+            paint,
+        });
+    }
+    pictures
+}
+
+fn measure_picture(
+    fonts: &mut FontsView<'_>,
+    image: &Image,
+    width: f32,
+    env: &mut Env<'_>,
+) -> (Vec2, Paint) {
+    let limit = (env.viewport_width - config::IMAGE_SIDE_RESERVE).min(width);
+    if let Some(path) = resolve_image(&image.src, env.base_dir)
+        && let Some((w, h)) = (env.image_size)(&path).filter(|&(w, h)| w > 0 && h > 0)
+    {
+        let (mut w, mut h) = (w as f32, h as f32);
+        if limit > config::IMAGE_MIN_LIMIT && w > limit {
+            h = (h * limit / w).round();
+            w = limit;
+        }
+        return (
+            vec2(w, h),
+            Paint::Image {
+                path,
+                link: image.link,
+            },
+        );
+    }
+    let palette = env.palette();
+    let title_text = if image.alt.is_empty() {
+        "找不到圖片"
+    } else {
+        &image.alt
+    };
+    let title = fonts.layout_job(LayoutJob::simple_singleline(
+        title_text.to_owned(),
+        FontId::proportional(14.0),
+        palette.text,
+    ));
+    let path = fonts.layout_job(LayoutJob::simple_singleline(
+        image.src.clone(),
+        FontId::monospace(11.0),
+        palette.text_muted,
+    ));
+    let (pad, icon, gap) = (14.0, 24.0, 10.0);
+    let text_w = title.size().x.max(path.size().x);
+    let max_w = (env.viewport_width - config::IMAGE_SIDE_RESERVE)
+        .max(200.0)
+        .min(width);
+    let w = (pad + icon + gap + text_w.ceil() + pad).min(max_w).floor();
+    // 原版用 QFontMetrics.height() 量字高：14px 的微軟正黑體 UI 是 18、11px 的 Consolas 是 13
+    let h = pad + (BROKEN_TITLE_HEIGHT + 4.0 + BROKEN_PATH_HEIGHT).max(icon) + pad;
+    let size = vec2(
+        qt_image_extent(w, env.pixels_per_point),
+        qt_image_extent(h, env.pixels_per_point),
+    );
+    (
+        size,
+        Paint::Broken {
+            title,
+            path,
+            link: image.link,
+        },
+    )
+}
+
+/// 圖片在版面上的矩形：右緣是替身字元的位置，底部坐在那一行的基線上。`origin` 是文字的左上角。
+fn place_pictures(
+    galley: &Galley,
+    baselines: &[f32],
+    pictures: Vec<Picture>,
+    origin: Pos2,
+    ppp: f32,
+) -> Vec<(Rect, Paint)> {
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let mut pictures = pictures.into_iter().peekable();
+    let mut placed = Vec::with_capacity(pictures.len());
+    let mut start = 0;
+    for (row, baseline) in galley.rows.iter().zip(baselines) {
+        while let Some(picture) = pictures.next_if(|picture| picture.at < start + row.glyphs.len())
+        {
+            let right = row.pos.x + row.glyphs[picture.at - start].pos.x;
+            let corner = origin + vec2(right - picture.size.x, baseline - picture.size.y);
+            placed.push((
+                Rect::from_min_size(pos2(snap(corner.x), snap(corner.y)), picture.size),
+                picture.paint,
+            ));
+        }
+        start += row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    placed
 }
 
 /// 每個字屬於哪一塊（[`row_heights`] 說的塊）和哪個樣式段：樣式段換了、或遇到和目前不同的文字系統，
@@ -1313,18 +1844,41 @@ enum Script {
 fn script(c: char) -> Option<Script> {
     let u = c as u32;
     Some(match u {
-        0x41..=0x5A | 0x61..=0x7A | 0xAA | 0xBA | 0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0x24F | 0x1E00..=0x1EFF | 0xFF21..=0xFF3A
+        0x41..=0x5A
+        | 0x61..=0x7A
+        | 0xAA
+        | 0xBA
+        | 0xC0..=0xD6
+        | 0xD8..=0xF6
+        | 0xF8..=0x24F
+        | 0x1E00..=0x1EFF
+        | 0xFF21..=0xFF3A
         | 0xFF41..=0xFF5A => Script::Latin,
         0x370..=0x3FF | 0x1F00..=0x1FFF => Script::Greek,
         0x400..=0x52F => Script::Cyrillic,
-        0x2E80..=0x2FDF | 0x3005 | 0x3007 | 0x3021..=0x3029 | 0x3038..=0x303B | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
-        | 0xF900..=0xFAFF | 0x20000..=0x3FFFF => Script::Han,
+        0x2E80..=0x2FDF
+        | 0x3005
+        | 0x3007
+        | 0x3021..=0x3029
+        | 0x3038..=0x303B
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0x20000..=0x3FFFF => Script::Han,
         0x3041..=0x3096 | 0x309D..=0x309F => Script::Hiragana,
-        0x30A1..=0x30FA | 0x30FD..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF6F | 0xFF71..=0xFF9D => Script::Katakana,
+        0x30A1..=0x30FA | 0x30FD..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF6F | 0xFF71..=0xFF9D => {
+            Script::Katakana
+        }
         0x1100..=0x11FF | 0x3131..=0x318E | 0xAC00..=0xD7A3 => Script::Hangul,
         0x3105..=0x312F | 0x31A0..=0x31BF => Script::Bopomofo,
         // 其餘的共用區：標點、符號、數字、空白、組合符號、表情符號
-        0..=0x2FF | 0x2000..=0x2BFF | 0x3000..=0x303F | 0x3099..=0x309C | 0x30FB..=0x30FC | 0xFE00..=0xFE6F | 0xFF00..=0xFFEF
+        0..=0x2FF
+        | 0x2000..=0x2BFF
+        | 0x3000..=0x303F
+        | 0x3099..=0x309C
+        | 0x30FB..=0x30FC
+        | 0xFE00..=0xFE6F
+        | 0xFF00..=0xFFEF
         | 0x1F000..=0x1FAFF => return None,
         _ => Script::Other(u >> 7),
     })
@@ -1348,40 +1902,71 @@ struct Rows {
     galley: Arc<Galley>,
     /// 在版面上占的總高度
     height: f32,
-    /// 第一行字（不算行首物件）的上升高度，Qt 的單位
-    first_ascent: f32,
+    /// 每一行的基線位置（從第一行頂端算起）
+    baselines: Vec<f32>,
 }
 
 /// 原版（Qt）的比例行高：每一行（含最後一行）在版面上占「自然行高無條件進位 × 比例」（捨去到 1/64 像素），
-/// 字貼齊這一格的上緣。`object` 是第一行開頭的行內圖片高度（任務清單的核取方塊；沒有就是 0）：
-/// 圖片底部貼在基線上，比字高時把第一行撐高、字往下移。
-fn spread_rows(fonts: &mut FontsView<'_>, job: LayoutJob, factor: f32, object: f32) -> Rows {
+/// 字貼齊這一格的上緣。`lead` 是第一行開頭的核取方塊高度（任務清單；沒有就是 0），`pictures` 是行內圖片：
+/// 都是底部貼在基線上，比字高時把那一行撐高、字往下移。
+fn spread_rows(
+    fonts: &mut FontsView<'_>,
+    job: LayoutJob,
+    factor: f32,
+    lead: f32,
+    pictures: &[Picture],
+) -> Rows {
     let galley = crate::wrap::layout(fonts, job);
-    let size = galley.job.sections.iter().map(|s| s.format.font_id.size).fold(0.0f32, f32::max);
-    let rows = row_heights(fonts, &galley, size, object);
-    let first_ascent = rows.first().map_or(0.0, |r| r.ascent);
-    let shift = (object - first_ascent).max(0.0);
+    let size = galley
+        .job
+        .sections
+        .iter()
+        .map(|s| s.format.font_id.size)
+        .fold(0.0f32, f32::max);
+    let rows = row_heights(fonts, &galley, size, lead, pictures);
     // Qt 把每行占的高度存成 1/64 像素的定點數、捨去多的位數（21 × 1.42 = 29.82 → 29.8125），
     // 一段長程式碼一行行累積下來會差到零點幾像素
-    let pitches: Vec<f32> = rows.iter().map(|r| (r.height * factor * 64.0).floor() / 64.0).collect();
+    let pitches: Vec<f32> = rows
+        .iter()
+        .map(|r| (r.height * factor * 64.0).floor() / 64.0)
+        .collect();
     let height: f32 = pitches.iter().sum();
-    if galley.rows.len() <= 1 && shift == 0.0 {
-        return Rows { galley, height, first_ascent };
+    if let [only] = &rows[..]
+        && only.objects <= only.text
+    {
+        return Rows {
+            galley,
+            height,
+            baselines: vec![only.text],
+        };
     }
     let mut spread = (*galley).clone();
     let ppp = spread.pixels_per_point.max(1.0);
-    let mut y = shift;
+    let mut y = 0.0;
     let mut bounds = Rect::NOTHING;
-    for (row, step) in spread.rows.iter_mut().zip(pitches) {
-        row.pos.y = (y * ppp).round() / ppp;
+    let mut baselines = Vec::with_capacity(rows.len());
+    for ((row, step), metrics) in spread.rows.iter_mut().zip(pitches).zip(&rows) {
+        let baseline = y + metrics.text.max(metrics.objects);
+        // 整行只有圖片時沒有字的高度，讓替身的底部貼著基線
+        let text = if metrics.text > 0.0 {
+            metrics.text
+        } else {
+            row.rect().height()
+        };
+        row.pos.y = ((baseline - text) * ppp).round() / ppp;
         bounds = bounds.union(row.visuals.mesh_bounds.translate(row.pos.to_vec2()));
+        baselines.push(baseline);
         y += step;
     }
     if let Some(last) = spread.rows.last() {
         spread.rect.max.y = last.rect().max.y;
     }
     spread.mesh_bounds = bounds;
-    Rows { galley: Arc::new(spread), height, first_ascent }
+    Rows {
+        galley: Arc::new(spread),
+        height,
+        baselines,
+    }
 }
 
 /// 換成多行的置中、靠右儲存格：Qt 每一行各自在 `width` 裡對齊（行尾的空白不算寬度）。
@@ -1391,8 +1976,13 @@ fn align_rows(galley: &Galley, width: f32, factor: f32) -> Arc<Galley> {
     let ppp = aligned.pixels_per_point.max(1.0);
     let mut bounds = Rect::NOTHING;
     for row in &mut aligned.rows {
-        let trailing: f32 =
-            row.glyphs.iter().rev().take_while(|g| crate::wrap::is_space(g.chr)).map(|g| g.advance_width).sum();
+        let trailing: f32 = row
+            .glyphs
+            .iter()
+            .rev()
+            .take_while(|g| crate::wrap::is_space(g.chr))
+            .map(|g| g.advance_width)
+            .sum();
         let used = row.rect().width() - trailing;
         row.pos.x = (((width - used) * factor).max(0.0) * ppp).round() / ppp;
         bounds = bounds.union(row.visuals.mesh_bounds.translate(row.pos.to_vec2()));
@@ -1411,7 +2001,11 @@ const BROKEN_PATH_HEIGHT: f32 = 13.0;
 /// （Python 的 round 遇 .5 取偶數），Qt 排版時再除回縮放比例、捨去小數。150% 縮放下 63 會變成
 /// 94 個裝置像素、排成 62。
 fn qt_image_extent(logical: f32, pixels_per_point: f32) -> f32 {
-    let scale = if pixels_per_point > 0.0 { pixels_per_point } else { 1.0 };
+    let scale = if pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
     ((logical * scale).round_ties_even().max(1.0) / scale).floor()
 }
 
@@ -1447,14 +2041,24 @@ struct TextStyle {
 /// 一段連結在排版文字裡的位置（位元組範圍）和它的連結編號。
 type LinkSpan = (Range<usize>, u32);
 
-fn inline_job(inline: &Inline, style: &TextStyle) -> (LayoutJob, Vec<LinkSpan>) {
+fn inline_job(
+    inline: &Inline,
+    style: &TextStyle,
+    pictures: &[Picture],
+) -> (LayoutJob, Vec<LinkSpan>) {
     let mut job = LayoutJob::default();
     job.wrap.max_width = style.wrap;
     let mut links: Vec<(Range<usize>, u32)> = Vec::new();
     let mut chars = 0;
     let mut first = true;
+    let mut images = inline
+        .images
+        .iter()
+        .map(|(at, _)| *at)
+        .zip(pictures)
+        .peekable();
     for (range, span) in inline.spans() {
-        let text = &inline.text[range];
+        let text = &inline.text[range.clone()];
         let mut size = style.size;
         // 原版 code 的 font-size: 0.90em 在 Qt 裡沒有作用，行內程式碼和內文一樣大
         let family = if span.code || span.mono {
@@ -1479,9 +2083,17 @@ fn inline_job(inline: &Inline, style: &TextStyle) -> (LayoutJob, Vec<LinkSpan>) 
         let format = TextFormat {
             font_id: FontId::new(size, family),
             color,
-            background: if span.code { style.palette.code_inline_bg } else { Color32::TRANSPARENT },
+            background: if span.code {
+                style.palette.code_inline_bg
+            } else {
+                Color32::TRANSPARENT
+            },
             italics: span.italic,
-            strikethrough: if span.strike { Stroke::new(1.0, color) } else { Stroke::NONE },
+            strikethrough: if span.strike {
+                Stroke::new(1.0, color)
+            } else {
+                Stroke::NONE
+            },
             valign,
             ..TextFormat::default()
         };
@@ -1493,8 +2105,22 @@ fn inline_job(inline: &Inline, style: &TextStyle) -> (LayoutJob, Vec<LinkSpan>) 
             }
         }
         chars += count;
-        job.append(text, if first { style.leading } else { 0.0 }, format);
+        // 段首縮排放在一段空字串前面：後面是文字就會併成一段，是圖片就留著（圖片的寬度也是用段前縮排留的）
+        if first && style.leading > 0.0 {
+            job.append("", style.leading, format.clone());
+        }
         first = false;
+        let mut done = range.start;
+        while let Some((at, picture)) = images.next_if(|(at, _)| *at < range.end) {
+            if done < at {
+                job.append(&inline.text[done..at], 0.0, format.clone());
+            }
+            crate::wrap::append_object(&mut job, picture.size.x, style.size);
+            done = at + OBJECT.len_utf8();
+        }
+        if done < range.end {
+            job.append(&inline.text[done..range.end], 0.0, format);
+        }
     }
     if first {
         // 空段落：放一個空字串撐出一行高
@@ -1508,20 +2134,32 @@ fn inline_job(inline: &Inline, style: &TextStyle) -> (LayoutJob, Vec<LinkSpan>) 
     (job, links)
 }
 
-/// 圖片路徑：相對路徑以文件資料夾為基準。遠端、`data:`、SVG 都不載入（顯示破圖佔位）。
+/// 圖片路徑：相對路徑以文件資料夾為基準，絕對路徑只認 `file:///`。其他一律不載入（顯示破圖替代框）：
+/// 遠端、`data:`、SVG，還有直接寫磁碟機的 `D:\…`、`D:/…` 和 `/…`、`\\主機\…`（原版也載不到：
+/// Qt 把 `D:` 當成網址的協定）。
 pub fn resolve_image(src: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     let lower = src.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") || lower.contains("://") && !lower.starts_with("file://") {
-        return None;
-    }
-    let raw = if lower.starts_with("file:///") { &src[8..] } else { src };
+    let (raw, absolute) = match lower.strip_prefix("file:///") {
+        Some(rest) => (&src[src.len() - rest.len()..], true),
+        None if lower.contains("://") || lower.starts_with("data:") => return None,
+        None => (src, false),
+    };
     let raw = raw.split(['?', '#']).next().unwrap_or(raw);
-    let decoded = crate::links::percent_decode(raw).replace('/', "\\");
-    let path = PathBuf::from(decoded);
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+    let path = PathBuf::from(crate::links::percent_decode(raw).replace('/', "\\"));
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    {
         return None;
     }
-    let path = if path.is_absolute() { path } else { base_dir?.join(path) };
+    let path = match (
+        absolute,
+        path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))),
+    ) {
+        (true, _) => path,
+        (false, true) => return None,
+        (false, false) => base_dir?.join(path),
+    };
     Some(crate::tabs::normalize(&path))
 }
 
@@ -1536,7 +2174,10 @@ pub fn range_rects(galley: &Galley, start: usize, end: usize) -> Vec<Rect> {
         if s < e {
             let x0 = row.pos.x + row.x_offset(CharIndex(s - row_start));
             let x1 = row.pos.x + row.x_offset(CharIndex(e - row_start));
-            rects.push(Rect::from_min_max(pos2(x0, row.min_y()), pos2(x1, row.max_y())));
+            rects.push(Rect::from_min_max(
+                pos2(x0, row.min_y()),
+                pos2(x1, row.max_y()),
+            ));
         }
         row_start = row_end + usize::from(row.ends_with_newline);
         if row_start >= end {
@@ -1563,25 +2204,116 @@ pub fn char_at(galley: &Galley, pos: Pos2) -> Option<usize> {
     None
 }
 
+/// 程式碼區塊每一行的排版工作。`spans` 是整塊（各行用換行接起來）的顏色，沒有就整塊用 `plain`。
+fn code_jobs(
+    lines: &[String],
+    spans: Option<&Spans>,
+    plain: &TextFormat,
+    wrap: f32,
+) -> Vec<LayoutJob> {
+    let mut spans = spans.map_or(&[][..], Vec::as_slice);
+    let mut start = 0;
+    let mut jobs = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = wrap;
+        let end = start + line.len();
+        let mut at = start;
+        while let Some((range, token)) = spans.first() {
+            let piece_end = range.end.min(end);
+            if piece_end > at {
+                let format = TextFormat {
+                    color: token.color,
+                    italics: token.italic,
+                    ..plain.clone()
+                };
+                job.append(&line[at - start..piece_end - start], 0.0, format);
+                at = piece_end;
+            }
+            if range.end > end {
+                break; // 這一段還沒完，下一行接著用
+            }
+            spans = &spans[1..];
+        }
+        if at < end || line.is_empty() {
+            job.append(&line[at - start..], 0.0, plain.clone());
+        }
+        jobs.push(job);
+        start = end + 1;
+    }
+    jobs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn code_highlighting_is_computed_once_per_theme() {
-        highlight::load_now();
-        let flat = Flat::new(crate::markdown::parse("```rust\nfn main() {}\n```"));
-        let dark = flat.highlighted(0, "rust", "fn main() {}", true).expect("rust 有語法");
-        let again = flat.highlighted(0, "rust", "fn main() {}", true).expect("快取");
-        assert!(Arc::ptr_eq(&dark, &again), "同一個區塊、同一個主題不重算");
-        let light = flat.highlighted(0, "rust", "fn main() {}", false).expect("淺色");
-        assert!(!Arc::ptr_eq(&dark, &light), "兩種主題各一份");
-        assert!(flat.highlighted(7, "沒有這種語言", "x", true).is_none());
-    }
     use crate::markdown::parse;
 
     fn flat(text: &str) -> Flat {
         Flat::new(parse(text))
+    }
+
+    #[test]
+    fn code_highlighting_is_computed_once_per_theme() {
+        let flat = flat("```rust\nfn main() {}\n```");
+        let lines = ["fn main() {}".to_owned()];
+        assert!(flat.colors_ready(0, true).is_none(), "還沒算");
+        let dark = flat.colors(0, "rust", &lines, true).expect("rust 有語法");
+        let again = flat.colors(0, "rust", &lines, true).expect("快取");
+        assert!(Arc::ptr_eq(&dark, &again), "同一個區塊、同一個主題不重算");
+        let light = flat.colors(0, "rust", &lines, false).expect("淺色");
+        assert!(!Arc::ptr_eq(&dark, &light), "兩種主題各一份");
+        assert!(flat.colors(7, "沒有這種語言", &lines, true).is_none());
+        assert!(
+            matches!(flat.colors_ready(7, true), Some(None)),
+            "不認得的語言也記下來，不必再等"
+        );
+    }
+
+    #[test]
+    fn code_lines_take_their_part_of_the_colors() {
+        let token = |n: u8| highlight::Token {
+            color: Color32::from_gray(n),
+            italic: n == 2,
+        };
+        let lines = [
+            "ab".to_owned(),
+            String::new(),
+            "cde".to_owned(),
+            "f".to_owned(),
+        ];
+        // 整塊是 "ab\n\ncde\nf"：第二段從 b 跨過空行到 c，最後的 f 沒有顏色
+        let spans = vec![(0..1, token(1)), (1..5, token(2)), (5..8, token(3))];
+        let plain = TextFormat {
+            color: Color32::from_gray(9),
+            ..TextFormat::default()
+        };
+        let got: Vec<Vec<(String, u8, bool)>> = code_jobs(&lines, Some(&spans), &plain, 100.0)
+            .iter()
+            .map(|job| {
+                job.sections
+                    .iter()
+                    .map(|s| {
+                        (
+                            job.text[s.byte_range.start.0..s.byte_range.end.0].to_owned(),
+                            s.format.color.r(),
+                            s.format.italics,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let piece = |text: &str, color, italic| (text.to_owned(), color, italic);
+        assert_eq!(
+            got,
+            [
+                vec![piece("a", 1, false), piece("b", 2, true)],
+                vec![piece("", 9, false)],
+                vec![piece("c", 2, true), piece("de", 3, false)],
+                vec![piece("f", 9, false)],
+            ]
+        );
     }
 
     #[test]
@@ -1598,7 +2330,14 @@ mod tests {
     fn text_items_split_by_format_and_script() {
         let mut job = LayoutJob::default();
         job.append("「中文，abc", 0.0, TextFormat::default());
-        job.append("（x）", 0.0, TextFormat { italics: true, ..TextFormat::default() });
+        job.append(
+            "（x）",
+            0.0,
+            TextFormat {
+                italics: true,
+                ..TextFormat::default()
+            },
+        );
         let ids: Vec<u32> = text_items(&job).into_iter().map(|(id, _)| id).collect();
         // 段首的「歸後面的漢字，「，」跟著前面的漢字；換了樣式段一定開新的一塊
         assert_eq!(ids, [0, 0, 0, 0, 1, 1, 1, 2, 2, 2]);
@@ -1608,37 +2347,86 @@ mod tests {
     #[test]
     fn column_widths_match_qt() {
         // 三欄都很長：平均分
-        assert_eq!(column_widths(&[44.0; 3], &[929.0; 3], 908.0), [303.0, 302.0, 303.0]);
+        assert_eq!(
+            column_widths(&[44.0; 3], &[929.0; 3], 908.0),
+            [303.0, 302.0, 303.0]
+        );
         // 中間那欄放得下：它省下的寬度全給右邊的欄，左邊的不拿
-        assert_eq!(column_widths(&[44.0; 3], &[929.0, 179.0, 929.0], 908.0), [303.0, 179.0, 426.0]);
+        assert_eq!(
+            column_widths(&[44.0; 3], &[929.0, 179.0, 929.0], 908.0),
+            [303.0, 179.0, 426.0]
+        );
         // 最右邊那欄放得下：省下的寬度下一輪再分給左邊兩欄
-        assert_eq!(column_widths(&[44.0; 3], &[929.0, 929.0, 179.0], 908.0), [364.0, 365.0, 179.0]);
+        assert_eq!(
+            column_widths(&[44.0; 3], &[929.0, 929.0, 179.0], 908.0),
+            [364.0, 365.0, 179.0]
+        );
         // 多輪分配：每輪第一欄拿 1/4、第三欄拿剩下的一半
-        assert_eq!(column_widths(&[44.0; 4], &[929.0, 179.0, 344.0, 179.0], 908.0), [256.0, 179.0, 294.0, 179.0]);
+        assert_eq!(
+            column_widths(&[44.0; 4], &[929.0, 179.0, 344.0, 179.0], 908.0),
+            [256.0, 179.0, 294.0, 179.0]
+        );
         // 最小寬度不同時，多出的寬度從最小寬度往上加（docs/04 的表格在 16pt：「——」比漢字寬，
         // 51.67 進位成 52）
-        assert_eq!(column_widths(&[50.0, 50.0, 51.671875], &[351.75, 281.0, 612.45], 908.0), [302.0, 281.0, 325.0]);
+        assert_eq!(
+            column_widths(&[50.0, 50.0, 51.671875], &[351.75, 281.0, 612.45], 908.0),
+            [302.0, 281.0, 325.0]
+        );
         // README 的表格在 16pt：W 的 21.08 讓第一欄最小寬度進位成 51，分到 453.5、四捨五入成 454
-        assert_eq!(column_widths(&[50.078125, 51.671875], &[617.0, 900.0], 908.0), [454.0, 454.0]);
-        assert_eq!(column_widths(&[50.0, 51.671875], &[617.0, 900.0], 908.0), [453.0, 455.0]);
+        assert_eq!(
+            column_widths(&[50.078125, 51.671875], &[617.0, 900.0], 908.0),
+            [454.0, 454.0]
+        );
+        assert_eq!(
+            column_widths(&[50.0, 51.671875], &[617.0, 900.0], 908.0),
+            [453.0, 455.0]
+        );
         // 全部放得下：表格只有自然寬度那麼寬
-        assert_eq!(column_widths(&[44.0; 2], &[100.0, 200.0], 908.0), [100.0, 200.0]);
+        assert_eq!(
+            column_widths(&[44.0; 2], &[100.0, 200.0], 908.0),
+            [100.0, 200.0]
+        );
     }
 
     #[test]
     fn units_follow_document_order() {
-        let f = flat("# 標題\n\n段落 **粗**\n\n```\na\nb\n```\n\n| h1 | h2 |\n|---|---|\n| c | d |\n\n- 項目\n");
-        assert_eq!(f.units, ["標題", "段落 粗", "a", "b", "h1", "h2", "c", "d", "項目"]);
+        let f = flat(
+            "# 標題\n\n段落 **粗**\n\n```\na\nb\n```\n\n| h1 | h2 |\n|---|---|\n| c | d |\n\n- 項目\n",
+        );
+        assert_eq!(
+            f.units,
+            ["標題", "段落 粗", "a", "b", "h1", "h2", "c", "d", "項目"]
+        );
     }
 
     #[test]
     fn image_paths_resolve_relative_and_skip_remote() {
         let base = Path::new(r"D:\docs");
-        assert_eq!(resolve_image("img/a%20b.png", Some(base)), Some(PathBuf::from(r"D:\docs\img\a b.png")));
-        assert_eq!(resolve_image("../x.jpg", Some(base)), Some(PathBuf::from(r"D:\x.jpg")));
+        assert_eq!(
+            resolve_image("img/a%20b.png", Some(base)),
+            Some(PathBuf::from(r"D:\docs\img\a b.png"))
+        );
+        assert_eq!(
+            resolve_image("../x.jpg", Some(base)),
+            Some(PathBuf::from(r"D:\x.jpg"))
+        );
         assert_eq!(resolve_image("https://example.com/a.png", Some(base)), None);
         assert_eq!(resolve_image("pic.SVG", Some(base)), None);
         assert_eq!(resolve_image("a.png", None), None);
-        assert_eq!(resolve_image("file:///C:/a.png", None), Some(PathBuf::from(r"C:\a.png")));
+        assert_eq!(
+            resolve_image("file:///C:/a.png", None),
+            Some(PathBuf::from(r"C:\a.png"))
+        );
+        // 直接寫絕對路徑的，原版載不到
+        for src in [
+            r"C:\a.png",
+            "C:/a.png",
+            "c:/a.png",
+            "/a.png",
+            r"\\host\share\a.png",
+            "file://C:/a.png",
+        ] {
+            assert_eq!(resolve_image(src, Some(base)), None, "{src}");
+        }
     }
 }

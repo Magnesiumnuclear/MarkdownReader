@@ -30,7 +30,10 @@ pub fn stamp(path: &Path) -> Option<Stamp> {
     if !meta.is_file() {
         return None;
     }
-    Some(Stamp { modified: meta.modified().ok()?, size: meta.len() })
+    Some(Stamp {
+        modified: meta.modified().ok()?,
+        size: meta.len(),
+    })
 }
 
 /// 一個分頁在檔案可能變動後該做什麼。
@@ -51,12 +54,20 @@ pub enum Action {
 /// - 戳記沒變：不動。
 pub fn decide(current: Option<Stamp>, known: Option<Stamp>, missing: bool, active: bool) -> Action {
     let Some(current) = current else {
-        return if known.is_some() && !missing { Action::MarkMissing } else { Action::Nothing };
+        return if known.is_some() && !missing {
+            Action::MarkMissing
+        } else {
+            Action::Nothing
+        };
     };
     if !missing && known == Some(current) {
         return Action::Nothing;
     }
-    if active { Action::Reload } else { Action::MarkStale }
+    if active {
+        Action::Reload
+    } else {
+        Action::MarkStale
+    }
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -84,7 +95,11 @@ impl Watcher {
                 .spawn(move || run(&paths, &stop, notify, poll))
                 .ok()
         };
-        Self { paths, stop, thread }
+        Self {
+            paths,
+            stop,
+            thread,
+        }
     }
 
     /// 換掉監看清單（新加入的檔案只記下目前戳記，不算變動）。
@@ -129,7 +144,11 @@ fn run(paths: &Mutex<Vec<PathBuf>>, stop: &AtomicBool, notify: impl Fn(), poll: 
             notified_at = Instant::now();
             notify();
         }
-        let pause = if changed_at.is_some() { config::WATCH_DEBOUNCE / 3 } else { POLL_INTERVAL };
+        let pause = if changed_at.is_some() {
+            config::WATCH_DEBOUNCE / 3
+        } else {
+            POLL_INTERVAL
+        };
         std::thread::sleep(pause);
     }
 }
@@ -139,7 +158,10 @@ mod tests {
     use super::*;
 
     fn s(secs: u64, size: u64) -> Option<Stamp> {
-        Some(Stamp { modified: SystemTime::UNIX_EPOCH + Duration::from_secs(secs), size })
+        Some(Stamp {
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+            size,
+        })
     }
 
     #[test]
@@ -189,7 +211,10 @@ mod tests {
         }
         let waited = start.elapsed();
         assert_eq!(*hits.lock().unwrap(), 1);
-        assert!(waited >= config::WATCH_DEBOUNCE, "去抖至少 150 ms，實際 {waited:?}");
+        assert!(
+            waited >= config::WATCH_DEBOUNCE,
+            "去抖至少 150 ms，實際 {waited:?}"
+        );
         drop(watcher);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -203,13 +228,19 @@ mod tests {
         std::fs::write(&file, "a").unwrap();
         let hits = Arc::new(Mutex::new(0u32));
         let counter = Arc::clone(&hits);
-        let watcher = Watcher::spawn_with_poll(move || *counter.lock().unwrap() += 1, Duration::from_millis(300));
+        let watcher = Watcher::spawn_with_poll(
+            move || *counter.lock().unwrap() += 1,
+            Duration::from_millis(300),
+        );
         std::thread::sleep(Duration::from_millis(250));
         assert_eq!(*hits.lock().unwrap(), 0, "沒到輪詢時間");
         watcher.set_paths(vec![file.clone()]);
         std::thread::sleep(Duration::from_millis(1100));
         let polled = *hits.lock().unwrap();
-        assert!((2..=4).contains(&polled), "1.35 秒內每 0.3 秒一次（加上 0.2 秒一圈的誤差），實際 {polled} 次");
+        assert!(
+            (2..=4).contains(&polled),
+            "1.35 秒內每 0.3 秒一次（加上 0.2 秒一圈的誤差），實際 {polled} 次"
+        );
         watcher.set_paths(Vec::new());
         std::thread::sleep(Duration::from_millis(250));
         let after = *hits.lock().unwrap();

@@ -15,7 +15,9 @@ pub fn abspath(path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
     };
     normalize(&joined)
 }
@@ -85,7 +87,11 @@ pub fn cycle(active: usize, count: usize, forward: bool) -> Option<usize> {
     if count <= 1 {
         return None;
     }
-    Some(if forward { (active + 1) % count } else { (active + count - 1) % count })
+    Some(if forward {
+        (active + 1) % count
+    } else {
+        (active + count - 1) % count
+    })
 }
 
 /// 最近關閉的分頁（每個視窗一份，不寫進設定）。
@@ -142,7 +148,11 @@ pub enum OpenStep {
 /// `open_paths`：空字串略過、轉絕對路徑、同批以 normcase 去重（保留第一次出現的順序與寫法）；
 /// 已開著的檔案不重開，只有整批第一個且 `activate_first` 才切過去；
 /// 新檔案只有整批第一個且 `activate_first` 才立刻載入，其餘都是延後分頁。
-pub fn plan_open(paths: &[PathBuf], open_tabs: &[Option<PathBuf>], activate_first: bool) -> Vec<OpenStep> {
+pub fn plan_open(
+    paths: &[PathBuf],
+    open_tabs: &[Option<PathBuf>],
+    activate_first: bool,
+) -> Vec<OpenStep> {
     let mut seen = std::collections::HashSet::new();
     let mut steps = Vec::new();
     let mut first = true;
@@ -155,7 +165,9 @@ pub fn plan_open(paths: &[PathBuf], open_tabs: &[Option<PathBuf>], activate_firs
             continue;
         }
         let key = normcase(&path);
-        let existing = open_tabs.iter().position(|p| p.as_deref().is_some_and(|p| normcase(p) == key));
+        let existing = open_tabs
+            .iter()
+            .position(|p| p.as_deref().is_some_and(|p| normcase(p) == key));
         match existing {
             Some(index) if first && activate_first => steps.push(OpenStep::Activate(index)),
             Some(_) => {}
@@ -169,7 +181,11 @@ pub fn plan_open(paths: &[PathBuf], open_tabs: &[Option<PathBuf>], activate_firs
 
 /// 捲動比例：`value / maximum`，`maximum` 為 0 時是 0。
 pub fn scroll_ratio(value: f32, maximum: f32) -> f32 {
-    if maximum <= 0.0 { 0.0 } else { (value / maximum).clamp(0.0, 1.0) }
+    if maximum <= 0.0 {
+        0.0
+    } else {
+        (value / maximum).clamp(0.0, 1.0)
+    }
 }
 
 #[cfg(test)]
@@ -181,7 +197,11 @@ mod tests {
         // 原標籤：關閉分頁後焦點（左邊關往左挪、關作用中由右邊遞補、關最後一個換成新的最後一個）
         assert_eq!(active_after_close(0, 2, 3), 1, "在左邊關，還是同一頁");
         assert_eq!(active_after_close(1, 1, 3), 1, "關作用中，右邊遞補");
-        assert_eq!(active_after_close(3, 3, 3), 2, "關最後一個，換成新的最後一個");
+        assert_eq!(
+            active_after_close(3, 3, 3),
+            2,
+            "關最後一個，換成新的最後一個"
+        );
         assert_eq!(active_after_close(3, 1, 3), 1, "在右邊關，不變");
     }
 
@@ -207,7 +227,11 @@ mod tests {
         // 原標籤：最近關閉最多 10 筆（刪最舊）；重開插回原位置，超過就放最後
         let mut closed = ClosedTabs::default();
         for i in 0..12 {
-            closed.remember(ClosedTab { path: PathBuf::from(format!("{i}.md")), scroll: 0.0, index: i });
+            closed.remember(ClosedTab {
+                path: PathBuf::from(format!("{i}.md")),
+                scroll: 0.0,
+                index: i,
+            });
         }
         assert_eq!(closed.len(), 10);
         let (entry, at) = closed.reopen(3).unwrap();
@@ -225,11 +249,23 @@ mod tests {
         let a = PathBuf::from(r"C:\docs\a.md");
         let b = PathBuf::from(r"C:\docs\b.md");
         let open = vec![Some(PathBuf::from(r"c:\DOCS\B.md")), None];
-        let steps = plan_open(&[a.clone(), PathBuf::new(), b.clone(), PathBuf::from("C:/docs/A.md")], &open, true);
+        let steps = plan_open(
+            &[
+                a.clone(),
+                PathBuf::new(),
+                b.clone(),
+                PathBuf::from("C:/docs/A.md"),
+            ],
+            &open,
+            true,
+        );
         assert_eq!(steps, vec![OpenStep::OpenNow(a.clone())]);
         // 第一個已開著：切過去，後面的新檔延後
         let steps = plan_open(&[b.clone(), a.clone()], &open, true);
-        assert_eq!(steps, vec![OpenStep::Activate(0), OpenStep::AddDeferred(a.clone())]);
+        assert_eq!(
+            steps,
+            vec![OpenStep::Activate(0), OpenStep::AddDeferred(a.clone())]
+        );
         // 不啟用：全部延後，已開著的略過
         let steps = plan_open(&[a.clone(), b], &open, false);
         assert_eq!(steps, vec![OpenStep::AddDeferred(a)]);
@@ -245,7 +281,10 @@ mod tests {
 
     #[test]
     fn abspath_normalizes_dots() {
-        assert_eq!(normalize(Path::new(r"C:\a\.\b\..\c.md")), PathBuf::from(r"C:\a\c.md"));
+        assert_eq!(
+            normalize(Path::new(r"C:\a\.\b\..\c.md")),
+            PathBuf::from(r"C:\a\c.md")
+        );
         assert!(abspath(Path::new("x.md")).is_absolute());
         assert_eq!(normcase(Path::new("C:/Docs/A.md")), r"c:\docs\a.md");
     }

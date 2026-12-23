@@ -41,7 +41,12 @@ pub struct Inline {
     pub runs: Vec<Run>,
     /// 文字中的錨點（位元組位置, id），例如註腳引用處。
     pub anchors: Vec<(usize, String)>,
+    /// 行內圖片（位元組位置, 圖片）；文字裡的那個位置是 [`OBJECT`]。
+    pub images: Vec<(usize, Image)>,
 }
+
+/// 行內圖片在文字裡占的字元（U+FFFC，和 Qt 的文件一樣）。
+pub const OBJECT: char = '\u{FFFC}';
 
 impl Inline {
     pub fn plain(text: &str) -> Self {
@@ -52,6 +57,18 @@ impl Inline {
 
     pub fn is_blank(&self) -> bool {
         self.text.trim().is_empty()
+    }
+
+    /// 只有一張圖片，而且圖片外面沒有包連結。
+    pub fn is_lone_image(&self) -> bool {
+        matches!(&self.images[..], [(_, image)] if image.link.is_none())
+            && self.text.trim().chars().eq([OBJECT])
+    }
+
+    /// 接一張圖片。
+    pub fn push_image(&mut self, image: Image, style: Style) {
+        self.images.push((self.text.len(), image));
+        self.push(OBJECT.encode_utf8(&mut [0; 4]), style);
     }
 
     /// 接一段文字；和前一段同樣式就併在一起。
@@ -100,12 +117,6 @@ pub struct Image {
     pub link: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Chunk {
-    Text(Inline),
-    Image(Image),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     None,
@@ -146,19 +157,42 @@ pub enum NoticeKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
-    Heading { level: u8, id: String, content: Inline },
+    Heading {
+        level: u8,
+        id: String,
+        content: Inline,
+    },
     /// 程式產生的頁面（歡迎頁、錯誤頁）的標題：原版是一般的 `<h1>`、`<h2>`，沒有 Markdown 標題的底線。
-    PageTitle { level: u8, content: Inline },
+    PageTitle {
+        level: u8,
+        content: Inline,
+    },
     /// `tight`：緊湊清單裡沒有 `<p>` 包著的文字（上下不留段落間距）。
-    Paragraph { chunks: Vec<Chunk>, tight: bool },
-    Code { lang: String, code: String },
+    Paragraph {
+        content: Inline,
+        tight: bool,
+    },
+    Code {
+        lang: String,
+        code: String,
+    },
     Quote(Vec<Block>),
-    List { start: Option<u64>, items: Vec<ListItem> },
-    Table { aligns: Vec<Align>, header: Vec<Inline>, rows: Vec<Vec<Inline>> },
+    List {
+        start: Option<u64>,
+        items: Vec<ListItem>,
+    },
+    Table {
+        aligns: Vec<Align>,
+        header: Vec<Inline>,
+        rows: Vec<Vec<Inline>>,
+    },
     Rule,
     DefList(Vec<DefItem>),
     Footnotes(Vec<Footnote>),
-    Notice { kind: NoticeKind, blocks: Vec<Block> },
+    Notice {
+        kind: NoticeKind,
+        blocks: Vec<Block>,
+    },
     FrontMatter(Vec<(String, String)>),
 }
 
@@ -173,24 +207,27 @@ pub struct Document {
 }
 
 impl Document {
-    /// 所有圖片（測試與預先載入用）。
-    pub fn images(&self) -> Vec<&Image> {
-        fn walk<'a>(blocks: &'a [Block], out: &mut Vec<&'a Image>) {
+    /// 所有行內內容，依文件順序。
+    pub fn inlines(&self) -> Vec<&Inline> {
+        fn walk<'a>(blocks: &'a [Block], out: &mut Vec<&'a Inline>) {
             for block in blocks {
                 match block {
-                    Block::Paragraph { chunks, .. } => out.extend(chunks.iter().filter_map(|c| match c {
-                        Chunk::Image(img) => Some(img),
-                        Chunk::Text(_) => None,
-                    })),
+                    Block::Heading { content, .. }
+                    | Block::PageTitle { content, .. }
+                    | Block::Paragraph { content, .. } => {
+                        out.push(content);
+                    }
                     Block::Quote(inner) | Block::Notice { blocks: inner, .. } => walk(inner, out),
                     Block::List { items, .. } => items.iter().for_each(|i| walk(&i.blocks, out)),
-                    Block::DefList(items) => items.iter().for_each(|i| {
-                        if let DefItem::Definition(inner) = i {
-                            walk(inner, out);
-                        }
+                    Block::Table { header, rows, .. } => {
+                        out.extend(header.iter().chain(rows.iter().flatten()))
+                    }
+                    Block::DefList(items) => items.iter().for_each(|i| match i {
+                        DefItem::Title(title) => out.push(title),
+                        DefItem::Definition(inner) => walk(inner, out),
                     }),
                     Block::Footnotes(notes) => notes.iter().for_each(|n| walk(&n.blocks, out)),
-                    _ => {}
+                    Block::Code { .. } | Block::Rule | Block::FrontMatter(_) => {}
                 }
             }
         }
@@ -252,6 +289,7 @@ fn expand_tabs(text: &str) -> std::borrow::Cow<'_, str> {
 
 fn parse_body(body: &str, front_matter: Option<FrontMatter>) -> Document {
     let body = &*expand_tabs(body);
+    let body = &*crate::spaced_paths::quote(body, options());
     let mut builder = Builder::default();
     if body.contains("[^") {
         // 引用可能出現在定義之前，先掃一遍定義的順序才知道編號
@@ -293,7 +331,13 @@ fn is_entity(source: &str) -> bool {
 
 /// `start` 位置的字前面是奇數個反斜線，也就是被跳脫了（`\\_` 是跳脫反斜線，不算）。
 fn is_escaped(body: &str, start: usize) -> bool {
-    body.as_bytes()[..start].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+    body.as_bytes()[..start]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+        % 2
+        == 1
 }
 
 // ---------------------------------------------------------------------------
@@ -308,7 +352,6 @@ enum InlineKind {
 
 struct InlineBuilder {
     kind: InlineKind,
-    chunks: Vec<Chunk>,
     current: Inline,
     /// 連續的純文字（一個「文字節點」），收齊才做自動連結。
     pending: String,
@@ -321,15 +364,12 @@ struct InlineBuilder {
     html_links: u32,
     /// 正在收集的圖片（替代文字還在累積）。
     image: Option<Image>,
-    /// 標題、表格裡的圖片換成替代文字放進 `current`，這是那些文字的位置（算標題 id 時要拿掉）。
-    alt_ranges: Vec<std::ops::Range<usize>>,
 }
 
 impl InlineBuilder {
     fn new(kind: InlineKind) -> Self {
         Self {
             kind,
-            chunks: Vec::new(),
             current: Inline::default(),
             pending: String::new(),
             pending_style: Style::default(),
@@ -339,7 +379,6 @@ impl InlineBuilder {
             links: Vec::new(),
             html_links: 0,
             image: None,
-            alt_ranges: Vec::new(),
         }
     }
 
@@ -359,12 +398,23 @@ impl InlineBuilder {
 enum Container {
     Root(Vec<Block>),
     Quote(Vec<Block>),
-    List { start: Option<u64>, items: Vec<ListItem> },
+    List {
+        start: Option<u64>,
+        items: Vec<ListItem>,
+    },
     Item(ListItem),
-    Footnote { label: String, blocks: Vec<Block> },
+    Footnote {
+        label: String,
+        blocks: Vec<Block>,
+    },
     DefList(Vec<DefItem>),
     Definition(Vec<Block>),
-    Table { aligns: Vec<Align>, header: Vec<Inline>, rows: Vec<Vec<Inline>>, row: Vec<Inline> },
+    Table {
+        aligns: Vec<Align>,
+        header: Vec<Inline>,
+        rows: Vec<Vec<Inline>>,
+        row: Vec<Inline>,
+    },
 }
 
 struct Builder {
@@ -417,7 +467,10 @@ impl Builder {
                 }
             }
             Event::Code(code) => {
-                let style = Style { code: true, ..self.inline_mut().style() };
+                let style = Style {
+                    code: true,
+                    ..self.inline_mut().style()
+                };
                 self.push_styled(&code, style);
             }
             Event::Html(html) => {
@@ -445,12 +498,16 @@ impl Builder {
     fn start(&mut self, tag: Tag<'_>) {
         match tag {
             Tag::Paragraph => self.open_inline(InlineKind::Paragraph { tight: false }),
-            Tag::Heading { level, .. } => self.open_inline(InlineKind::Heading(heading_level(level))),
+            Tag::Heading { level, .. } => {
+                self.open_inline(InlineKind::Heading(heading_level(level)))
+            }
             Tag::BlockQuote(_) => self.open_container(Container::Quote(Vec::new())),
             Tag::CodeBlock(kind) => {
                 self.close_inline();
                 let lang = match kind {
-                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_owned(),
+                    CodeBlockKind::Fenced(info) => {
+                        info.split_whitespace().next().unwrap_or("").to_owned()
+                    }
                     CodeBlockKind::Indented => String::new(),
                 };
                 self.code = Some((lang, String::new()));
@@ -459,10 +516,19 @@ impl Builder {
                 self.close_inline();
                 self.html_block = Some(String::new());
             }
-            Tag::List(start) => self.open_container(Container::List { start, items: Vec::new() }),
-            Tag::Item => self.open_container(Container::Item(ListItem { task: None, blocks: Vec::new() })),
+            Tag::List(start) => self.open_container(Container::List {
+                start,
+                items: Vec::new(),
+            }),
+            Tag::Item => self.open_container(Container::Item(ListItem {
+                task: None,
+                blocks: Vec::new(),
+            })),
             Tag::FootnoteDefinition(label) => {
-                self.open_container(Container::Footnote { label: label.to_string(), blocks: Vec::new() });
+                self.open_container(Container::Footnote {
+                    label: label.to_string(),
+                    blocks: Vec::new(),
+                });
             }
             Tag::DefinitionList => self.open_container(Container::DefList(Vec::new())),
             Tag::DefinitionListTitle => self.open_inline(InlineKind::DefTitle),
@@ -491,7 +557,11 @@ impl Builder {
             Tag::Image { dest_url, .. } => {
                 let link = self.inline_mut().style().link;
                 self.flush_pending();
-                self.inline_mut().image = Some(Image { src: dest_url.to_string(), alt: String::new(), link });
+                self.inline_mut().image = Some(Image {
+                    src: dest_url.to_string(),
+                    alt: String::new(),
+                    link,
+                });
             }
         }
     }
@@ -518,7 +588,10 @@ impl Builder {
             TagEnd::HtmlBlock => {
                 if let Some(html) = self.html_block.take() {
                     for paragraph in html_block_text(&html) {
-                        self.push_block(Block::Paragraph { chunks: vec![Chunk::Text(Inline::plain(&paragraph))], tight: false });
+                        self.push_block(Block::Paragraph {
+                            content: Inline::plain(&paragraph),
+                            tight: false,
+                        });
                     }
                 }
             }
@@ -564,8 +637,18 @@ impl Builder {
                 }
             }
             TagEnd::Table => {
-                if let Some(Container::Table { aligns, header, rows, .. }) = self.pop_container() {
-                    self.push_block(Block::Table { aligns, header, rows });
+                if let Some(Container::Table {
+                    aligns,
+                    header,
+                    rows,
+                    ..
+                }) = self.pop_container()
+                {
+                    self.push_block(Block::Table {
+                        aligns,
+                        header,
+                        rows,
+                    });
                 }
             }
             TagEnd::TableHead => {
@@ -605,12 +688,19 @@ impl Builder {
     }
 
     fn pop_container(&mut self) -> Option<Container> {
-        if self.stack.len() > 1 { self.stack.pop() } else { None }
+        if self.stack.len() > 1 {
+            self.stack.pop()
+        } else {
+            None
+        }
     }
 
     fn push_block(&mut self, block: Block) {
         let target = self.stack.iter_mut().rev().find_map(|c| match c {
-            Container::Root(b) | Container::Quote(b) | Container::Footnote { blocks: b, .. } | Container::Definition(b) => Some(b),
+            Container::Root(b)
+            | Container::Quote(b)
+            | Container::Footnote { blocks: b, .. }
+            | Container::Definition(b) => Some(b),
             Container::Item(item) => Some(&mut item.blocks),
             _ => None,
         });
@@ -629,7 +719,8 @@ impl Builder {
 
     /// 目前的行內內容；緊湊清單的項目沒有 `Paragraph` 事件，第一次用到時自動開一個。
     fn inline_mut(&mut self) -> &mut InlineBuilder {
-        self.inline.get_or_insert_with(|| InlineBuilder::new(InlineKind::Paragraph { tight: true }))
+        self.inline
+            .get_or_insert_with(|| InlineBuilder::new(InlineKind::Paragraph { tight: true }))
     }
 
     fn with_style(&mut self, change: impl FnOnce(&mut InlineBuilder)) {
@@ -685,7 +776,11 @@ impl Builder {
         let pending = std::mem::take(&mut inline.pending);
         let style = inline.pending_style;
         let allow_autolink = style.link.is_none() && self.html_a_depth <= 0;
-        let pieces = if allow_autolink { autolink::split(&pending) } else { None };
+        let pieces = if allow_autolink {
+            autolink::split(&pending)
+        } else {
+            None
+        };
         match pieces {
             None => self.inline_mut().current.push(&pending, style),
             Some(pieces) => {
@@ -694,7 +789,13 @@ impl Builder {
                         Piece::Text(text) => self.inline_mut().current.push(text, style),
                         Piece::Link { href, label } => {
                             let index = self.add_link(&href);
-                            self.inline_mut().current.push(label, Style { link: Some(index), ..style });
+                            self.inline_mut().current.push(
+                                label,
+                                Style {
+                                    link: Some(index),
+                                    ..style
+                                },
+                            );
                         }
                     }
                 }
@@ -714,19 +815,11 @@ impl Builder {
         let Some(image) = inline.image.take() else {
             return;
         };
-        if matches!(inline.kind, InlineKind::Paragraph { .. }) {
-            let current = std::mem::take(&mut inline.current);
-            if !current.text.is_empty() {
-                inline.chunks.push(Chunk::Text(current));
-            }
-            inline.chunks.push(Chunk::Image(image));
-        } else {
-            // 標題、表格裡的圖片只顯示替代文字
-            let style = Style { link: image.link, ..inline.style() };
-            let from = inline.current.text.len();
-            inline.current.push(&image.alt, style);
-            inline.alt_ranges.push(from..inline.current.text.len());
-        }
+        let style = Style {
+            link: image.link,
+            ..inline.style()
+        };
+        inline.current.push_image(image, style);
     }
 
     fn inline_html(&mut self, html: &str) {
@@ -756,7 +849,9 @@ impl Builder {
             }
             ("b" | "strong", closing) => self.with_style(|b| b.bold = step(b.bold, closing)),
             ("i" | "em", closing) => self.with_style(|b| b.italic = step(b.italic, closing)),
-            ("del" | "s" | "strike", closing) => self.with_style(|b| b.strike = step(b.strike, closing)),
+            ("del" | "s" | "strike", closing) => {
+                self.with_style(|b| b.strike = step(b.strike, closing))
+            }
             _ => {}
         }
     }
@@ -777,7 +872,11 @@ impl Builder {
         let inline = self.inline_mut();
         let at = inline.current.text.len();
         inline.current.anchors.push((at, anchor));
-        let style = Style { sup: true, link: Some(index), ..inline.style() };
+        let style = Style {
+            sup: true,
+            link: Some(index),
+            ..inline.style()
+        };
         inline.current.push(&number.to_string(), style);
     }
 
@@ -789,50 +888,30 @@ impl Builder {
         if matches!(kind, InlineKind::Cell | InlineKind::DefTitle) {
             return;
         }
-        let Some((chunks, content, alt_ranges)) = self.take_chunks() else {
+        let Some(content) = self.take_inline() else {
             return;
         };
         match kind {
             InlineKind::Paragraph { tight } => {
-                let mut chunks = chunks;
                 if !content.text.is_empty() {
-                    chunks.push(Chunk::Text(content));
-                }
-                let has_images = chunks.iter().any(|c| matches!(c, Chunk::Image(_)));
-                if has_images {
-                    chunks.retain(|c| !matches!(c, Chunk::Text(t) if t.is_blank()));
-                }
-                if !chunks.is_empty() {
-                    self.push_block(Block::Paragraph { chunks, tight });
+                    self.push_block(Block::Paragraph { content, tight });
                 }
             }
             InlineKind::Heading(level) => {
-                // 原版 toc 取標題文字時不含圖片的替代文字（`# Logo ![badge](b.png) Title` 的 id 是 logo-title）
-                let mut id_text = content.text.clone();
-                for range in alt_ranges.iter().rev() {
-                    id_text.replace_range(range.clone(), "");
-                }
-                let id = self.slugs.heading_id(&id_text);
+                // 原版 toc 取標題文字時不含圖片（`# Logo ![badge](b.png) Title` 的 id 是 logo-title）；
+                // 圖片在這裡是一個 OBJECT 字元，算 id 時和其他符號一樣會被拿掉
+                let id = self.slugs.heading_id(&content.text);
                 self.push_block(Block::Heading { level, id, content });
             }
             InlineKind::Cell | InlineKind::DefTitle => unreachable!(),
         }
     }
 
+    /// 收掉目前的行內內容。
     fn take_inline(&mut self) -> Option<Inline> {
-        self.take_chunks().map(|(_, content, _)| content)
-    }
-
-    /// 收掉目前的行內內容：(圖片區塊與文字, 最後一段文字, 替代文字的位置)。
-    fn take_chunks(&mut self) -> Option<(Vec<Chunk>, Inline, Vec<std::ops::Range<usize>>)> {
         self.flush_pending();
-        let mut inline = self.inline.take()?;
-        if let Some(image) = inline.image.take() {
-            let from = inline.current.text.len();
-            inline.current.push(&image.alt, Style::default());
-            inline.alt_ranges.push(from..inline.current.text.len());
-        }
-        Some((inline.chunks, inline.current, inline.alt_ranges))
+        self.finish_image();
+        self.inline.take().map(|inline| inline.current)
     }
 
     fn finish(mut self, front_matter: Option<FrontMatter>) -> Document {
@@ -841,7 +920,9 @@ impl Builder {
             // 事件流一定成對；這裡只是保險，把沒關的容器收掉
             match self.stack.pop() {
                 Some(Container::Quote(blocks)) => self.push_block(Block::Quote(blocks)),
-                Some(Container::List { start, items }) => self.push_block(Block::List { start, items }),
+                Some(Container::List { start, items }) => {
+                    self.push_block(Block::List { start, items })
+                }
                 _ => {}
             }
         }
@@ -849,15 +930,24 @@ impl Builder {
             unreachable!("最底層一定是 Root")
         };
         let mut notes = Vec::new();
-        for (index, label) in std::mem::take(&mut self.footnote_order).into_iter().enumerate() {
+        for (index, label) in std::mem::take(&mut self.footnote_order)
+            .into_iter()
+            .enumerate()
+        {
             let Some(mut note_blocks) = self.footnotes.remove(&label) else {
                 continue;
             };
             // 每次引用一個返回連結；沒被引用的也有一個（指向不存在的錨點，原版如此）
             let refs = self.footnote_refs.get(&label).copied().unwrap_or(0).max(1);
-            let backs: Vec<u32> = (1..=refs).map(|n| self.add_link(&format!("#{}", backref_anchor(&label, n)))).collect();
+            let backs: Vec<u32> = (1..=refs)
+                .map(|n| self.add_link(&format!("#{}", backref_anchor(&label, n))))
+                .collect();
             append_backlinks(&mut note_blocks, &backs);
-            notes.push(Footnote { label, number: index + 1, blocks: note_blocks });
+            notes.push(Footnote {
+                label,
+                number: index + 1,
+                blocks: note_blocks,
+            });
         }
         if !notes.is_empty() {
             blocks.push(Block::Footnotes(notes));
@@ -865,12 +955,20 @@ impl Builder {
         if let Some(fm) = front_matter {
             blocks.insert(0, Block::FrontMatter(fm.rows));
         }
-        Document { blocks, links: self.links, has_code: self.has_code }
+        Document {
+            blocks,
+            links: self.links,
+            has_code: self.has_code,
+        }
     }
 }
 
 fn step(count: u32, closing: bool) -> u32 {
-    if closing { count.saturating_sub(1) } else { count + 1 }
+    if closing {
+        count.saturating_sub(1)
+    } else {
+        count + 1
+    }
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {
@@ -896,26 +994,37 @@ fn convert_align(align: Alignment) -> Align {
 /// 註腳最後一段後面接「↩」回到引用處。
 /// 第 n 次引用的錨點：第一次 `fnref:標籤`，之後 `fnref2:標籤`、`fnref3:標籤`……
 fn backref_anchor(label: &str, n: usize) -> String {
-    if n <= 1 { format!("fnref:{label}") } else { format!("fnref{n}:{label}") }
+    if n <= 1 {
+        format!("fnref:{label}")
+    } else {
+        format!("fnref{n}:{label}")
+    }
 }
 
 /// 註腳最後一段後面接不換行空白與返回連結（每次引用一個 ↩）。
 fn append_backlinks(blocks: &mut Vec<Block>, links: &[u32]) {
     let push_all = |inline: &mut Inline| {
         for link in links {
-            inline.push("↩", Style { link: Some(*link), ..Style::default() });
+            inline.push(
+                "↩",
+                Style {
+                    link: Some(*link),
+                    ..Style::default()
+                },
+            );
         }
     };
-    if let Some(Block::Paragraph { chunks, .. }) = blocks.last_mut()
-        && let Some(Chunk::Text(inline)) = chunks.last_mut()
-    {
-        inline.push("\u{a0}", Style::default());
-        push_all(inline);
+    if let Some(Block::Paragraph { content, .. }) = blocks.last_mut() {
+        content.push("\u{a0}", Style::default());
+        push_all(content);
         return;
     }
     let mut inline = Inline::default();
     push_all(&mut inline);
-    blocks.push(Block::Paragraph { chunks: vec![Chunk::Text(inline)], tight: true });
+    blocks.push(Block::Paragraph {
+        content: inline,
+        tight: true,
+    });
 }
 
 struct HtmlTag {
@@ -934,12 +1043,20 @@ fn parse_tag(html: &str) -> Option<HtmlTag> {
         Some(rest) => (true, rest),
         None => (false, inner),
     };
-    let name: String = inner.chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    let name: String = inner
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
     if name.is_empty() {
         return None;
     }
     let href = attribute(inner, "href");
-    Some(HtmlTag { name, closing, href })
+    Some(HtmlTag {
+        name,
+        closing,
+        href,
+    })
 }
 
 fn attribute(tag: &str, name: &str) -> Option<String> {
@@ -956,7 +1073,11 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
         let value = rest[1..].trim_start();
         return Some(match value.chars().next() {
             Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or("").to_owned(),
-            _ => value.split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or("").to_owned(),
+            _ => value
+                .split(|c: char| c.is_whitespace() || c == '>')
+                .next()
+                .unwrap_or("")
+                .to_owned(),
         });
     }
     None
@@ -965,8 +1086,30 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
 /// HTML 區塊：拿掉標籤與註解、保留文字；`<br>` 換行，區塊標籤分段。
 fn html_block_text(html: &str) -> Vec<String> {
     const BLOCK_TAGS: &[&str] = &[
-        "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "tr", "table", "blockquote", "pre", "section",
-        "details", "summary", "hr", "dl", "dt", "dd", "figure", "figcaption",
+        "p",
+        "div",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "li",
+        "ul",
+        "ol",
+        "tr",
+        "table",
+        "blockquote",
+        "pre",
+        "section",
+        "details",
+        "summary",
+        "hr",
+        "dl",
+        "dt",
+        "dd",
+        "figure",
+        "figcaption",
     ];
     let mut paragraphs = vec![String::new()];
     let mut rest = html;
@@ -1000,13 +1143,19 @@ fn html_block_text(html: &str) -> Vec<String> {
                 } else if BLOCK_TAGS.contains(&tag.name.as_str()) {
                     paragraphs.push(String::new());
                 } else if !tag.closing && (tag.name == "script" || tag.name == "style") {
-                    skip_until = Some(if tag.name == "script" { "</script" } else { "</style" });
+                    skip_until = Some(if tag.name == "script" {
+                        "</script"
+                    } else {
+                        "</style"
+                    });
                 }
             }
             continue;
         }
         let first_len = rest.chars().next().map_or(1, char::len_utf8);
-        let next = rest[first_len..].find('<').map_or(rest.len(), |at| at + first_len);
+        let next = rest[first_len..]
+            .find('<')
+            .map_or(rest.len(), |at| at + first_len);
         let current = paragraphs.last_mut().expect("至少一段");
         for c in decode_entities(&rest[..next]).chars() {
             // 不換行空格不算空白（原版 Qt 也照留）
@@ -1022,7 +1171,14 @@ fn html_block_text(html: &str) -> Vec<String> {
     }
     paragraphs
         .into_iter()
-        .map(|p| p.split('\n').map(str::trim).collect::<Vec<_>>().join("\n").trim().to_owned())
+        .map(|p| {
+            p.split('\n')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_owned()
+        })
         .filter(|p| !p.is_empty())
         .collect()
 }
@@ -1082,14 +1238,30 @@ mod tests {
         // 期望值是原版（Qt）實際排出來的文字
         let doc = parse("para a  b \u{3000}\u{3000}c\u{a0}\u{a0}d `x    y` end");
         assert_eq!(first_inline(&doc).text, "para a b c\u{a0}\u{a0}d x y end");
-        assert_eq!(first_inline(&parse("# head  two  spaces")).text, "head two spaces");
-        assert_eq!(first_inline(&parse("\u{3000}\u{3000}段落開頭")).text, "段落開頭", "段首的全形空白丟掉");
-        assert_eq!(first_inline(&parse("a  **b**  c  \nd")).text, "a b c\nd", "跨樣式也縮；硬換行照留");
+        assert_eq!(
+            first_inline(&parse("# head  two  spaces")).text,
+            "head two spaces"
+        );
+        assert_eq!(
+            first_inline(&parse("\u{3000}\u{3000}段落開頭")).text,
+            "段落開頭",
+            "段首的全形空白丟掉"
+        );
+        assert_eq!(
+            first_inline(&parse("a  **b**  c  \nd")).text,
+            "a b c\nd",
+            "跨樣式也縮；硬換行照留"
+        );
         let table = parse("| h1 | h2 |\n|---|---|\n| c  d | e |");
-        let Block::Table { rows, .. } = &table.blocks[0] else { panic!("表格") };
+        let Block::Table { rows, .. } = &table.blocks[0] else {
+            panic!("表格")
+        };
         assert_eq!(rows[0][0].text, "c d");
         let code = parse("```\na  b\n```");
-        assert!(matches!(&code.blocks[0], Block::Code { code, .. } if code == "a  b"), "程式碼區塊不縮");
+        assert!(
+            matches!(&code.blocks[0], Block::Code { code, .. } if code == "a  b"),
+            "程式碼區塊不縮"
+        );
     }
 
     #[test]
@@ -1097,15 +1269,27 @@ mod tests {
         // 期望值是原版 Qt 實際解出來的：HTML 4 的名稱都認得，`&and;` 是 U+22A5（Qt 的值）、
         // `&emsp;` 是一般空白，不認得的原樣留著
         assert_eq!(
-            decode_entities("&copy; &mdash;&hellip;&eacute;&frac12;&trade; &bogus; &and; a&emsp;b &#x41;&#66; &AMP;&percnt;"),
+            decode_entities(
+                "&copy; &mdash;&hellip;&eacute;&frac12;&trade; &bogus; &and; a&emsp;b &#x41;&#66; &AMP;&percnt;"
+            ),
             "© —…é½™ &bogus; \u{22a5} a b AB &%"
         );
-        assert_eq!(decode_entities("a &amp b &thetasym; c"), "a &amp b \u{3d1} c", "沒有分號不算");
+        assert_eq!(
+            decode_entities("a &amp b &thetasym; c"),
+            "a &amp b \u{3d1} c",
+            "沒有分號不算"
+        );
         let table = &crate::html_entities::ENTITIES;
         assert_eq!(table.len(), 258);
-        assert!(table.windows(2).all(|w| w[0].0 < w[1].0), "要排序過才能二分搜尋");
+        assert!(
+            table.windows(2).all(|w| w[0].0 < w[1].0),
+            "要排序過才能二分搜尋"
+        );
         let doc = parse("<p align=\"center\">Copyright &copy; 2025 &mdash; a&nbsp;&nbsp;b  c</p>");
-        assert_eq!(first_inline(&doc).text, "Copyright © 2025 — a\u{a0}\u{a0}b c");
+        assert_eq!(
+            first_inline(&doc).text,
+            "Copyright © 2025 — a\u{a0}\u{a0}b c"
+        );
     }
 
     #[test]
@@ -1114,10 +1298,18 @@ mod tests {
         let start = std::time::Instant::now();
         let text = html_block_text(&format!("<div>{}", "<".repeat(400_000)));
         assert_eq!(text, ["<".repeat(400_000)]);
-        assert!(start.elapsed() < std::time::Duration::from_secs(1), "`<`：{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "`<`：{:?}",
+            start.elapsed()
+        );
         let start = std::time::Instant::now();
         assert_eq!(decode_entities(&"&".repeat(100_000)).len(), 100_000);
-        assert!(start.elapsed() < std::time::Duration::from_secs(1), "`&`：{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "`&`：{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -1133,7 +1325,11 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, ["logo-title", "_1", "a", "a_1"]);
-        assert_eq!(first_inline(&doc).text, "Logo badge Title", "畫面上照樣顯示替代文字");
+        assert_eq!(
+            first_inline(&doc).text,
+            "Logo \u{fffc} Title",
+            "圖片留在文字裡"
+        );
     }
 
     #[test]
@@ -1141,20 +1337,24 @@ mod tests {
         // 原版 Python-Markdown 先對整份原始碼 expandtabs(4)
         assert_eq!(expand_tabs("ab\tcd\n\tx\n中\ty"), "ab  cd\n    x\n中   y");
         let fenced = parse("```\nab\tcd\n\tx\n```");
-        assert!(matches!(&fenced.blocks[0], Block::Code { code, .. } if code == "ab  cd\n    x"), "{:?}", fenced.blocks[0]);
+        assert!(
+            matches!(&fenced.blocks[0], Block::Code { code, .. } if code == "ab  cd\n    x"),
+            "{:?}",
+            fenced.blocks[0]
+        );
         let indented = parse("    ind\tcode");
-        assert!(matches!(&indented.blocks[0], Block::Code { code, .. } if code == "ind code"), "{:?}", indented.blocks[0]);
+        assert!(
+            matches!(&indented.blocks[0], Block::Code { code, .. } if code == "ind code"),
+            "{:?}",
+            indented.blocks[0]
+        );
         assert_eq!(first_inline(&parse("tab\tin\ttext")).text, "tab in text");
     }
 
     fn first_inline(doc: &Document) -> &Inline {
         fn find(blocks: &[Block]) -> Option<&Inline> {
             blocks.iter().find_map(|b| match b {
-                Block::Paragraph { chunks, .. } => chunks.iter().find_map(|c| match c {
-                    Chunk::Text(t) => Some(t),
-                    Chunk::Image(_) => None,
-                }),
-                Block::Heading { content, .. } => Some(content),
+                Block::Paragraph { content, .. } | Block::Heading { content, .. } => Some(content),
                 Block::List { items, .. } => items.iter().find_map(|i| find(&i.blocks)),
                 Block::Quote(inner) => find(inner),
                 _ => None,
@@ -1165,41 +1365,29 @@ mod tests {
 
     /// 文件裡所有 (連結文字, href)。
     fn links(doc: &Document) -> Vec<(String, String)> {
-        fn collect(doc: &Document, inline: &Inline, out: &mut Vec<(String, String)>) {
-            for (range, style) in inline.spans() {
-                if let Some(link) = style.link {
-                    out.push((inline.text[range].to_owned(), doc.links[link as usize].clone()));
-                }
-            }
-        }
-        fn walk(doc: &Document, blocks: &[Block], out: &mut Vec<(String, String)>) {
-            for b in blocks {
-                match b {
-                    Block::Paragraph { chunks, .. } => {
-                        for c in chunks {
-                            if let Chunk::Text(t) = c {
-                                collect(doc, t, out);
-                            }
-                        }
-                    }
-                    Block::Heading { content, .. } => collect(doc, content, out),
-                    Block::Table { header, rows, .. } => {
-                        header.iter().chain(rows.iter().flatten()).for_each(|c| collect(doc, c, out));
-                    }
-                    Block::Quote(inner) => walk(doc, inner, out),
-                    Block::List { items, .. } => items.iter().for_each(|i| walk(doc, &i.blocks, out)),
-                    Block::Footnotes(notes) => notes.iter().for_each(|n| walk(doc, &n.blocks, out)),
-                    _ => {}
-                }
-            }
-        }
-        let mut out = Vec::new();
-        walk(doc, &doc.blocks, &mut out);
-        out
+        doc.inlines()
+            .into_iter()
+            .flat_map(|inline| {
+                inline
+                    .spans()
+                    .map(move |(range, style)| (&inline.text[range], style))
+            })
+            .filter_map(|(text, style)| {
+                Some((text.to_owned(), doc.links[style.link? as usize].clone()))
+            })
+            .collect()
     }
 
     fn pair(a: &str, b: &str) -> (String, String) {
         (a.to_owned(), b.to_owned())
+    }
+
+    fn images(doc: &Document) -> Vec<&Image> {
+        doc.inlines()
+            .into_iter()
+            .flat_map(|inline| &inline.images)
+            .map(|(_, image)| image)
+            .collect()
     }
 
     #[test]
@@ -1239,34 +1427,92 @@ mod tests {
     #[test]
     fn image_alts_are_collected_even_when_empty() {
         // 原標籤：alt 文字有從 HTML 抽出來／沒有 alt 的圖也會被收進對照表
-        let doc = parse("# 破圖\n\n![系統架構資料流圖](docs/nope.png)\n\n![](assets/no-alt.png)\n\n結尾。");
-        let images: Vec<(&str, &str)> = doc.images().iter().map(|i| (i.src.as_str(), i.alt.as_str())).collect();
-        assert_eq!(images, [("docs/nope.png", "系統架構資料流圖"), ("assets/no-alt.png", "")]);
+        let doc = parse(
+            "# 破圖\n\n![系統架構資料流圖](docs/nope.png)\n\n![](assets/no-alt.png)\n\n結尾。",
+        );
+        let images: Vec<(&str, &str)> = images(&doc)
+            .iter()
+            .map(|i| (i.src.as_str(), i.alt.as_str()))
+            .collect();
+        assert_eq!(
+            images,
+            [
+                ("docs/nope.png", "系統架構資料流圖"),
+                ("assets/no-alt.png", "")
+            ]
+        );
     }
 
     #[test]
     fn image_only_paragraph_drops_whitespace() {
-        let doc = parse("![a](x.png) ![b](y.png)");
-        let Block::Paragraph { chunks, .. } = &doc.blocks[0] else { panic!() };
-        assert_eq!(chunks.len(), 2);
+        assert_eq!(
+            first_inline(&parse("  ![a](x.png)\n![b](y.png)  ")).text,
+            "\u{fffc} \u{fffc}"
+        );
+    }
+
+    #[test]
+    fn images_sit_inside_the_text() {
+        // 段落、標題、表格裡的圖片都占一個字元，位置記在 images
+        let doc = parse("前 ![a](x.png)後\n\n## 標 ![b](y.png)\n\n| ![c](z.png) |\n|---|\n| 1 |\n");
+        let found: Vec<(&str, usize, &str)> = doc
+            .inlines()
+            .into_iter()
+            .flat_map(|inline| {
+                inline
+                    .images
+                    .iter()
+                    .map(|(at, image)| (inline.text.as_str(), *at, image.src.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("前 \u{fffc}後", 4, "x.png"),
+                ("標 \u{fffc}", 4, "y.png"),
+                ("\u{fffc}", 0, "z.png")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_image_has_nothing_around_it() {
+        // 原版只替「段落裡只有一張圖」的段落調行高與邊距；外面包了連結的不算
+        let lone = |text: &str| first_inline(&parse(text)).is_lone_image();
+        assert!(lone("![a](x.png)"));
+        assert!(!lone("![a](x.png) ![b](y.png)"));
+        assert!(!lone("[![a](x.png)](https://x.io)"));
+        assert!(!lone("字 ![a](x.png)"));
+        assert!(!lone("\u{fffc}"));
+    }
+
+    #[test]
+    fn paths_with_spaces_work_without_angle_brackets() {
+        let doc = parse("![圖](my pic.png) 和 [檔](my file.md \"標題\")\n\n`[碼](a b)`\n");
+        assert_eq!(images(&doc)[0].src, "my pic.png");
+        assert_eq!(links(&doc), [pair("檔", "my file.md")]);
     }
 
     #[test]
     fn linked_image_keeps_link() {
         let doc = parse("[![logo](a.png)](https://x.io)");
-        let img = doc.images()[0];
+        let img = images(&doc)[0];
         assert_eq!(doc.links[img.link.unwrap() as usize], "https://x.io");
     }
 
     #[test]
     fn task_items_in_tight_and_loose_lists() {
         let doc = parse("- [x] 完成\n- [ ] 未完\n- 普通\n");
-        let Block::List { items, .. } = &doc.blocks[0] else { panic!() };
+        let Block::List { items, .. } = &doc.blocks[0] else {
+            panic!()
+        };
         let tasks: Vec<Option<bool>> = items.iter().map(|i| i.task).collect();
         assert_eq!(tasks, [Some(true), Some(false), None]);
         // 照 GFM：鬆散清單也轉（原版不轉，已記錄差異）
         let loose = parse("- [x] a\n\n- [ ] b\n");
-        let Block::List { items, .. } = &loose.blocks[0] else { panic!() };
+        let Block::List { items, .. } = &loose.blocks[0] else {
+            panic!()
+        };
         assert_eq!(items[0].task, Some(true));
     }
 
@@ -1279,18 +1525,29 @@ mod tests {
     #[test]
     fn bare_urls_link_but_code_and_links_do_not() {
         // 原標籤：行內碼裡的網址不變連結／程式碼圍欄裡的網址不變／既有 Markdown 連結不被二次包
-        assert_eq!(links(&parse("看 https://example.com/a 這裡")), vec![pair("https://example.com/a", "https://example.com/a")]);
+        assert_eq!(
+            links(&parse("看 https://example.com/a 這裡")),
+            vec![pair("https://example.com/a", "https://example.com/a")]
+        );
         assert!(links(&parse("碼 `http://x.com` 尾")).is_empty());
         let fenced = parse("```python\nhttp://in-code.com\n```\n");
         assert!(links(&fenced).is_empty());
-        assert!(matches!(&fenced.blocks[0], Block::Code { lang, code } if lang == "python" && code == "http://in-code.com"));
-        assert_eq!(links(&parse("[見 http://x.com](http://y.com)")), vec![pair("見 http://x.com", "http://y.com")]);
+        assert!(
+            matches!(&fenced.blocks[0], Block::Code { lang, code } if lang == "python" && code == "http://in-code.com")
+        );
+        assert_eq!(
+            links(&parse("[見 http://x.com](http://y.com)")),
+            vec![pair("見 http://x.com", "http://y.com")]
+        );
     }
 
     #[test]
     fn angle_autolink_is_not_wrapped_twice() {
         // 原標籤：<https://..> 角括號連結不變（不再包一層）
-        assert_eq!(links(&parse("<https://example.com>")), vec![pair("https://example.com", "https://example.com")]);
+        assert_eq!(
+            links(&parse("<https://example.com>")),
+            vec![pair("https://example.com", "https://example.com")]
+        );
     }
 
     #[test]
@@ -1298,27 +1555,42 @@ mod tests {
         // 原標籤：HTML 屬性裡的網址不變／原始 HTML <a> 內的網址不被二次包
         assert!(links(&parse("raw <span data-url=\"http://x.com\">t</span> 後")).is_empty());
         assert_eq!(
-            links(&parse("raw <a href=\"http://short\">https://long.example/x</a> end")),
+            links(&parse(
+                "raw <a href=\"http://short\">https://long.example/x</a> end"
+            )),
             vec![pair("https://long.example/x", "http://short")]
         );
         // <br> 在連結外
         let doc = parse("見 http://x.com<br> 後");
         assert_eq!(links(&doc), vec![pair("http://x.com", "http://x.com")]);
-        assert_eq!(first_inline(&doc).text, "見 http://x.com\n後", "換行後的空白丟掉（原版 Qt 實測）");
+        assert_eq!(
+            first_inline(&doc).text,
+            "見 http://x.com\n後",
+            "換行後的空白丟掉（原版 Qt 實測）"
+        );
     }
 
     #[test]
     fn urls_with_underscores_split_by_parser_are_rejoined() {
         // 原標籤：URL 路徑內的底線不被當強調（整段網址進同一個 <a>）
         let doc = parse("見 https://x/a_b_c/d_e 完");
-        assert_eq!(links(&doc), vec![pair("https://x/a_b_c/d_e", "https://x/a_b_c/d_e")]);
+        assert_eq!(
+            links(&doc),
+            vec![pair("https://x/a_b_c/d_e", "https://x/a_b_c/d_e")]
+        );
         assert!(first_inline(&doc).spans().all(|(_, s)| !s.italic));
     }
 
     #[test]
     fn autolinks_inside_headings_and_tables() {
         let doc = parse("# 看 www.a.com\n\n| h |\n|---|\n| x@y.io |\n");
-        assert_eq!(links(&doc), vec![pair("www.a.com", "http://www.a.com"), pair("x@y.io", "mailto:x@y.io")]);
+        assert_eq!(
+            links(&doc),
+            vec![
+                pair("www.a.com", "http://www.a.com"),
+                pair("x@y.io", "mailto:x@y.io")
+            ]
+        );
     }
 
     #[test]
@@ -1328,8 +1600,16 @@ mod tests {
         let doc_b = "# 文件 B\n\n不同註腳[^b1]。\n\n[y][rb]\n\n[rb]: https://example.org/b\n\n```javascript\nconst beta = () => 2;\n```\n\n[^b1]: 註腳 B1\n";
         let a = parse(doc_a);
         let b = parse(doc_b);
-        let Some(Block::Footnotes(notes)) = a.blocks.last() else { panic!("{:?}", a.blocks.last()) };
-        assert_eq!(notes.iter().map(|n| (n.label.as_str(), n.number)).collect::<Vec<_>>(), [("a1", 1), ("a2", 2)]);
+        let Some(Block::Footnotes(notes)) = a.blocks.last() else {
+            panic!("{:?}", a.blocks.last())
+        };
+        assert_eq!(
+            notes
+                .iter()
+                .map(|n| (n.label.as_str(), n.number))
+                .collect::<Vec<_>>(),
+            [("a1", 1), ("a2", 2)]
+        );
         assert!(!format!("{b:?}").contains("註腳 A1"));
         assert!(!b.links.iter().any(|l| l.contains("example.com/one")));
         assert!(links(&a).contains(&pair("x", "https://example.com/one")));
@@ -1341,22 +1621,41 @@ mod tests {
     fn footnotes_follow_definition_order_and_keep_unreferenced_ones() {
         // 原版實測（Python-Markdown 3.10.3）：依定義順序編號、沒被引用的也列出、引用幾次就有幾個返回連結
         let doc = parse("a[^a] b[^b] a[^a]\n\n[^b]: B\n[^c]: C\n[^a]: A\n");
-        let Some(Block::Footnotes(notes)) = doc.blocks.last() else { panic!("{:?}", doc.blocks.last()) };
-        assert_eq!(notes.iter().map(|n| (n.label.as_str(), n.number)).collect::<Vec<_>>(), [("b", 1), ("c", 2), ("a", 3)]);
+        let Some(Block::Footnotes(notes)) = doc.blocks.last() else {
+            panic!("{:?}", doc.blocks.last())
+        };
+        assert_eq!(
+            notes
+                .iter()
+                .map(|n| (n.label.as_str(), n.number))
+                .collect::<Vec<_>>(),
+            [("b", 1), ("c", 2), ("a", 3)]
+        );
         assert_eq!(first_inline(&doc).text, "a3 b1 a3");
-        let anchors: Vec<&str> = first_inline(&doc).anchors.iter().map(|(_, a)| a.as_str()).collect();
+        let anchors: Vec<&str> = first_inline(&doc)
+            .anchors
+            .iter()
+            .map(|(_, a)| a.as_str())
+            .collect();
         assert_eq!(anchors, ["fnref:a", "fnref:b", "fnref2:a"]);
-        let Block::Paragraph { chunks, .. } = &notes[2].blocks[0] else { panic!() };
-        let Chunk::Text(last) = &chunks[0] else { panic!() };
+        let Block::Paragraph { content: last, .. } = &notes[2].blocks[0] else {
+            panic!()
+        };
         assert_eq!(last.text, "A\u{a0}↩↩");
         // 引用了未定義的註腳保持原字面
-        assert_eq!(first_inline(&parse("文[^x]\n\n[^y]: 沒人引用\n")).text, "文[^x]");
+        assert_eq!(
+            first_inline(&parse("文[^x]\n\n[^y]: 沒人引用\n")).text,
+            "文[^x]"
+        );
     }
 
     #[test]
     fn front_matter_becomes_first_block() {
         let doc = parse("---\ntitle: 首屏\n---\n\n## 段\n");
-        assert_eq!(doc.blocks[0], Block::FrontMatter(vec![pair("title", "首屏")]));
+        assert_eq!(
+            doc.blocks[0],
+            Block::FrontMatter(vec![pair("title", "首屏")])
+        );
         assert!(matches!(&doc.blocks[1], Block::Heading { id, .. } if id == "段"));
         // 沒剝的時候當成水平線 + setext 標題
         let unclosed = parse("---\ntitle: 未關閉\nauthor: 保留\n");
@@ -1373,31 +1672,42 @@ mod tests {
     #[test]
     fn tables_with_alignment() {
         let doc = parse("| a | b | c |\n|:--|:-:|--:|\n| 1 | 2 | 3 |\n");
-        let Block::Table { aligns, header, rows } = &doc.blocks[0] else { panic!() };
+        let Block::Table {
+            aligns,
+            header,
+            rows,
+        } = &doc.blocks[0]
+        else {
+            panic!()
+        };
         assert_eq!(aligns, &[Align::Left, Align::Center, Align::Right]);
-        assert_eq!(header.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(
+            header.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
         assert_eq!(rows[0][2].text, "3");
     }
 
     #[test]
     fn definition_lists() {
         let doc = parse("術語\n: 解釋一\n: 解釋二\n");
-        let Block::DefList(items) = &doc.blocks[0] else { panic!("{:?}", doc.blocks) };
+        let Block::DefList(items) = &doc.blocks[0] else {
+            panic!("{:?}", doc.blocks)
+        };
         assert!(matches!(&items[0], DefItem::Title(t) if t.text == "術語"));
         assert_eq!(items.len(), 3);
     }
 
     #[test]
     fn html_blocks_keep_text_only() {
-        let doc = parse("<div align=\"center\">\n  <b>粗</b> &amp; 字<br>下一行\n  <!-- 註解 -->\n</div>\n");
+        let doc = parse(
+            "<div align=\"center\">\n  <b>粗</b> &amp; 字<br>下一行\n  <!-- 註解 -->\n</div>\n",
+        );
         let texts: Vec<&str> = doc
             .blocks
             .iter()
             .filter_map(|b| match b {
-                Block::Paragraph { chunks, .. } => match &chunks[0] {
-                    Chunk::Text(t) => Some(t.text.as_str()),
-                    Chunk::Image(_) => None,
-                },
+                Block::Paragraph { content, .. } => Some(content.text.as_str()),
                 _ => None,
             })
             .collect();

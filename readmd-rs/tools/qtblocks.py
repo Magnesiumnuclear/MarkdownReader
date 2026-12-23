@@ -60,8 +60,15 @@ while block.isValid():
     rect = layout.blockBoundingRect(block)
     lay = block.layout()
     lines = [(round(lay.lineAt(i).y(), 1), round(lay.lineAt(i).height(), 1)) for i in range(lay.lineCount())]
+    # Inline objects (images, check boxes) as (left, bottom); they sit on the baseline.
+    objects = [
+        (round(rect.x() + line.cursorToX(at)[0], 1), round(rect.y() + line.y() + line.ascent(), 1))
+        for line in (lay.lineAt(i) for i in range(lay.lineCount()))
+        for at in range(line.textStart(), line.textStart() + line.textLength())
+        if block.text()[at] == "\ufffc"
+    ]
     snippet = block.text()[:24].replace("\n", " ")
     bf = block.blockFormat()
     cf = block.charFormat()
-    print(f"{block.blockNumber():3d} y={rect.y():7.1f} h={rect.height():6.1f} mt={bf.topMargin():5.1f} mb={bf.bottomMargin():5.1f} lh={bf.lineHeight():5.1f}/{bf.lineHeightType()} fs={cf.fontPointSize():4.1f} lines={lines[:3]} {snippet!r}")
+    print(f"{block.blockNumber():3d} y={rect.y():7.1f} h={rect.height():6.1f} mt={bf.topMargin():5.1f} mb={bf.bottomMargin():5.1f} lh={bf.lineHeight():5.1f}/{bf.lineHeightType()} fs={cf.fontPointSize():4.1f} lines={lines[:3]}{f' objects={objects}' if objects else ''} {snippet!r}")
     block = block.next()

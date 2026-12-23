@@ -6,7 +6,7 @@
 （`&and;` 是 U+22A5、`&or;` 是 U+22A6；`&emsp;`、`&ensp;`、`&thinsp;` 是一般空白）。
 這裡逐一試過 HTML5 的全部名稱，只收 Qt 真的會解的，值照 Qt 的結果。
 
-執行（要能 import PyQt6，用原版的環境）：py -3.13 -X utf8 readmd-rs/tools/gen_entities.py
+執行（要能 import PyQt6，用原版的環境）：py -3.13 -X utf8 readmd-rs/tools/gen_entities.py，再跑一次 cargo fmt。
 """
 
 from __future__ import annotations
