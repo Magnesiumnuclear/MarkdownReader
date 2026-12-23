@@ -129,6 +129,19 @@ pub fn read_text_file(path: &Path) -> Result<LoadedDocument, DocumentError> {
     Ok(LoadedDocument { text, meta })
 }
 
+/// 貼上的內容沒有檔案，替它造一份資訊（`meta_for_pasted`）：路徑是空的，
+/// 編碼寫的是「存成檔案時會是什麼」，字數照原版算全部的字元（含空白）。
+pub fn meta_for_pasted(text: &str) -> DocumentMeta {
+    DocumentMeta {
+        path: PathBuf::new(),
+        encoding: "UTF-8",
+        size_bytes: text.len() as u64,
+        modified: SystemTime::now(),
+        char_count: text.chars().count(),
+        line_count: line_count(text),
+    }
+}
+
 pub fn line_count(text: &str) -> usize {
     text.bytes().filter(|&b| b == b'\n').count() + 1
 }

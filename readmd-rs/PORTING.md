@@ -32,18 +32,20 @@ cargo clippy --all-targets -- -D warnings
 | Pygments | `highlight.rs`、`powershell.rs` | syntect，語法集用 `two-face`；PowerShell 自己斷詞。新開的文件先畫沒上色的程式碼，在背景上色（`Flat::color_in_background`） |
 | `app/theme.py` | `theme.rs` | 色票照抄（測試逐色比對） |
 | `app/find_bar.py` | `search.rs`（邏輯）＋ `app.rs`（介面） | 比對、去抖、循環、置中判斷可以不開視窗測 |
-| `app/tab_bar.py`、`app/window_manager.py` 的分頁規則 | `tabs.rs` ＋ `app.rs` | 關分頁後的焦點、最近關閉、`Ctrl+1…9`、`Ctrl+Tab`；「返回」的紀錄（`Visits`）也在這裡 |
+| `app/tab_bar.py`、`app/window_manager.py` 的分頁規則 | `tabs.rs` ＋ `app.rs` | 關分頁後的焦點、最近關閉（檔案與貼上的文字）、`Ctrl+1…9`、`Ctrl+Tab`；「返回」的紀錄（`Visits`）也在這裡 |
+| `app/tab_bar.py` 的拖曳、`app/window_manager.py` 的視窗清單與落點判斷 | `drag.rs`（規則）＋ `app/tabdrag.rs`（縮影、指示線、搬分頁）＋ `app/multi.rs`（視窗清單、開關視窗） | 拖出分頁列拆成新視窗、拖到別的視窗的分頁列合併。**在分頁列內左右拖曳重排不做**（見 3.2） |
+| `app/viewer.py` 的貼上與存檔詢問（`paste_markdown`、`_confirm_close_tab`、`closeEvent`） | `app/pasted.rs` ＋ `save_dialog.rs` | 詢問畫在視窗裡（原版是系統的訊息方塊）；存檔對話框是系統的 |
 | `app/settings_panel.py` | `settings_panel.rs`（畫面）＋ `app.rs`（套用、存檔） | 沒有「語言」那一列，其他選項與文案相同 |
 | `app/viewer.py` `_open_external` 的對話框 | `link_dialog.rs` | 畫在視窗裡、跟著主題；Enter 開啟、Esc 取消 |
 | `app/viewer.py` 連結分派 | `links.rs` | |
 | `app/viewer.py` 檔案監看 | `watch.rs` | |
-| `app/viewer.py` 歡迎頁、錯誤頁 | `pages.rs` | 歡迎頁少一列快速鍵（貼上） |
+| `app/viewer.py` 歡迎頁、錯誤頁 | `pages.rs` | 16 列快速鍵和貼上的提示都有 |
 | `app/viewer.py` 其餘介面 | `app.rs` | |
 | `app/single_instance.py` ＋ `window_manager.py` 的連發判定 | `ipc.rs` | 管道名稱改成 `readmd-rs.SingleInstance.<工作階段>`（DESIGN 第 31 條） |
 | QSettings（登錄檔） | `settings.rs` | INI 檔，鍵名沿用（DESIGN 第 34 條） |
-| `app/win32.py` | `win32.rs` | 檔案總管選取、開檔對話框、前景視窗、本地時間、錄影排除（`set_capture_hidden`） |
+| `app/win32.py` | `win32.rs` | 檔案總管選取、開檔與存檔對話框、前景視窗、本地時間、錄影排除（`set_capture_hidden`）；拖曳分頁用的：游標位置、游標下由上到下的視窗、把視窗疊到上面、暫時釘選、工作區、縮影視窗的透明度與形狀 |
 
-程式量（不含空行與註解）：Rust 約 14,700 行，其中檔內的測試模組約 3,900 行（不含產生出來的 `html_entities.rs`；
+程式量（不含空行與註解）：Rust 約 17,500 行，其中測試約 5,200 行（不含產生出來的 `html_entities.rs`；
 照 `cargo fmt` 的格式算，沒套用之前行寬較寬、行數較少）；
 上表原版的檔案合計約 6,000 行 Python（標題列、設定面板、Mermaid 的檔案沒算；`viewer.py` 等檔案裡的 Mermaid、拖曳分頁程式碼有算進去）。
 Rust 多出來的主要是 `layout.rs`／`wrap.rs`：
@@ -60,7 +62,7 @@ Rust 多出來的主要是 `layout.rs`／`wrap.rs`：
 | `section_rendering`：編碼、front matter、Markdown 轉換、自動連結、標題 id、圖片路徑、註腳、定義清單、大檔 | `document.rs`、`frontmatter.rs`、`markdown.rs`、`autolink.rs`、`slug.rs`、`links.rs` 的單元測試；`tests/differential.rs` | 差異測試由 `tools/gen_differential.py` 用原版程式跑同一批輸入產生期望值（解碼 20 組、front matter 24 組、Markdown 39 組，共 83 組） |
 | `section_render_cache` | 無 | Qt 專屬（`setHtml` 快取）。Rust 只解析一次、改寬度時重排 |
 | `section_language` | 無 | 不做英文介面 |
-| `section_tabs`、`section_tab_shortcuts` | `tabs.rs`：`closing_tab_moves_focus_by_index_rules`、`ctrl_number_jumps`、`ctrl_tab_cycles_and_single_tab_does_nothing`、`closed_stack_keeps_ten_and_reinserts_at_clamped_index`、`open_paths_dedupes_and_defers`、`names_and_titles` | 拖曳分頁不做 |
+| `section_tabs`、`section_tab_shortcuts` | `tabs.rs`：`closing_tab_moves_focus_by_index_rules`、`ctrl_number_jumps`、`ctrl_tab_cycles_and_single_tab_does_nothing`、`closed_stack_keeps_ten_and_reinserts_at_clamped_index`、`open_paths_dedupes_and_defers`、`names_and_titles`、`closed_stack_remembers_files_and_pasted_text_but_not_blank_tabs` | |
 | `section_session` | `settings.rs`：`ini_round_trip_keeps_sections_and_unknown_keys`、`prefs_defaults_and_sanitizing`、`booleans_fall_back_to_default_on_garbage`、`geometry_parsing`、`position_is_kept_only_when_title_bar_is_on_a_monitor` | |
 | `section_window` | `app.rs`：`pinning_tells_the_window_and_is_saved`、`settings_panel_covers_the_page_and_closes_again`、`every_setting_applies_and_is_saved`、`font_buttons_stop_at_the_limits`、`external_links_are_confirmed_when_asked_to`、`following_the_system_again_ignores_the_locked_color`；`link_dialog.rs` 2 個 | 不開視窗、送按鍵和滑鼠跑完整的主程式。標題、`F11`、狀態列是手動驗收 |
 | `section_capture_exclusion` | `win32.rs`：`capture_state_is_read_back_from_the_window`；`app.rs`：`capture_switch_never_claims_more_than_the_system_did` | 前者用一個真的（沒顯示的）視窗。錄影時看不看得到由 `tools/accept_title_bar.py` 實機驗收 |
@@ -69,7 +71,10 @@ Rust 多出來的主要是 `layout.rs`／`wrap.rs`：
 | `section_single_instance` | `ipc.rs`：`pipe_name_uses_session_or_override`、`message_encoding_round_trip`、`round_trip_in_order`、`second_server_on_same_name_is_refused`、`no_server_fails_fast`、`oversized_message_is_dropped`、連發判定 5 個（含 `paths_during_first_render_join_the_batch`） | |
 | `section_watch` | `watch.rs` 6 個（含 3 秒輪詢 `watcher_also_notifies_periodically_without_changes`） | |
 | `section_portable` | `settings.rs`：`data_dir_honors_portable_root` | |
-| `section_tab_dnd`、`section_mermaid`、`section_installer`、`section_teardown` | 無 | 不在範圍內（DESIGN 第 1 節「不做」） |
+| `section_tab_dnd`（拆分、合併、落點、縮影位置） | `drag.rs` 9 個（離開分頁列多遠才算、放開時合併／拆分／無動作、插入位置、游標下最上面的分頁列、看穿自己的視窗但不看穿別的程式、被別的程式蓋住時只認露出來的上緣、什麼時候要暫時釘選、新視窗與縮影的位置）；`app/tests/windows.rs`：`a_tab_torn_off_gets_its_own_window_and_can_be_merged_back`、`pressing_a_tab_switches_to_it_and_moving_starts_a_drag`、`the_insert_marker_sits_on_the_gap_the_tab_would_land_in`、`moving_a_pasted_tab_to_another_window_never_asks` | 規則不碰視窗系統，直接測。真的用滑鼠拖由 `tools/accept_windows.py` 實機驗收。在分頁列內重排的部分沒有對應（不做） |
+| （`section_tabs`、`section_tab_dnd` 裡多個視窗的部分：開關、轉交給最後用過的視窗） | `app/tests/windows.rs`：`the_first_window_hides_while_others_stay_and_the_last_one_quits`、`closing_another_window_leaves_the_first_one_alone`、`forwarded_files_open_in_the_window_used_last`、`dialog_results_go_back_to_the_window_that_asked`、`changed_files_reload_in_every_window`、`pinning_is_per_window_and_new_windows_follow_the_last_choice`、`hiding_from_capture_covers_every_window_at_once`、`settings_changed_in_one_window_reach_the_others`、`the_shell_hands_every_window_to_the_framework_each_frame` | |
+| （`section_tabs`、`section_tab_shortcuts` 裡貼上的部分） | `app/tests/windows.rs`：`pasting_fills_a_tab_without_a_file_and_nothing_else`、`closing_a_pasted_tab_asks_first_and_every_answer_is_honoured`、`saving_over_an_open_file_refreshes_the_tab_that_shows_it`、`closing_the_window_asks_about_each_pasted_tab_and_cancel_keeps_it_open`；`tabs.rs`：`only_pasted_tabs_with_something_in_them_ask_before_closing`；`save_dialog.rs` 2 個 | 系統的存檔對話框在測試裡不開，直接把選到的路徑交回去 |
+| `section_mermaid`、`section_installer`、`section_teardown` | 無 | 不在範圍內（DESIGN 第 1 節「不做」） |
 | （原版沒有，搜尋列的行為散在各 section） | `search.rs` 18 個 | 照 `find_bar.py` 的行為寫的特性測試 |
 | （原版沒有，排版由 Qt 負責） | `wrap.rs` 17 個、`layout.rs` 8 個、`tests/layout_qt.rs` 17 個、`fonts.rs` 10 個 | 期望值都是讓原版實際排版量出來的（見第 4 節） |
 | `section_window` 的標題列、`section_rendering` 的圖片路徑 | `title_bar.rs` 7 個、`icons.rs` 6 個、`spaced_paths.rs` 3 個 | 視窗的實際動作（拖曳、縮放、最大化）由 `tools/accept_title_bar.py` 實機驗收 |
@@ -141,7 +146,18 @@ repo 內的文件實際碰到的差異，以及差異測試和文件核對時用
   套用時立刻存檔。改回「跟隨系統」時先看登錄檔：鎖定過深淺色之後，視窗系統回報的還是鎖定時的顏色。
 - **錄影排除的狀態**：和原版一樣設定完再讀回來，沒生效就不亮、不存，並在狀態列說明。
 - **捲到底就停**：egui 預設會衝過頭再彈回來（跳到靠近文件尾端的錨點、觸控板），原版不會，所以關掉。
-- DESIGN 第 3 節其他各條照建議做（分頁拖曳、搜尋列固定右上角等）。
+- **拖曳分頁**（2026-12-23 補上拆分與合併）：
+  - 在分頁列內左右拖曳重排**不做**（使用者決定）。在自己的分頁列上放開等於沒拖；指示線只畫在要併進去的**另一個**視窗上。
+  - 縮影、徽章文字（合併／拆分為新視窗／無動作）、不透明度（0.9，要合併時 0.45）、離開分頁列 48 點才算拖出去、
+    新視窗落在游標左邊 120 點、看穿自己的視窗找目標、被蓋住的目標疊到上面並暫時釘選，都照原版。
+  - 只剩一個分頁的視窗拖到空白處是「無動作」（原版也是：拆出去等於搬視窗）。
+- **多個視窗**：
+  - 主題、字級、行高、內文寬度、狀態列、自動重新載入等設定是整個程式共用的，在一個視窗改了，其他視窗立刻跟著變（原版只有語言和錄影排除會推給其他視窗）。錄影排除和原版一樣是所有視窗一起開關：按的那個視窗生效了才推給其他視窗，每個視窗的按鈕照它自己讀回來的結果亮。釘選是每個視窗各自的，設定檔記最後切換的那個值，新視窗照它。
+  - 第一個視窗關掉、別的還開著時，它只是藏起來（框架規定第一個視窗一關程式就結束），分頁和狀態都丟掉；之後轉交來的檔案開在最後用過的視窗。最後一個視窗關了才結束。
+  - 還原分頁記的是最後關掉的那個視窗（和原版相同）；「最近關閉」每個視窗各記各的。
+- **貼上**：只收文字。剪貼簿裡沒有文字時框架不會送出貼上事件，所以不會出現「剪貼簿沒有文字可以貼上」；只有空白時才有這句（原版兩種情形都會顯示）。
+- **存檔詢問**畫在視窗裡（原版用系統的訊息方塊）；問的時候快捷鍵都不作用，Enter 是儲存、Esc 是取消。
+- DESIGN 第 3 節其他各條照建議做（搜尋列固定右上角等）。
 
 ---
 
@@ -266,10 +282,10 @@ egui 自己的排版和 Qt 不同，下面這些都是照原版的閱讀元件�
 
 | 項目 | 指令 | 結果 |
 |---|---|---|
-| 建置 | `cargo build --release` | 成功；`readmd.exe` 11,812,864 bytes |
-| 測試 | `cargo test` | 251 個全過（lib 231、差異 3、排版對照 17） |
+| 建置 | `cargo build --release` | 成功；`readmd.exe` 12,020,736 bytes |
+| 測試 | `cargo test` | 281 個全過（lib 261、差異 3、排版對照 17） |
 | clippy | `cargo clippy --all-targets -- -D warnings` | 無警告 |
-| 突變驗證 | `py -3.13 -X utf8 tools/mutate.py . <報告檔>`：一次弄壞一處、跑對應測試，看該測試有沒有失敗。在 `target/mutants/` 的複本上平行跑，不動 `src/` | 200 個全部抓到（2026-12-23 修掉兩個排版差異之後整組重跑）。只涵蓋有單元測試的部分（見第 5 節）。把語法集換回 syntect 內附的，`languages_beyond_the_syntect_defaults_get_colors` 會失敗 |
+| 突變驗證 | `py -3.13 -X utf8 tools/mutate.py . <報告檔>`：一次弄壞一處、跑對應測試，看該測試有沒有失敗。在 `target/mutants/` 的複本上平行跑，不動 `src/` | 293 個全部抓到（2026-12-23 加上拆分合併、多視窗、貼上之後整組重跑 291 個，有 2 個要修：一個舊項目的字串沒跟著改、一個新測試沒測到，修完重跑通過；之後補的 `E1`、`E2` 單獨跑。這次新增 93 個：`D1`～`D21`、`Q1`～`Q30`、`M1`～`M40`、`E1`、`E2`）。只涵蓋有單元測試的部分（見第 5 節）。把語法集換回 syntect 內附的，`languages_beyond_the_syntect_defaults_get_colors` 會失敗 |
 | 排版對照 | `sample.md`、`README.md`、`docs/01`、`docs/04` × 7 種設定（寬 700／970／1600、字級 8／11／16／24、行高 140／160／200），`tools/cmp_many.sh`，最終程式碼 | 28 組的文件總高度和原版完全相同，配得上的區塊位置也都一致（用每個區塊文字的前 8 個字配對；圖片、分隔線等沒有文字的配不上） |
 | 排版對照 | 根目錄與 `docs/` 的 15 份文件（寬 970、11pt），最終程式碼 | 12 份總高度和原版完全相同。不同的 3 份：`HANDOFF.md`（清單縮排、清單裡的圍欄）、`docs/07`（段落後接清單，80px）、`Mermaid 測試.md`（Mermaid）。`專案架構路徑.md` 有 1 個區塊被比對腳本配錯（兩行開頭都是「→ Window」），總高度相同 |
 | 排版對照 | `tests/data/inline_images.md`（28 張圖片，行內、清單、表格、引言、破圖）× 4 種設定 | 每張圖片的位置和文件總高度都和原版相同 |
@@ -279,6 +295,6 @@ egui 自己的排版和 Qt 不同，下面這些都是照原版的閱讀元件�
 | 排版對照 | `tests/data/powershell.ps1` × 7 種設定，加上 25 個真實腳本（各取前 150 行）× 寬 560、970 | 57 組總高度全部和原版相同（修掉「開頭的空白自己占一列」和「圍欄頭尾的空行」之前有 7 組不同）。上色與否高度一樣 |
 | 排版對照 | 上面兩條規則的邊界情況 87 種（空白的種類與長度、空白後面接什麼、各種區塊；圍欄頭尾的空行、只有空白的行、有無語言、波浪圍欄），寬 420、11pt | 85 種總高度和原版相同；不同的 2 種是沒有收尾的圍欄（3.1）和 Mermaid（不做） |
 | 排版對照 | `tests/data/italics.md` × 6 種字級 × 200 種寬度，挑出「凸出規則會影響結果」的 81 組和原版比 | 81 組總高度全部相同 |
-| 實機驗收 | `tools/accept_title_bar.py --real-mouse`、`tools/accept_minimized.py`、`tools/accept_missing.py`；畫面檢查 | 2026-12-23 在 19:03 建置的最終執行檔上跑，三支全部通過（後兩支放在另一個桌面上跑，不看畫面也不送滑鼠）。`accept_title_bar.py` 33 項：內容蓋滿整個視窗、最大化時剛好是工作區、四個角是圓的、邊緣沒有框線、最大化與還原（按鈕、雙擊）、最小化、換主題、開搜尋列、拖曳移動、拉右下角／左邊／上緣、縮放後還能移動、按最右上角那一個像素關閉（結束碼 0）；釘選（系統的最上層狀態、存檔）、錄影排除（系統讀回 0x11，螢幕截圖和視窗截圖都拍不到，關掉後恢復）、兩者下次啟動照舊、設定面板開關、點連結之後按返回回到原來的位置。`accept_minimized.py`：最小化時轉交，0.19 秒內還原並換成新檔。`accept_missing.py`：轉交不存在的路徑，開出錯誤頁分頁、第二個行程結束碼 0。設定面板（深色、淺色、420 點寬）和外部連結對話框的長相，是把程式畫出來的內容算成圖片看的，沒有開視窗。搜尋、字級、分頁、檔案改了自動重新載入是 2026-12-22 在較早的建置上手動看的 |
-| 沒驗到 | | 拖曳檔案進視窗、`Ctrl+O` 對話框、選取與複製；錄影排除只用螢幕擷取驗過，沒有用錄影軟體實際錄 |
+| 實機驗收 | `tools/accept_windows.py`、`tools/accept_title_bar.py --real-mouse`、`tools/accept_minimized.py`、`tools/accept_missing.py`；畫面檢查 | 2026-12-23 22:23 的建置（現在 `dist` 裡的這個）在真正的桌面上跑 `accept_windows.py` 33 項、`accept_title_bar.py` 33 項，全部通過。`accept_windows.py` 真的用滑鼠拖分頁：按分頁切換；拖出去出現縮影（抓的那一點在游標底下、不擋滑鼠、在最上層、不透明度 0.9、畫出分頁的樣子、徽章描邊、只露出分頁和徽章），放開變成新視窗（標題、落在游標旁、內容蓋滿、畫出來了），原視窗換到別的分頁；只有一個分頁的視窗拖到空白處不拆；拖到另一個視窗的分頁列上縮影變淡、跟著游標、徽章變實心、目標出現指示線，放開後合併、插在兩個分頁中間、指示線收掉；目標的分頁列被來源蓋住也找得到並疊上來；關第一個視窗另一個還在、轉交的檔案開在剩下的視窗、最後一個關了程式結束、還原清單是最後關的那個視窗的。第一次跑（20:51 的建置）26/29：縮影一直留在螢幕外。原因是框架把它設成不收滑鼠的視窗，系統要等這個程式的其他視窗都畫完才讓它畫，拖曳中來源視窗每一幀都在重畫，它就永遠輪不到；改成縮影第一次畫的時候自己找到視窗、畫完才設成不收滑鼠，要重畫時先改回來（`app/tabdrag.rs`、`win32::set_click_through`）。這段只有真的視窗才會跑，單元測試測不到，靠這支腳本（修之前的建置在這幾項會失敗）。`accept_title_bar.py` 33 項：內容蓋滿整個視窗、最大化時剛好是工作區、四個角是圓的、邊緣沒有框線、最大化與還原（按鈕、雙擊）、最小化、換主題、開搜尋列、拖曳移動、拉右下角／左邊／上緣、縮放後還能移動、按最右上角那一個像素關閉（結束碼 0）；釘選（系統的最上層狀態、存檔）、錄影排除（系統讀回 0x11，螢幕截圖和視窗截圖都拍不到，關掉後恢復）、兩者下次啟動照舊、設定面板開關、點連結之後按返回回到原來的位置。`accept_minimized.py`、`accept_missing.py` 是在 20:51 的建置上、放在另一個桌面跑的（都通過：最小化時轉交 0.16 秒內還原並換成新檔；轉交不存在的路徑開出錯誤頁分頁、第二個行程結束碼 0），之後只改了縮影，沒有重跑。設定面板（深色、淺色、420 點寬）和外部連結對話框的長相，是把程式畫出來的內容算成圖片看的，沒有開視窗。搜尋、字級、分頁、檔案改了自動重新載入是 2026-12-22 在較早的建置上手動看的 |
+| 沒驗到 | | 貼上在真正的桌面上還沒驗過（`accept_windows.py --clipboard` 會暫時改剪貼簿，沒有跑；貼上與存檔詢問只有單元測試）；拖曳檔案進視窗、`Ctrl+O` 對話框、選取與複製；釘選視窗蓋住目標時的暫時釘選只有單元測試；多視窗之後的啟動速度沒有重量；錄影排除只用螢幕擷取驗過，沒有用錄影軟體實際錄 |
 | 格式 | `cargo fmt --check` | 符合（預設設定；2026-12-23 整份套用） |

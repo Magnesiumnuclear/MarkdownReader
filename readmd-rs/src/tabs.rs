@@ -94,10 +94,52 @@ pub fn cycle(active: usize, count: usize, forward: bool) -> Option<usize> {
     })
 }
 
+/// 貼上的分頁在分頁列和標題上的名稱。
+pub const PASTED_NAME: &str = "貼上的內容";
+
+/// 貼上的分頁要關掉之前，要不要先問存檔（`_ask_save_pasted` 的前提）：
+/// 只有貼上的、而且不是只有空白的才問。空白的新分頁、讀檔案的分頁、
+/// 已經存成檔案的分頁都沒有東西會遺失。
+pub fn needs_save(pasted: Option<&str>) -> bool {
+    pasted.is_some_and(|text| !text.trim().is_empty())
+}
+
+/// 關視窗時接下來要問哪一個分頁（`closeEvent`）：由左到右，還沒存、也還沒回答過「不儲存」的第一個。
+/// `tabs` 是每個分頁的（編號、要不要問）。
+pub fn next_to_ask(tabs: impl IntoIterator<Item = (u64, bool)>, answered: &[u64]) -> Option<u64> {
+    tabs.into_iter()
+        .find(|(id, needs)| *needs && !answered.contains(id))
+        .map(|(id, _)| id)
+}
+
+/// 貼上的內容存成檔案時寫什麼：換行一律是 `\n`，貼進來的 `\r\n` 不會變成兩個換行。
+pub fn text_to_save(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// 關掉的分頁原本是什麼。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Closed {
+    File(PathBuf),
+    /// 貼上的 Markdown 原文。選「不儲存」關掉之後，這是找回它的最後機會。
+    Pasted(String),
+}
+
+impl Closed {
+    /// 空白的新分頁沒有東西可還原，不記。貼上之後存成檔案才關的分頁，記的是路徑。
+    pub fn of(path: Option<&Path>, pasted: Option<&str>) -> Option<Self> {
+        match (path, pasted) {
+            (Some(path), _) => Some(Self::File(path.to_path_buf())),
+            (None, Some(text)) => Some(Self::Pasted(text.to_owned())),
+            (None, None) => None,
+        }
+    }
+}
+
 /// 最近關閉的分頁（每個視窗一份，不寫進設定）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosedTab {
-    pub path: PathBuf,
+    pub what: Closed,
     /// 關閉時的捲動比例（0–1）。
     pub scroll: f32,
     /// 關閉前在第幾個位置。
@@ -295,19 +337,52 @@ mod tests {
         let mut closed = ClosedTabs::default();
         for i in 0..12 {
             closed.remember(ClosedTab {
-                path: PathBuf::from(format!("{i}.md")),
+                what: Closed::File(PathBuf::from(format!("{i}.md"))),
                 scroll: 0.0,
                 index: i,
             });
         }
         assert_eq!(closed.len(), 10);
         let (entry, at) = closed.reopen(3).unwrap();
-        assert_eq!(entry.path, PathBuf::from("11.md"));
+        assert_eq!(entry.what, Closed::File(PathBuf::from("11.md")));
         assert_eq!(at, 3);
         let (entry, at) = closed.reopen(30).unwrap();
         assert_eq!((entry.index, at), (10, 10));
         let mut empty = ClosedTabs::default();
         assert!(empty.reopen(1).is_none());
+    }
+
+    #[test]
+    fn closed_stack_remembers_files_and_pasted_text_but_not_blank_tabs() {
+        let file = Path::new("a.md");
+        assert_eq!(
+            Closed::of(Some(file), None),
+            Some(Closed::File(file.into()))
+        );
+        assert_eq!(
+            Closed::of(None, Some("# 貼上")),
+            Some(Closed::Pasted("# 貼上".to_owned()))
+        );
+        assert_eq!(Closed::of(None, None), None, "空白的新分頁");
+        // 貼上之後存成檔案：記路徑，重開時讀檔
+        assert_eq!(
+            Closed::of(Some(file), Some("舊的原文")),
+            Some(Closed::File(file.into()))
+        );
+    }
+
+    #[test]
+    fn only_pasted_tabs_with_something_in_them_ask_before_closing() {
+        assert!(needs_save(Some("# 標題")));
+        assert!(!needs_save(Some(" \n\t\u{3000}")), "只有空白");
+        assert!(!needs_save(None), "讀檔案的分頁、空白的新分頁");
+        // 關視窗：由左到右一個一個問，回答過「不儲存」的不再問
+        let tabs = [(1, false), (2, true), (3, true)];
+        assert_eq!(next_to_ask(tabs, &[]), Some(2));
+        assert_eq!(next_to_ask(tabs, &[2]), Some(3));
+        assert_eq!(next_to_ask(tabs, &[2, 3]), None);
+        assert_eq!(next_to_ask([(1, false)], &[]), None);
+        assert_eq!(text_to_save("a\r\nb\nc\r\n"), "a\nb\nc\n");
     }
 
     #[test]

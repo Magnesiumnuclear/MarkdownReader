@@ -267,9 +267,9 @@ fn a_long_unbreakable_run_lays_out_in_linear_time() {
 
 #[test]
 fn welcome_and_error_pages_match_the_original() {
-    // 原版的這兩頁是一般的 <h1>、<h2>（Qt 內建邊距、沒有底線）；歡迎頁拿原版同樣 15 列的內容量
+    // 原版的這兩頁是一般的 <h1>、<h2>（Qt 內建邊距、沒有底線）
     let welcome = lay_out_doc(pages::welcome(), 970.0, 11.0);
-    assert_height(&welcome, 1047.3);
+    assert_height(&welcome, 1168.3);
     assert!(
         !welcome
             .items

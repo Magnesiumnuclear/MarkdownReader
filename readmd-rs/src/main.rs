@@ -121,7 +121,7 @@ fn main() -> ExitCode {
         ipc::Server::start(&pipe, move |path| {
             let _ = sender.send(Incoming::Open(path));
             if let Some(ctx) = ctx_slot.get() {
-                ctx.request_repaint();
+                readmd::app::wake(ctx);
             }
         })
     };
@@ -148,7 +148,7 @@ fn main() -> ExitCode {
         options,
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
-            Ok(Box::new(ReadmdApp::new(cc, startup)))
+            Ok(Box::new(ReadmdApp::new(cc, startup).into_shell()))
         }),
     );
     match result {

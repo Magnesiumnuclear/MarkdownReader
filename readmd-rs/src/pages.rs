@@ -7,12 +7,16 @@ use crate::config;
 use crate::document::DocumentError;
 use crate::markdown::{Align, Block, Document, Inline, NoticeKind, Style, parse_fragment};
 
-/// 歡迎頁的快速鍵表（原版 16 列，刪掉不移植的「貼上」；「返回」照這一版的行為寫）。
-const SHORTCUTS: [(&str, &str); 15] = [
+/// 歡迎頁的快速鍵表（和原版一樣 16 列；「返回」照這一版的行為寫）。
+const SHORTCUTS: [(&str, &str); 16] = [
     ("Ctrl + O", "開啟 Markdown 檔案（開在新分頁）"),
     ("Ctrl + T", "開一個空白分頁"),
+    ("Ctrl + V", "把剪貼簿的 Markdown 原始碼貼進空白分頁並顯示"),
     ("Ctrl + W", "關閉目前分頁；只剩一個時關閉視窗"),
-    ("Ctrl + Shift + T", "重開剛關掉的分頁"),
+    (
+        "Ctrl + Shift + T",
+        "重開剛關掉的分頁（貼上後選不儲存的也找得回來）",
+    ),
     (
         "Ctrl + Tab / Ctrl + Shift + Tab",
         "切換到下一個／上一個分頁",
@@ -69,6 +73,11 @@ pub fn welcome() -> Document {
                 "把 **.md** 檔案拖曳到這個視窗，或按 **Ctrl+O** 選擇檔案即可開始閱讀。<br>\
                  設定成 **.md** 的預設開啟程式後，直接雙擊檔案就會用本程式開啟。",
             ),
+            notice(
+                NoticeKind::Info,
+                "也可以直接複製 **Markdown 原始碼**，在空白分頁按 **Ctrl+V** 貼上就會立刻排版顯示；\
+                 再貼一次會覆蓋原本的內容。",
+            ),
             heading(2, "快速鍵"),
             Block::Table {
                 aligns: vec![Align::None, Align::None],
@@ -122,7 +131,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn welcome_has_title_hint_and_fifteen_shortcuts() {
+    fn welcome_has_title_hints_and_sixteen_shortcuts() {
         let doc = welcome();
         assert!(
             matches!(&doc.blocks[0], Block::PageTitle { level: 1, content } if content.text == "Markdown 閱讀器")
@@ -138,11 +147,22 @@ mod tests {
             "{:?}",
             text.text
         );
-        let Block::Table { rows, .. } = &doc.blocks[3] else {
+        let Block::Notice { blocks, .. } = &doc.blocks[2] else {
             panic!()
         };
-        assert_eq!(rows.len(), 15);
-        assert!(!format!("{doc:?}").contains("Ctrl + V"), "貼上不移植");
+        let Block::Paragraph { content: text, .. } = &blocks[0] else {
+            panic!()
+        };
+        assert!(
+            text.text.contains("Ctrl+V") && !text.text.contains('\n'),
+            "{:?}",
+            text.text
+        );
+        let Block::Table { rows, .. } = &doc.blocks[4] else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 16);
+        assert_eq!(rows[2][0].text, "Ctrl + V");
     }
 
     #[test]
