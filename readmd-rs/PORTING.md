@@ -109,10 +109,11 @@ repo 內的文件實際碰到的差異，以及差異測試和文件核對時用
   重新載入、換主題、改字級時照舊同步上色，免得閃一下。
 - **語法高亮的語言**：語法集用 `two-face` 0.5.1（bat 整理的 213 種；syntect 內附的是 75 種），多了 TOML、TypeScript、INI、
   Dockerfile、Kotlin、Swift、SCSS、CMake 等。仍然比 Pygments 少，這些程式碼區塊在 Rust 是單色：
-  - 沒有語法檔的：**PowerShell**、VB.NET、Fortran、HLSL、CUDA 等。`two-face` 有 PowerShell，但那份語法要用 C 寫的 Oniguruma
+  - 沒有語法檔的：**PowerShell**、VB.NET、HLSL 等。`two-face` 有 PowerShell，但那份語法要用 C 寫的 Oniguruma
     正規式引擎，配純 Rust 的引擎時會被排除。
-  - 有語法檔、但寫法認不得的：`shell`、`console`、`batch`、`python3`、`jsx`、`docker`、`csharp`、`objc`、`golang`、`mysql` 等別名
-    （`bash`、`bat`、`python`、`js`、`dockerfile`、`cs`、`go`、`sql` 認得）。
+  - 語法集認不得的別名（`shell`、`python3`、`docker`、`csharp`、`objc`、`golang` 等）由 `highlight.rs` 的 `ALIASES` 對照，
+    只收 Pygments 認得的名稱。少數借用最接近的語法，顏色會和原版不同：`console`、`pycon`、`irb` 當成一般程式碼
+    （原版會分出提示符號和輸出），`jsx` 用 TypeScriptReact，`mysql`、`postgresql`、`tsql` 用一般 SQL，`cuda`、`arduino` 用 C++。
   - 語法檔裡有些授權要求附上出處；正式發布執行檔時要附上 `two_face::acknowledgement::url()` 指的那份清單。
 - **漸進式顯示**：原版大檔先 `setHtml` 前 40 個區塊、再每次 `insertHtml` 400 個；這樣插進去的區塊間距和一次
   `setHtml` 不同（`mixed.md` 漸進式總高 90,688px、一次排完 109,248px），是原版的 bug。Rust 依時間預算分批排，
@@ -235,14 +236,14 @@ egui 自己的排版和 Qt 不同，下面這些都是照原版的閱讀元件�
 
 | 項目 | 指令 | 結果 |
 |---|---|---|
-| 建置 | `cargo build --release` | 成功；`readmd.exe` 11,679,232 bytes（加 `two-face` 前 11,079,680） |
-| 測試 | `cargo test` | 216 個全過（lib 198、差異 3、排版對照 15） |
+| 建置 | `cargo build --release` | 成功；`readmd.exe` 11,683,840 bytes（加 `two-face` 前 11,079,680） |
+| 測試 | `cargo test` | 217 個全過（lib 199、差異 3、排版對照 15） |
 | clippy | `cargo clippy --all-targets -- -D warnings` | 無警告 |
-| 突變驗證 | `py -3.13 -X utf8 tools/mutate.py . <報告檔>`：一次弄壞一處、跑對應測試，看該測試有沒有失敗。在 `target/mutants/` 的複本上平行跑，不動 `src/` | 107 個全部抓到。只涵蓋有單元測試的部分（見第 5 節）。圓角與語法集改完後只重跑相關的 17 個（標題列、清單符號、深色註解斜體），也都抓到；把語法集換回 syntect 內附的，`languages_beyond_the_syntect_defaults_get_colors` 會失敗 |
+| 突變驗證 | `py -3.13 -X utf8 tools/mutate.py . <報告檔>`：一次弄壞一處、跑對應測試，看該測試有沒有失敗。在 `target/mutants/` 的複本上平行跑，不動 `src/` | 109 個全部抓到。只涵蓋有單元測試的部分（見第 5 節）。圓角與語法集改完後只重跑相關的 19 個（標題列、清單符號、深色註解斜體、語言別名），也都抓到；把語法集換回 syntect 內附的，`languages_beyond_the_syntect_defaults_get_colors` 會失敗 |
 | 排版對照 | `sample.md`、`README.md`、`docs/01`、`docs/04` × 7 種設定（寬 700／970／1600、字級 8／11／16／24、行高 140／160／200），`tools/cmp_many.sh`，最終程式碼 | 28 組的文件總高度和原版完全相同，配得上的區塊位置也都一致（用每個區塊文字的前 8 個字配對；圖片、分隔線等沒有文字的配不上） |
 | 排版對照 | 根目錄與 `docs/` 的 15 份文件（寬 970、11pt），最終程式碼 | 12 份總高度和原版完全相同。不同的 3 份：`HANDOFF.md`（清單縮排、清單裡的圍欄）、`docs/07`（段落後接清單，80px）、`Mermaid 測試.md`（Mermaid）。`專案架構路徑.md` 有 1 個區塊被比對腳本配錯（兩行開頭都是「→ Window」），總高度相同 |
 | 排版對照 | `tests/data/inline_images.md`（28 張圖片，行內、清單、表格、引言、破圖）× 4 種設定 | 每張圖片的位置和文件總高度都和原版相同 |
 | 排版對照 | `tests/data/italics.md` × 6 種字級 × 200 種寬度，挑出「凸出規則會影響結果」的 81 組和原版比 | 81 組總高度全部相同 |
-| 實機驗收 | `tools/accept_title_bar.py --real-mouse`、`tools/accept_minimized.py`、`tools/accept_missing.py`；截圖對照 | 2026-12-23 在最終執行檔（12:08 建置）上跑，全部通過。標題列 18 項：內容蓋滿整個視窗、最大化時剛好是工作區、四個角是圓的、邊緣沒有框線（看螢幕上實際的顏色）、最大化與還原（按鈕、雙擊）、最小化、換主題、開搜尋列、拖曳移動、拉右下角／左邊／上緣、縮放後還能移動、按最右上角那一個像素關閉（結束碼 0）。視窗最小化時轉交，0.16 秒內還原並換成新檔。轉交不存在的路徑，開出錯誤頁分頁、第二個行程結束碼 0。截圖看過一般視窗與關閉鈕滑過的樣子；最大化的截圖是改圓角之前看的。搜尋、字級、分頁、檔案改了自動重新載入是 2026-12-22 在較早的建置上手動看的 |
+| 實機驗收 | `tools/accept_title_bar.py --real-mouse`、`tools/accept_minimized.py`、`tools/accept_missing.py`；截圖對照 | 2026-12-23 在 12:08 建置的執行檔上跑，全部通過（之後只加了語言別名的對照表）。標題列 18 項：內容蓋滿整個視窗、最大化時剛好是工作區、四個角是圓的、邊緣沒有框線（看螢幕上實際的顏色）、最大化與還原（按鈕、雙擊）、最小化、換主題、開搜尋列、拖曳移動、拉右下角／左邊／上緣、縮放後還能移動、按最右上角那一個像素關閉（結束碼 0）。視窗最小化時轉交，0.16 秒內還原並換成新檔。轉交不存在的路徑，開出錯誤頁分頁、第二個行程結束碼 0。截圖看過一般視窗與關閉鈕滑過的樣子；最大化的截圖是改圓角之前看的。搜尋、字級、分頁、檔案改了自動重新載入是 2026-12-22 在較早的建置上手動看的 |
 | 沒驗到 | | 拖曳檔案進視窗、`Ctrl+O` 對話框、滑鼠點連結、選取與複製 |
 | 格式 | `cargo fmt --check` | 符合（預設設定；2026-12-23 整份套用） |

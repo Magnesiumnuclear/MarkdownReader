@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use eframe::egui::Color32;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Theme, ThemeSet};
-use syntect::parsing::{Scope, SyntaxSet};
+use syntect::parsing::{Scope, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 pub struct Highlighter {
@@ -20,6 +20,71 @@ pub struct Highlighter {
     light: Theme,
     dark: Theme,
 }
+
+/// 語法集認不得、但原版（Pygments）認得的語言名稱：前面是語法集認得的寫法，後面是它的別名（小寫）。
+/// 最後幾列是方言或互動畫面，借用最接近的語法。
+const ALIASES: &[(&str, &[&str])] = &[
+    ("bash", &["shell", "ksh"]),
+    (
+        "python",
+        &[
+            "python3", "python2", "py2", "sage", "starlark", "cython", "pyrex",
+        ],
+    ),
+    ("bat", &["batch", "dosbatch", "winbatch"]),
+    ("dockerfile", &["docker"]),
+    ("cs", &["csharp"]),
+    ("f#", &["fsharp"]),
+    ("go", &["golang"]),
+    ("objective-c", &["objectivec", "obj-c", "objc"]),
+    ("objective-c++", &["objectivec++", "obj-c++", "objc++"]),
+    ("makefile", &["mf", "bsdmake"]),
+    ("ini", &["dosini", "registry", "systemd"]),
+    ("properties", &["jproperties"]),
+    ("diff", &["udiff"]),
+    ("Apache Conf", &["apache", "apacheconf", "aconf"]),
+    ("coffee", &["coffee-script"]),
+    ("clj", &["clojurescript"]),
+    (
+        "lisp",
+        &["common-lisp", "scheme", "elisp", "emacs-lisp", "emacs"],
+    ),
+    ("pas", &["delphi", "objectpascal"]),
+    ("f90", &["fortran"]),
+    ("ada", &["ada95", "ada2005"]),
+    ("awk", &["gawk", "mawk", "nawk"]),
+    ("asm", &["gas"]),
+    ("dot", &["graphviz"]),
+    ("groff", &["nroff"]),
+    ("fish", &["fishshell"]),
+    ("gd", &["gdscript"]),
+    ("nim", &["nimrod"]),
+    ("nix", &["nixos"]),
+    ("lhs", &["literate-haskell", "lhaskell"]),
+    ("org", &["org-mode"]),
+    ("mediawiki", &["wikitext"]),
+    ("robot", &["robotframework"]),
+    ("jinja", &["django"]),
+    ("rhtml", &["html+erb", "html+ruby"]),
+    ("tsx", &["jsx", "react"]),
+    ("json", &["json5", "jsonld", "json-ld", "json-object"]),
+    (
+        "sql",
+        &[
+            "mysql",
+            "postgresql",
+            "postgres",
+            "plpgsql",
+            "tsql",
+            "t-sql",
+        ],
+    ),
+    ("c++", &["cuda", "arduino"]),
+    ("matlab", &["octave"]),
+    ("bash", &["console", "shell-session"]),
+    ("python", &["pycon", "python-console"]),
+    ("ruby", &["irb", "rbcon"]),
+];
 
 /// 一段程式碼的顏色與樣式（底色一律用色票的 `code_bg`，所以只取前景色）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,9 +124,18 @@ impl Highlighter {
         }
     }
 
-    /// 依語言名稱或副檔名找語法（不分大小寫）；沒標語言或找不到回 `None`。
-    pub fn has_syntax(&self, lang: &str) -> bool {
-        !lang.is_empty() && self.syntaxes.find_syntax_by_token(lang).is_some()
+    /// 依語言名稱、副檔名或別名找語法（不分大小寫）；沒標語言或找不到回 `None`。
+    fn syntax(&self, lang: &str) -> Option<&SyntaxReference> {
+        if lang.is_empty() {
+            return None;
+        }
+        self.syntaxes.find_syntax_by_token(lang).or_else(|| {
+            let lang = lang.to_ascii_lowercase();
+            let (token, _) = ALIASES
+                .iter()
+                .find(|(_, names)| names.contains(&lang.as_str()))?;
+            self.syntaxes.find_syntax_by_token(token)
+        })
     }
 
     /// 回傳每一段的位元組範圍與樣式；沒有可用的語法就回 `None`（顯示成純文字）。
@@ -71,10 +145,7 @@ impl Highlighter {
         lang: &str,
         dark: bool,
     ) -> Option<Vec<(Range<usize>, Token)>> {
-        if lang.is_empty() {
-            return None;
-        }
-        let syntax = self.syntaxes.find_syntax_by_token(lang)?;
+        let syntax = self.syntax(lang)?;
         let theme = if dark { &self.dark } else { &self.light };
         let mut lines = HighlightLines::new(syntax, theme);
         let mut spans: Vec<(Range<usize>, Token)> = Vec::new();
@@ -156,7 +227,34 @@ mod tests {
         // 原版 guess_lang=False：沒標語言不猜
         assert!(get().highlight("print(1)", "", false).is_none());
         assert!(get().highlight("x", "no-such-language", true).is_none());
-        assert!(get().has_syntax("Python"));
-        assert!(get().has_syntax("py"));
+        assert!(get().syntax("Python").is_some());
+        assert!(get().syntax("py").is_some());
+    }
+
+    #[test]
+    fn aliases_use_the_syntax_they_stand_for() {
+        let name = |lang: &str| get().syntax(lang).map(|s| s.name.as_str());
+        for (token, names) in ALIASES {
+            assert!(name(token).is_some(), "語法集裡沒有 {token}");
+            for alias in *names {
+                assert_eq!(name(alias), name(token), "{alias}");
+                let known = get().syntaxes.find_syntax_by_token(alias);
+                assert!(known.is_none(), "{alias} 本來就認得，不用列");
+            }
+        }
+        for (alias, expected) in [
+            ("shell", "Bourne Again Shell (bash)"),
+            ("Python3", "Python"),
+            ("CSharp", "C#"),
+            ("docker", "Dockerfile"),
+            ("jsx", "TypeScriptReact"),
+        ] {
+            assert_eq!(name(alias), Some(expected), "{alias}");
+        }
+        let code = "x = 1  # 註解";
+        assert_eq!(
+            get().highlight(code, "python3", true),
+            get().highlight(code, "python", true)
+        );
     }
 }
