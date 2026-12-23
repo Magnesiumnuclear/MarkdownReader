@@ -25,7 +25,8 @@ SUPPORTED_SUFFIXES = MARKDOWN_SUFFIXES + (".txt",)
 DEFAULT_WINDOW_SIZE = (980, 760)
 MIN_WINDOW_SIZE = (420, 320)
 TITLE_BAR_HEIGHT = 36
-TITLE_BUTTON_SIZE = (44, 28)   # 最小化／最大化／關閉
+# 最小化／最大化／關閉。和標題列等高、排在最右邊：滑鼠推到螢幕或視窗的右上角就點得到關閉
+TITLE_BUTTON_SIZE = (44, TITLE_BAR_HEIGHT)
 TOOL_BUTTON_SIZE = (32, 28)    # 返回／開檔／搜尋／主題／釘選
 ICON_PIXEL_SIZE = 16
 
@@ -38,6 +39,14 @@ RESIZE_MARGIN = 6
 # 游標落在捲軸這類「本來就要拖曳」的控制項上時，只保留最外側這幾像素給視窗縮放，
 # 其餘讓給控制項。沒有這條規則，10px 的捲軸會有 9px 被縮放判定搶走。
 RESIZE_MARGIN_OVER_CONTROL = 4
+
+# 右上角這一塊（三顆視窗按鈕）不做縮放判定，否則關閉鈕最外圈會變成縮放，點不到。
+# 所以那個角不能拉；上緣的其餘部分、右緣標題列以下照常。
+WINDOW_BUTTONS_SIZE = (3 * TITLE_BUTTON_SIZE[0], TITLE_BUTTON_SIZE[1])
+
+# 閱讀區左右各留的空白。視窗外框線拿掉之後內容貼齊視窗邊緣，只有閱讀區保留原本的位置：
+# 內文寬度不變就不會重新折行，捲軸也不會更靠近縮放的感應範圍。
+READING_SIDE_MARGIN = 2
 
 # --- 字級縮放 ---------------------------------------------------------------
 BASE_FONT_POINT_SIZE = 11

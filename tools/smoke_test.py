@@ -3289,6 +3289,74 @@ def section_window(args) -> None:
         check("捲軸位置讓給拖曳，不被縮放搶走",
               resizer._edges_at(geometry.right() - 7, geometry.center().y()) == 0)
 
+    # --- 外框：內容貼齊視窗邊緣，角落的那個像素也點得到關閉 --------------------
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QColor
+
+    from app import config, styles, win32
+
+    bar = viewer.title_bar
+    right, bottom = viewer.width() - 1, viewer.height() - 1
+    check("視窗右上角那個像素就是關閉鈕",
+          viewer.childAt(right, 0) is bar.close_button,
+          str(viewer.childAt(right, 0)))
+    buttons = QRect()
+    for button in (bar.minimize_button, bar.maximize_button, bar.close_button):
+        buttons |= QRect(button.mapTo(viewer, QPoint(0, 0)), button.size())
+    check("縮放讓開的範圍剛好是三顆視窗按鈕",
+          (buttons.width(), buttons.height()) == config.WINDOW_BUTTONS_SIZE
+          and buttons.topRight() == viewer.rect().topRight(), str(buttons))
+    check("視窗按鈕的範圍裡不觸發縮放",
+          all(resizer._edges_at(geometry.left() + x, geometry.top() + y) == 0
+              for x in (buttons.left(), right) for y in (0, buttons.bottom())))
+    top_edge, right_edge = Qt.Edge.TopEdge.value, Qt.Edge.RightEdge.value
+    check("視窗按鈕左邊的上緣照樣能縮放",
+          resizer._edges_at(geometry.left() + buttons.left() - 1,
+                            geometry.top()) == top_edge)
+    check("標題列以下的右緣照樣能縮放",
+          resizer._edges_at(geometry.right(),
+                            geometry.top() + buttons.bottom() + 1) == right_edge)
+
+    def window_pixel(x, y):
+        """視窗內容在邏輯座標 (x, y) 的顏色。"""
+        image = viewer.grab().toImage()
+        ratio = image.devicePixelRatio()
+        return image.pixelColor(int(x * ratio), int(y * ratio)).name()
+
+    colors = styles.palette(viewer._theme)
+    page = QColor(colors["window_bg"]).name()
+    edge_colors = [window_pixel(x, y) for x, y in (
+        (0, 0), (0, bottom // 2), (right, bottom // 2), (right // 2, 0))]
+    check("視窗邊緣沒有框線", edge_colors == [page] * 4, str(edge_colors))
+    bar.close_button.setDown(True)
+    pressed = window_pixel(right, 0)
+    bar.close_button.setDown(False)
+    check("關閉鈕的底色填滿到視窗右上角",
+          pressed == QColor(colors["close_pressed_bg"]).name(), pressed)
+    margins = (viewer.stack.x(), viewer.width() - viewer.stack.width() - viewer.stack.x())
+    check("閱讀區左右留的空白不變（內文不會重新折行）",
+          margins == (config.READING_SIDE_MARGIN,) * 2 == (2, 2), str(margins))
+
+    viewer._position_settings_panel()
+    panel = viewer.settings_panel.geometry()
+    check("設定面板蓋滿標題列以下到視窗邊緣",
+          panel == QRect(0, bar.height(), viewer.width(), viewer.height() - bar.height()),
+          str(panel))
+
+    # 圓角跟著原生視窗走：每次顯示（包含 Qt 重建原生視窗之後）都要重套
+    rounded = []
+    original_round = win32.round_window
+    win32.round_window = lambda handle: rounded.append(handle)
+    try:
+        viewer.hide()
+        viewer.show()
+        pump(200)
+    finally:
+        win32.round_window = original_round
+    check("視窗顯示時套用圓角", rounded == [int(viewer.winId())], str(rounded))
+    if sys.getwindowsversion().build >= 22000 and onscreen_only("系統接受圓角與無框線的設定"):
+        check("系統接受圓角與無框線的設定", win32.round_window(int(viewer.winId())))
+
     # --- 回歸：關閉作用分頁後搜尋列殘留舊文件的比對位置 ----------------------
     tmp = tempfile.mkdtemp()
     big = os.path.join(tmp, "big.md")

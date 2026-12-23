@@ -196,6 +196,11 @@ class FramelessResizer(QObject):
             return 0
 
         rect = window.frameGeometry()
+        buttons_width, buttons_height = config.WINDOW_BUTTONS_SIZE
+        if (global_x > rect.right() - buttons_width
+                and global_y < rect.top() + buttons_height):
+            return 0
+
         margin = self._margin
         # 游標在捲軸上時，縮放只保留最外側幾像素，其餘讓給捲軸拖曳
         if self._over_drag_control(global_x, global_y):
@@ -1193,7 +1198,7 @@ class MarkdownViewer(QWidget):
         outer.addWidget(self.root_frame)
 
         inner = QVBoxLayout(self.root_frame)
-        inner.setContentsMargins(1, 1, 1, 1)
+        inner.setContentsMargins(0, 0, 0, 0)
         inner.setSpacing(0)
 
         self.title_bar = CustomTitleBar(self.root_frame)
@@ -1223,7 +1228,11 @@ class MarkdownViewer(QWidget):
 
         inner.addWidget(self.title_bar)
         inner.addWidget(self.tab_bar)
-        inner.addWidget(self.stack, 1)
+        reading = QHBoxLayout()
+        side = config.READING_SIDE_MARGIN
+        reading.setContentsMargins(side, 0, side, 0)
+        reading.addWidget(self.stack)
+        inner.addLayout(reading, 1)
         inner.addWidget(self.status_bar)
 
         self.find_bar.optionsChanged.connect(self.set_find_options)
@@ -1550,18 +1559,12 @@ class MarkdownViewer(QWidget):
     def _position_settings_panel(self) -> None:
         """讓面板剛好覆蓋標題列以下的整個視窗內部。
 
-        位置直接從標題列的實際矩形推算，不寫死邊框寬度——外框線與版面內距
-        會疊加（實測起點是 2px 而不是 1px），寫死很容易差一列蓋到標題列。
+        位置直接從標題列的實際矩形推算，不寫死高度。
         """
         bar = self.title_bar.geometry()
-        inset = bar.left()
         top = bar.bottom() + 1
-        frame = self.root_frame
         self.settings_panel.setGeometry(
-            inset,
-            top,
-            max(0, bar.width()),
-            max(0, frame.height() - top - inset),
+            bar.left(), top, bar.width(), max(0, self.root_frame.height() - top)
         )
 
     def _sync_settings_panel(self) -> None:
@@ -2412,7 +2415,8 @@ class MarkdownViewer(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        # winId 必須在原生視窗建立後才有效
+        # winId 必須在原生視窗建立後才有效；Qt 重建原生視窗之後也會再走一次這裡
+        win32.round_window(int(self.winId()))
         if self._always_on_top and not win32.set_topmost(int(self.winId()), True):
             # 後備方案會呼叫 show()，不能在 showEvent 裡直接跑
             QTimer.singleShot(0, self._apply_always_on_top)

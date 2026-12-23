@@ -176,9 +176,10 @@ def _values(theme: str, language_code: str) -> dict[str, str]:
 _QSS = Template(
     """
 /* ---------- 視窗外框 ---------- */
+/* 不畫框線：圓角、陰影都交給系統（win32.round_window），自己畫的直角框線會在圓角處斷掉 */
 #rootFrame {
     background-color: $window_bg;
-    border: 1px solid $border;
+    border: none;
 }
 
 /* ---------- 自訂標題列 ---------- */
@@ -196,19 +197,24 @@ _QSS = Template(
 }
 #titleIcon {
     background: transparent;
-    padding-left: 6px;
+    padding-left: 8px;
 }
 
 /* ---------- 標題列與工具按鈕 ---------- */
-QToolButton#navBtn, QToolButton#closeBtn {
+QToolButton#navBtn, QToolButton#windowBtn, QToolButton#closeBtn {
     background-color: transparent;
     border: none;
     border-radius: 4px;
     margin: 0px 1px;
     padding: 0px;
 }
-QToolButton#navBtn:hover    { background-color: $hover_bg; }
-QToolButton#navBtn:pressed  { background-color: $pressed_bg; }
+/* 視窗按鈕填滿整格、貼齊視窗的上緣與右緣（右上角由系統裁成視窗的圓角） */
+QToolButton#windowBtn, QToolButton#closeBtn {
+    border-radius: 0px;
+    margin: 0px;
+}
+QToolButton#navBtn:hover, QToolButton#windowBtn:hover     { background-color: $hover_bg; }
+QToolButton#navBtn:pressed, QToolButton#windowBtn:pressed { background-color: $pressed_bg; }
 QToolButton#navBtn:checked  { background-color: $pressed_bg; }
 QToolButton#navBtn:disabled { background-color: transparent; }
 QToolButton#closeBtn:hover   { background-color: $close_hover_bg; }

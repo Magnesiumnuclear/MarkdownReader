@@ -129,6 +129,10 @@ if IS_WINDOWS:
             wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
         ]
         _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+        _dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        _dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
     except OSError:  # pragma: no cover - 沒有 dwmapi 的環境
         _dwmapi = None
 else:  # pragma: no cover - 只在非 Windows 平台走到
@@ -152,6 +156,12 @@ _GW_HWNDNEXT = 2
 # DwmGetWindowAttribute 用的常數
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
 _DWMWA_CLOAKED = 14
+
+# DwmSetWindowAttribute：Windows 11 的視窗圓角與外框顏色
+_DWMWA_WINDOW_CORNER_PREFERENCE = 33
+_DWMWA_BORDER_COLOR = 34
+_DWMWCP_ROUND = 2
+_DWMWA_COLOR_NONE = 0xFFFFFFFE
 
 # window_stack_at 最多往下走幾個視窗。桌面上的頂層視窗（含隱藏的輔助視窗）
 # 通常幾十到兩三百個；這只是防止異常環境下每次滑鼠移動都掃到天荒地老。
@@ -236,6 +246,31 @@ def set_capture_excluded(window_id: int, excluded: bool) -> int:
         return get_display_affinity(window_id)
     except Exception:
         return -1
+
+
+def round_window(window_id: int) -> bool:
+    """用 Windows 11 的視窗圓角，並去掉系統的 1px 外框線。系統不支援時回 False。
+
+    無邊框視窗預設是直角，要自己開口要。圓角是系統合成畫面時裁的，和其他視窗同樣
+    大小、有陰影，最大化時系統會自動改回直角。Windows 10 不認得這兩個設定，維持直角。
+    原生視窗被重建（setWindowFlag）後設定會掉，呼叫端要重套。
+    """
+    if _dwmapi is None or not window_id:
+        return False
+    try:
+        handle = wintypes.HWND(int(window_id))
+        results = []
+        for attribute, value in (
+            (_DWMWA_WINDOW_CORNER_PREFERENCE, _DWMWCP_ROUND),
+            (_DWMWA_BORDER_COLOR, _DWMWA_COLOR_NONE),
+        ):
+            data = wintypes.DWORD(value)
+            results.append(_dwmapi.DwmSetWindowAttribute(
+                handle, attribute, ctypes.byref(data), ctypes.sizeof(data)
+            ))
+        return results == [0, 0]
+    except Exception:
+        return False
 
 
 def is_topmost(window_id: int) -> bool:

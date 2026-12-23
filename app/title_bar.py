@@ -172,6 +172,8 @@ class CustomTitleBar(QWidget):
         self.minimize_button = IconButton("minimize", "titleBar.minimize", self)
         self.maximize_button = IconButton("maximize", "titleBar.maximize", self)
         self.close_button = IconButton("close", "titleBar.close", self, danger=True)
+        for button in (self.minimize_button, self.maximize_button):
+            button.setObjectName("windowBtn")
 
         self.back_button.setEnabled(False)
 

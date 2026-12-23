@@ -16,7 +16,7 @@ use crate::win32::{self, Grip};
 
 /// `TITLE_BAR_HEIGHT`。
 pub const HEIGHT: f32 = 36.0;
-/// 最小化、最大化、關閉：貼齊視窗的上緣和右緣，滑鼠推到右上角也點得到關閉（原版是 44×28，外圍留了一圈）。
+/// 最小化、最大化、關閉：貼齊視窗的上緣和右緣，滑鼠推到右上角也點得到關閉（`TITLE_BUTTON_SIZE`）。
 const WINDOW_BUTTON: Vec2 = vec2(44.0, HEIGHT);
 /// `TOOL_BUTTON_SIZE`：開檔、搜尋、主題。
 const TOOL_BUTTON: Vec2 = vec2(32.0, 28.0);

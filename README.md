@@ -12,7 +12,7 @@
 | 副檔名 | `.md`、`.markdown`、`.mdown`、`.mkd`、`.mkdn`、`.mdtxt`（這六個會被註冊成檔案關聯）；拖放與 `Ctrl+O` 另外接受 `.txt` |
 | 安裝 | 安裝檔（每使用者、免系統管理員、關聯指向原生轉交器、可就地升級與乾淨反安裝）與可攜版 zip：先 `.\build.ps1 -OneDir`，再 `.\build.ps1 -Installer`（後者不重新打包，另需 Inno Setup 6） |
 | 排版 | GitHub 風格 CSS、程式碼語法高亮、表格、任務清單、註腳、定義清單、刪除線、裸網址／`www.` 網域／電子郵件自動變成連結（比照 GitHub：結尾標點不算、程式碼裡的不動）、Mermaid 流程圖與序列圖（內嵌畫出）、圖片（相對路徑以文件所在資料夾為基準、過寬自動縮到視窗寬度、載不到時顯示帶 alt 與原始路徑的佔位） |
-| 視窗 | 無邊框 + 自訂標題列、拖曳移動（保留 Aero Snap）、四邊四角縮放、雙擊最大化 |
+| 視窗 | 無邊框 + 自訂標題列、Windows 11 圓角（Windows 10 是直角）、拖曳移動（保留 Aero Snap）、四邊四角縮放、雙擊最大化 |
 | 錄影隱藏 | 標題列釘選鈕旁的攝影機鈕：按下後錄影、截圖、螢幕分享（OBS、Teams、Snipping Tool、PrintScreen 等）都擷取不到本程式的視窗，你自己的螢幕照常看得到——適合錄影或分享螢幕時把講稿、筆記留在畫面上。所有視窗一起切換，設定會記住；需要 Windows 10 2004 以上，舊版 Windows 只能讓錄到的視窗變成一塊黑 |
 | 閱讀 | 深淺色主題切換、字級縮放、`Ctrl+F` 搜尋並高亮符合項（總數照實顯示，超過 2000 筆時只高亮目前位置鄰近的，計數列會註明；可切換區分大小寫／全字；連 Mermaid 圖表裡的字都找得到；搜尋列是浮動面板，可拖到任何位置）、狀態列資訊 |
 | 設定 | 覆蓋式設定面板（`Ctrl+,`）：語言、主題模式、字級、行高、內文寬度，以及五個行為開關（存檔自動重載、釘選最上層、顯示狀態列、外部連結開啟前詢問、還原上次分頁），一鍵恢復預設 |
@@ -96,7 +96,7 @@ Windows 10/11 以 **UserChoice** 雜湊保護預設程式設定，第三方程�
 
 ## 已知限制
 
-- 不支援圓角、陰影、HTML `<details>` 與 GFM 警示區塊（`> [!NOTE]`）。Mermaid 只支援 flowchart 與 sequence diagram 的子集（見 [docs/02-Mermaid.md](docs/02-Mermaid.md)）。若日後需要完整保真度，唯一解是改用 `QWebEngineView`（exe 會增加約 150MB）；渲染層已隔離在 `document.py`、`qt_html.py`、`app/mermaid/` 與 `browser.py`（`viewer.py` 只負責調度），替換成本不高。
+- 內文不支援圓角、陰影、HTML `<details>` 與 GFM 警示區塊（`> [!NOTE]`）。Mermaid 只支援 flowchart 與 sequence diagram 的子集（見 [docs/02-Mermaid.md](docs/02-Mermaid.md)）。若日後需要完整保真度，唯一解是改用 `QWebEngineView`（exe 會增加約 150MB）；渲染層已隔離在 `document.py`、`qt_html.py`、`app/mermaid/` 與 `browser.py`（`viewer.py` 只負責調度），替換成本不高。
 - 無邊框視窗不支援 Windows 11 的 Snap Layouts（滑鼠停在最大化鈕上跳出的版面選單），那需要攔截原生 `WM_NCHITTEST` 訊息。
 - 「還原上次分頁」在多視窗下只記住最後關閉的那個視窗（每個視窗關閉時都會覆寫同一份紀錄，最後寫的贏）。要完整還原多個視窗需要另一套session 格式，目前不做。
 - **還原成最大化之後，第一次點還原鈕沒有反應，要點第二次。**「一開始就以最大化
