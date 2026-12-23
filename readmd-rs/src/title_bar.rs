@@ -5,8 +5,8 @@
 //! Win+方向鍵都照常。原版標題列裡這個移植版沒有的功能（返回、設定、釘選、錄影排除）不放按鈕。
 
 use eframe::egui::{
-    self, Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, Response, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+    self, Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, Response, Sense,
+    TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 
 use crate::app::elide_middle;
@@ -16,16 +16,14 @@ use crate::win32::{self, Grip};
 
 /// `TITLE_BAR_HEIGHT`。
 pub const HEIGHT: f32 = 36.0;
-/// 內容離視窗邊緣多遠：1 的框線加 1 的底色（原版 `#rootFrame` 的框線與內距）。
-pub const FRAME_INSET: f32 = 2.0;
-/// `TITLE_BUTTON_SIZE`：最小化、最大化、關閉。
-const WINDOW_BUTTON: Vec2 = vec2(44.0, 28.0);
+/// 最小化、最大化、關閉：貼齊視窗的上緣和右緣，滑鼠推到右上角也點得到關閉（原版是 44×28，外圍留了一圈）。
+const WINDOW_BUTTON: Vec2 = vec2(44.0, HEIGHT);
 /// `TOOL_BUTTON_SIZE`：開檔、搜尋、主題。
 const TOOL_BUTTON: Vec2 = vec2(32.0, 28.0);
 /// 工具按鈕和視窗按鈕之間的空隙。
 const GROUP_GAP: f32 = 6.0;
 /// 圖示離左緣、標題文字離圖示右緣多遠（標題那邊是原版畫面量出來的）。
-const ICON_LEFT: f32 = 6.0;
+const ICON_LEFT: f32 = 8.0;
 const TITLE_LEFT: f32 = 7.0;
 /// 標題右邊留的空白，與省略後至少留的寬度。
 const TITLE_RIGHT: f32 = 4.0;
@@ -230,28 +228,19 @@ fn paint_button(ui: &Ui, response: &Response, icon: Icon, palette: &Palette) {
         (false, false, true) => palette.hover_bg,
         _ => Color32::TRANSPARENT,
     };
-    // 樣式表的 margin: 0 1px
-    ui.painter()
-        .rect_filled(response.rect.shrink2(vec2(1.0, 0.0)), 4.0, background);
+    // 視窗按鈕填滿整格（右上角由系統裁成視窗的圓角）；工具按鈕照樣式表的 margin: 0 1px 和圓角
+    let (rect, radius) = if response.rect.height() == HEIGHT {
+        (response.rect, 0.0)
+    } else {
+        (response.rect.shrink2(vec2(1.0, 0.0)), 4.0)
+    };
+    ui.painter().rect_filled(rect, radius, background);
     let color = match (hovered, danger) {
         (true, true) => palette.icon_on_accent,
         (true, false) => palette.icon_active,
         _ => palette.icon,
     };
     icons::paint(ui.painter(), response.rect.center(), icon, color);
-}
-
-/// 整個視窗的底色，和最外圈的框線（`border`：系統不畫的時候才要自己畫）。
-pub fn paint_frame(ui: &Ui, window: Rect, palette: &Palette, border: bool) {
-    ui.painter().rect_filled(window, 0.0, palette.window_bg);
-    if border {
-        ui.painter().rect_stroke(
-            window,
-            0.0,
-            Stroke::new(1.0, palette.border),
-            StrokeKind::Inside,
-        );
-    }
 }
 
 /// 視窗邊緣的縮放感應區：換游標，按下時回傳拉的是哪一邊。要在其他元件之後呼叫，才會蓋在它們上面；
@@ -278,15 +267,20 @@ pub fn resize_edges(ui: &Ui, window: Rect, scrollbar: Option<Rect>) -> Option<Gr
     pulled
 }
 
-/// 感應區的長條：上、下、左，右邊遇到捲軸的那一段變窄。
+/// 感應區的長條：上、下、左、右，右邊遇到捲軸的那一段變窄。
+/// 右上角整塊讓給三顆視窗按鈕，所以那個角不能拉。
 fn edge_strips(window: Rect, scrollbar: Option<Rect>) -> Vec<Rect> {
     let m = RESIZE_MARGIN;
     let mut strips = vec![
-        window.with_max_y(window.top() + m),
+        window
+            .with_max_y(window.top() + m)
+            .with_max_x(window.right() - 3.0 * WINDOW_BUTTON.x),
         window.with_min_y(window.bottom() - m),
         window.with_max_x(window.left() + m),
     ];
-    let right = window.with_min_x(window.right() - m);
+    let right = window
+        .with_min_x(window.right() - m)
+        .with_min_y(window.top() + HEIGHT);
     match scrollbar {
         Some(bar) => strips.extend([
             right.with_max_y(bar.top()),
@@ -372,6 +366,11 @@ mod tests {
         assert!(covered(&strips, pos2(975.0, 40.0)) && covered(&strips, pos2(975.0, 745.0)));
         // 沒有捲軸：整條 6 點
         assert!(covered(&edge_strips(WINDOW, None), pos2(975.0, 300.0)));
+        // 右上角的視窗按鈕：到最角落都不能縮放；按鈕左邊的上緣可以
+        for p in [pos2(980.0, 0.0), pos2(977.0, 20.0), pos2(850.0, 2.0)] {
+            assert!(!covered(&strips, p), "{p:?}");
+        }
+        assert!(covered(&strips, pos2(845.0, 2.0)));
         // 感應區裡的每一點都有方向
         for strip in strips {
             assert!(edge_at(WINDOW, strip.center()).is_some(), "{strip:?}");
@@ -478,6 +477,36 @@ mod tests {
     }
 
     #[test]
+    fn close_button_fills_the_corner() {
+        let ctx = egui::Context::default();
+        let mut bar = TitleBar::default();
+        let red = Theme::Dark.palette().close_hover_bg;
+        let mut filled = Vec::new();
+        for time in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(WINDOW),
+                time: Some(f64::from(time)),
+                events: vec![egui::Event::PointerMoved(pos2(979.5, 0.5))],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                bar.show(ui, Theme::Dark, "sample.md", false);
+            });
+            output.textures_delta.clear();
+            filled = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == red => Some((r.rect, r.corner_radius)),
+                    _ => None,
+                })
+                .collect();
+        }
+        let whole = Rect::from_min_max(pos2(936.0, 0.0), pos2(980.0, 36.0));
+        assert_eq!(filled, [(whole, egui::CornerRadius::ZERO)]);
+    }
+
+    #[test]
     fn edges_win_over_the_title_bar() {
         let ctx = egui::Context::default();
         let mut bar = TitleBar::default();
@@ -498,11 +527,12 @@ mod tests {
             None
         );
         run(vec![press(top, false)]);
-        // 關閉鈕最右邊的 6 點也是縮放
-        let corner = pos2(978.0, 5.0);
+        // 視窗最右上角是關閉鈕，不是縮放
+        let corner = pos2(979.5, 0.5);
         run(vec![egui::Event::PointerMoved(corner)]);
-        assert_eq!(run(vec![press(corner, true)]).1, Some(Grip::NorthEast));
-        assert_eq!(run(vec![press(corner, false)]).0, None);
+        let (_, edge, icon) = run(vec![press(corner, true)]);
+        assert_eq!((edge, icon), (None, CursorIcon::Default));
+        assert_eq!(run(vec![press(corner, false)]).0, Some(TitleAction::Close));
         // 離開邊緣就恢復一般游標
         run(vec![egui::Event::PointerMoved(pos2(400.0, 300.0))]);
         assert_eq!(run(vec![]).2, CursorIcon::Default);

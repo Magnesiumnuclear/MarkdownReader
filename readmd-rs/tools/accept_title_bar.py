@@ -38,7 +38,7 @@ user32.ReleaseDC.argtypes = [wt.HWND, ctypes.c_void_p]
 
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x200, 0x201, 0x202
 MOVESIZESTART, MOVESIZEEND = 0x000A, 0x000B
-CLOSE, MAXIMIZE, MINIMIZE, THEME, FIND = (24, 68, 112, 156, 188)  # 各按鈕中心離視窗右緣幾點
+CLOSE, MAXIMIZE, MINIMIZE, THEME, FIND = (22, 66, 110, 154, 186)  # 各按鈕中心離視窗右緣幾點
 
 root = Path(folder) / "title_root"
 (root / "data").mkdir(parents=True, exist_ok=True)
@@ -123,7 +123,7 @@ try:
         py = round(y * scale) + (height if y < 0 else 0)
         user32.PostMessageW(hwnd, message, buttons, (py << 16) | (px & 0xFFFF))
 
-    def click(x, y=20):
+    def click(x, y=18):
         if real_mouse:
             real_move(x, y)
         else:
@@ -217,11 +217,30 @@ try:
         real_button(True)
         real_button(False)
         pump(0.3)
-        drag("拖標題列移動", 300, 20, 120, 60, (120, 60, 120, 60))
+        drag("拖標題列移動", 300, 18, 120, 60, (120, 60, 120, 60))
         drag("拉右下角放大", -3, -3, 60, 45, (0, 0, 60, 45))
         drag("拉左邊縮小", 2, 300, 60, 0, (60, 0, 0, 0))
         drag("拉上緣", 300, 2, 0, 40, (0, 40, 0, 0))
-        drag("縮放之後還能移動", 300, 20, -90, -60, (-90, -60, -90, -60))
+        drag("縮放之後還能移動", 300, 18, -90, -60, (-90, -60, -90, -60))
+
+    def on_screen(points):
+        """螢幕上實際看到的顏色（系統裁圓角、畫框線之後），座標是相對視窗左上角的像素。"""
+        left, top, _, _ = window_rect()
+        screen = user32.GetDC(None)
+        colors = [gdi32.GetPixel(screen, left + x, top + y) for x, y in points]
+        user32.ReleaseDC(None, screen)
+        return ["#%02x%02x%02x" % (c & 255, c >> 8 & 255, c >> 16 & 255) for c in colors]
+
+    def outline():
+        """圓角與框線：角落看到的是後面的東西，邊緣第一個像素就是視窗自己的顏色。"""
+        real_move(300, 200)
+        left, top, right, bottom = window_rect()
+        width, height, middle = right - left, bottom - top, round(18 * scale)
+        page = "#ffffff"  # 前面已經換成淺色主題
+        corners = on_screen([(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)])
+        check("四個角是圓的", all(c != page for c in corners), str(corners))
+        edges = on_screen([(0, middle), (width - 1, middle), (width // 2, 0)])
+        check("邊緣沒有框線", edges == [page] * 3, str(edges))
 
     home = cursor()
     if real_mouse:
@@ -235,12 +254,12 @@ try:
 
     def double_click(x):
         if real_mouse:
-            real_move(x, 20)
+            real_move(x, 18)
         else:
-            mouse(WM_MOUSEMOVE, x, 20)
+            mouse(WM_MOUSEMOVE, x, 18)
             pump(0.1)
-        press_release(x, 20)
-        press_release(x, 20)
+        press_release(x, 18)
+        press_release(x, 18)
         pump(0.3)
 
     pump(0.6)  # 和上一次點擊隔開
@@ -257,9 +276,9 @@ try:
     check("還原後位置不變", wait(lambda: not user32.IsIconic(hwnd)) and wait(lambda: window_rect() == before))
 
     pump(0.4)
-    dark = pixel(300, 20)
+    dark = pixel(300, 18)
     click(-THEME)
-    light = pixel(300, 20)
+    light = pixel(300, 18)
     check("按主題鈕換色", (dark, light) == ("#0d1117", "#ffffff"), f"{dark} → {light}")
 
     plain = pixel(400, 100)
@@ -270,8 +289,15 @@ try:
     if real_mouse:
         drags()
 
-    click(-CLOSE)
-    check("按關閉結束程式", wait(lambda: proc.poll() is not None, 5), f"結束碼 {proc.poll()}")
+    if real_mouse:
+        outline()
+        # 最角落的那一個像素（視窗右上角）
+        real_move(-1 / scale, 0)
+    else:
+        mouse(WM_MOUSEMOVE, -1 / scale, 0)
+        pump(0.1)
+    press_release(-1 / scale, 0)
+    check("按最右上角的像素關閉程式", wait(lambda: proc.poll() is not None, 5), f"結束碼 {proc.poll()}")
 finally:
     if real_mouse:
         user32.SetCursorPos(*home)

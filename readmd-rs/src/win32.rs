@@ -81,10 +81,10 @@ pub fn double_click_time() -> Duration {
     imp::double_click_time()
 }
 
-/// 視窗外緣：不要系統的圓角（原版是直角），框線用 `rgb` 這個顏色。
-/// 回傳系統會不會畫框線；Windows 10 沒有這個設定，要自己畫。
-pub fn set_window_edge(hwnd: u64, rgb: [u8; 3]) -> bool {
-    imp::set_window_edge(hwnd as isize, rgb)
+/// 視窗外緣：用 Windows 11 的圓角（最大化和貼齊時系統會自動改回直角），不要 1px 的框線。
+/// Windows 10 沒有這兩個設定，維持直角。
+pub fn round_window(hwnd: u64) {
+    imp::round_window(hwnd as isize);
 }
 
 /// 程式內部錯誤的對話框（panic hook 用）。
@@ -109,7 +109,7 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND, RECT, SYSTEMTIME};
     use windows_sys::Win32::Graphics::Dwm::{
-        DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
@@ -254,15 +254,15 @@ mod imp {
         Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
     }
 
-    pub fn set_window_edge(hwnd: isize, [r, g, b]: [u8; 3]) -> bool {
-        let set = |attribute: i32, value: u32| {
+    pub fn round_window(hwnd: isize) {
+        for (attribute, value) in [
+            (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32),
+            (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE),
+        ] {
             let (data, size) = ((&raw const value).cast(), size_of::<u32>() as u32);
             // SAFETY：`value` 是 4 位元組的區域變數；視窗代碼無效或系統不支援時只會回傳錯誤碼。
-            unsafe { DwmSetWindowAttribute(hwnd as HWND, attribute as u32, data, size) == 0 }
-        };
-        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND as u32);
-        // COLORREF 是 0x00BBGGRR
-        set(DWMWA_BORDER_COLOR, u32::from_le_bytes([r, g, b, 0]))
+            unsafe { DwmSetWindowAttribute(hwnd as HWND, attribute as u32, data, size) };
+        }
     }
 
     pub fn active_window() -> isize {
@@ -396,9 +396,7 @@ mod imp {
     pub fn double_click_time() -> std::time::Duration {
         std::time::Duration::from_millis(500)
     }
-    pub fn set_window_edge(_hwnd: isize, _rgb: [u8; 3]) -> bool {
-        false
-    }
+    pub fn round_window(_hwnd: isize) {}
     pub fn active_window() -> isize {
         0
     }

@@ -255,8 +255,6 @@ pub struct ReadmdApp {
     title: String,
     title_bar: TitleBar,
     hwnd: Option<u64>,
-    /// 系統會用我們給的顏色畫視窗框線（Windows 11）；不會的話自己畫。
-    system_edge: bool,
     /// 閱讀區的捲軸在畫面上的範圍（文件比視窗長時才有）；視窗邊緣的縮放感應區要讓開它。
     scrollbar: Option<Rect>,
     /// 下一次排版完成後跳到目前命中。
@@ -332,14 +330,15 @@ impl ReadmdApp {
             title: String::new(),
             title_bar: TitleBar::default(),
             hwnd,
-            system_edge: false,
             scrollbar: None,
             goto_current: false,
             last_view_width: 0.0,
             last_active_id: 0,
             atlas_fill: 0.0,
         };
-        app.update_window_edge();
+        if let Some(hwnd) = hwnd {
+            win32::round_window(hwnd);
+        }
         app.open_initial_tabs(paths);
         app
     }
@@ -759,15 +758,7 @@ impl ReadmdApp {
     fn set_theme(&mut self, ctx: &egui::Context, theme: Theme) {
         self.theme = theme;
         apply_style(ctx, theme, self.prefs.theme_mode == ThemeMode::System);
-        self.update_window_edge();
         self.after_rerender();
-    }
-
-    fn update_window_edge(&mut self) {
-        let [r, g, b, _] = self.theme.palette().border.to_array();
-        self.system_edge = self
-            .hwnd
-            .is_some_and(|hwnd| win32::set_window_edge(hwnd, [r, g, b]));
     }
 
     fn set_font(&mut self, pt: f32) {
@@ -1593,7 +1584,9 @@ impl ReadmdApp {
     fn reading_area(&mut self, ui: &mut egui::Ui, now: Instant) {
         let ctx = ui.ctx().clone();
         let palette = self.theme.palette();
-        egui::CentralPanel::no_frame().show(ui, |ui| {
+        // 左右各留 2 點：和原版的外框一樣寬，同樣大小的視窗斷行才會相同，捲軸也不會被縮放感應區蓋掉
+        let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(2, 0));
+        egui::CentralPanel::no_frame().frame(frame).show(ui, |ui| {
             let area = ui.max_rect();
             ui.painter().rect_filled(area, 0.0, palette.window_bg);
             let view_w = (area.width() - SCROLLBAR_SPACE).max(80.0);
@@ -1876,24 +1869,14 @@ impl eframe::App for ReadmdApp {
         self.ensure_active_loaded(&ctx);
         self.update_title(&ctx);
         let window = ui.max_rect();
-        // 最大化時系統不畫框線
-        title_bar::paint_frame(
-            ui,
-            window,
-            self.theme.palette(),
-            self.maximized || !self.system_edge,
-        );
-        ui.scope_builder(
-            UiBuilder::new().max_rect(window.shrink(title_bar::FRAME_INSET)),
-            |ui| {
-                self.title_bar(ui);
-                self.tab_bar(ui);
-                if self.prefs.status_visible {
-                    self.status_bar(ui);
-                }
-                self.reading_area(ui, now);
-            },
-        );
+        ui.painter()
+            .rect_filled(window, 0.0, self.theme.palette().window_bg);
+        self.title_bar(ui);
+        self.tab_bar(ui);
+        if self.prefs.status_visible {
+            self.status_bar(ui);
+        }
+        self.reading_area(ui, now);
         if !self.maximized
             && let Some(grip) = title_bar::resize_edges(ui, window, self.scrollbar)
         {
