@@ -87,11 +87,11 @@ MUTATIONS = [
      "            if inside:\n"
      "                continue\n", "註腳裡真正的清單（緊密與鬆散）照樣畫框"),
     # --- 標記的寫法 ---
-    ("lowercase-only", QH, r'_TASK_RE = re.compile(r"^\[([ xX])\]\s+")',
-     r'_TASK_RE = re.compile(r"^\[([ x])\]\s+")', "大寫 X 算打勾"),
+    ("lowercase-only", QH, r'_TASK_RE = re.compile(r"^\[([ xX])\](?:[ \t\n]+|\s+)")',
+     r'_TASK_RE = re.compile(r"^\[([ x])\](?:[ \t\n]+|\s+)")', "大寫 X 算打勾"),
     ("no-lower", QH, 'match.group(1).lower() == "x"', 'match.group(1) == "x"', "大寫 X 算打勾"),
-    ("space-optional", QH, r'_TASK_RE = re.compile(r"^\[([ xX])\]\s+")',
-     r'_TASK_RE = re.compile(r"^\[([ xX])\]\s*")', "標記後沒有空白不算任務"),
+    ("space-optional", QH, r'_TASK_RE = re.compile(r"^\[([ xX])\](?:[ \t\n]+|\s+)")',
+     r'_TASK_RE = re.compile(r"^\[([ xX])\](?:[ \t\n]*|\s*)")', "標記後沒有空白不算任務"),
     # --- 換成框 ---
     ("text-kept", QH, '            holder.text = ""\n            first.tail = remainder\n',
      "            first.tail = remainder\n", "鬆散清單（項目之間有空行）每一項都換成勾選框"),

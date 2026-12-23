@@ -55,11 +55,12 @@ _TASK_RE = re.compile(r"^\[([ xX])\](?:[ \t\n]+|\s+)")
 # Python-Markdown 反斜線跳脫的佔位符）。
 TASK_SCHEME = "mdtask"
 # 任務行：(前綴＋「[」)(標記字元)(「]」＋空白)(剩下的文字)。寫回時（task_toggle）
-# 用同一個正則找行，兩邊對「哪些行是任務」的判斷才會一致。空白用 \s 和 _TASK_RE
-# 一樣——框後面接全形空白也算。
+# 用同一個正則找行，兩邊對「哪些行是任務」的判斷才會一致。方括號後面的空白和
+# _TASK_RE 用同一條規則：直接接全形空白也算分隔，半形空白之後的全形空白是內容。
+# 兩邊不同的話，記號會插在全形空白後面，轉換時認不出來，框就點不動。
 TASK_LINE_RE = re.compile(
     r"^(?P<lead>(?:[ \t]*>)*[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)(?P<mark>[ xX])"
-    r"(?P<close>\]\s+)(?P<rest>.*)$"
+    r"(?P<close>\](?:[ \t]+|\s+))(?P<rest>.*)$"
 )
 _TASK_MARK_RE = re.compile("^\x02mdtask:(\\d+):([0-9a-f]{8})\x03")
 _TASK_MARK_ANY_RE = re.compile("\x02mdtask:\\d+:[0-9a-f]{8}\x03")

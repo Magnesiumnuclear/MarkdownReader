@@ -9217,6 +9217,13 @@ def section_clickable_tasks(args) -> None:
     check("空任務不能點（插記號會改變排版）；框後接全形空白的能點",
           len(link_re.findall(empty)) == 1 and "全形空白" in empty, empty)
 
+    # 半形空白之後的全形空白是內容的縮排：照留，框也要能點
+    indented = "- [ ] \u3000甲\n- [x] \u3000\u3000乙\n"
+    shown = convert(indented)
+    check("框後的內容用全形空白縮排：框能點，縮排照留",
+          labelled(indented) == indented.splitlines()
+          and "</a>\u3000甲" in shown and "</a>\u3000\u3000乙" in shown, shown)
+
     converter = document._build_converter("light")
     wanted = ("normalize_whitespace", "task_mark", "mermaid_fence",
               "fenced_code_block", "html_block")
