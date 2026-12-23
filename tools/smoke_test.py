@@ -7225,10 +7225,2317 @@ def section_installer(args) -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ===========================================================================
+# 區塊：新分頁動畫
+# ===========================================================================
+def section_tab_animation(args) -> None:
+    """按「＋」或 Ctrl+T 開新分頁時的滑入動畫（設定面板可關）。
+
+    運動：從「＋」底下靜止起步，彈簧＋阻尼（PD）衝過槽位剛好 TAB_SLIDE_OVERSHOOT
+    像素一次，再以臨界阻尼退回、不二次越過，總長 TAB_SLIDE_IN_MS。衝過頭時左邊
+    看得到的分頁被壓扁（截圖水平壓縮，過衝量平均分攤），回正後復原。分頁多到要
+    捲動時，整列先瞬間捲到最右，新分頁再從「＋」底下滑出自己一個寬度。
+
+    【逐毫秒撥動畫，不靠真實時間取樣】衝到最遠的那一下只有十幾毫秒寬，動畫計時
+    器 16ms 跳一格，機器一忙就整個錯過，「剛好 12px」會時紅時綠。所以幾何那幾條
+    都先把動畫暫停，再用 setCurrentTime 一毫秒一毫秒撥過去、每格記錄；真實時間
+    只用來驗「動畫真的跑滿、會準時結束」那一條。
+
+    【slot 例外】PyQt6 的 slot 裡沒攔到的例外預設直接中止行程（0xC0000409），
+    區塊只會留下「崩潰」兩個字。這裡整段換上自己的 excepthook 記下來，最後一條
+    講清楚是哪個例外；動畫的步進、收尾都是 slot，這類錯最容易出在那裡。
+    """
+    import json
+
+    from PyQt6.QtCore import QElapsedTimer, QEventLoop, QPoint, QRect, Qt, QTimer
+    from PyQt6.QtGui import QColor, QImage, QPalette, QRegion
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication, QLabel, QWidget
+
+    from app.tab_bar import TabBar, _SqueezeOverlay, slide_offset
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=150):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    slot_errors: list[str] = []
+    real_hook = sys.excepthook
+    sys.excepthook = lambda kind, value, tb: slot_errors.append(f"{kind.__name__}: {value}")
+
+    duration_ms = config.TAB_SLIDE_IN_MS
+    duration = duration_ms / 1000.0
+    overshoot = float(config.TAB_SLIDE_OVERSHOOT)
+    tab_w = config.TAB_MIN_WIDTH
+
+    # --- 運動曲線（純函式取樣）---------------------------------------------
+    steps = 3000
+    dt = duration / steps
+    curves = {}
+    for distance in (40.0, 92.0, 400.0, 900.0):
+        curves[distance] = [
+            slide_offset(i * dt, distance, duration, overshoot) for i in range(steps + 1)
+        ]
+
+    def crossings(xs):
+        return sum(1 for a, b in zip(xs, xs[1:]) if (a > 0) != (b > 0) and a != 0)
+
+    check("運動曲線：起點就是整段距離、從靜止起步（起跑速度不到最高速度的 2%）",
+          all(xs[0] == d and (xs[0] - xs[1]) / dt
+              < 0.02 * max(abs(a - b) for a, b in zip(xs, xs[1:])) / dt
+              for d, xs in curves.items()),
+          str({d: round((xs[0] - xs[1]) / dt, 1) for d, xs in curves.items()}))
+    check(f"運動曲線：不論距離多遠，衝過頭的最大量都剛好是 {overshoot:g}px",
+          all(abs(min(xs) + overshoot) < 0.05 for xs in curves.values()),
+          str({d: round(min(xs), 3) for d, xs in curves.items()}))
+    check("運動曲線：只越過終點一次，退回時不再二次越過、一路逼近終點",
+          all(crossings(xs) == 1
+              and all(b >= a - 1e-9 for a, b in
+                      zip(xs[xs.index(min(xs)):], xs[xs.index(min(xs)) + 1:]))
+              for xs in curves.values()),
+          str({d: crossings(xs) for d, xs in curves.items()}))
+    check("運動曲線：最後一幀之前已收到終點半個像素以內",
+          all(abs(xs[-2]) < 0.5 for xs in curves.values()),
+          str({d: round(xs[-2], 3) for d, xs in curves.items()}))
+    peak_at = {d: xs.index(min(xs)) * dt / duration for d, xs in curves.items()}
+    settle_at = {d: max(i for i, x in enumerate(xs) if abs(x) >= 1) * dt / duration
+                 for d, xs in curves.items()}
+    check("運動曲線的時間軸對準 TAB_SLIDE_IN_MS：衝到最遠落在 25%～60%，回正要到一半之後才收完",
+          all(0.25 <= peak_at[d] <= 0.6 and settle_at[d] >= 0.5 for d in curves),
+          f"peak={ {d: round(p, 2) for d, p in peak_at.items()} } "
+          f"settle={ {d: round(s, 2) for d, s in settle_at.items()} }")
+    flat = [slide_offset(i * dt, 900.0, duration, 0.0) for i in range(steps + 1)]
+    check("運動曲線：不過衝的情況（左邊沒分頁可擠）從不越過終點、單調逼近",
+          min(flat) >= 0 and all(b <= a + 1e-9 for a, b in zip(flat, flat[1:]))
+          and flat[-2] < 0.5,
+          f"min={min(flat):.3f} last={flat[-2]:.3f}")
+
+    # --- 壓扁層實際畫出來的像素 ---------------------------------------------
+    # 三片從 x=20 起（左緣不在 0，順便驗截圖的來源座標有扣掉左緣）。第一、三片
+    # 是實色子元件；中間那片什麼都沒有，那裡要看到壓扁層自己鋪的底色。
+    # 分頁條在真的程式裡是透明底（QSS），這裡用透明調色盤的子容器扮演它——
+    # 頂層視窗自己會鋪背景色，拿它當分頁條就驗不到「透明處鋪底色」。
+    probe = QWidget()
+    probe.resize(320, config.TAB_HEIGHT)
+    strip = QWidget(probe)
+    strip.setGeometry(0, 0, 320, config.TAB_HEIGHT)
+    clear = strip.palette()
+    clear.setColor(QPalette.ColorRole.Window, QColor(0, 0, 0, 0))
+    strip.setPalette(clear)
+    left0 = 20
+    for i, colour in enumerate(("#d02020", None, "#2040d0")):
+        if colour is None:
+            continue
+        block = QWidget(strip)
+        block.setGeometry(left0 + i * tab_w, 0, tab_w, config.TAB_HEIGHT)
+        block.setAutoFillBackground(True)
+        pal = block.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(colour))
+        block.setPalette(pal)
+    probe.show()
+    pump(50)
+    overlay = _SqueezeOverlay(
+        strip, [QRect(left0 + i * tab_w, 0, tab_w, config.TAB_HEIGHT) for i in range(3)],
+        "#30a030")
+    hidden_at_zero = not overlay.isVisible()
+    overlay.set_squeeze(overshoot)
+    # 只畫它自己（不鋪元件背景）：和螢幕上一樣，壓掉的那段是透明的
+    image = QImage(overlay.size(), QImage.Format.Format_ARGB32)
+    image.fill(QColor(0, 0, 0, 0))
+    overlay.render(image, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+    mid_y = config.TAB_HEIGHT // 2
+
+    def pixel(x):
+        c = image.pixelColor(x, mid_y)
+        return (c.red(), c.green(), c.blue(), c.alpha())
+
+    each = tab_w - overshoot / 3                     # 每片分到的寬度
+    expect = [(2, (208, 32, 32, 255)), (int(each) - 3, (208, 32, 32, 255)),
+              (int(each) + 3, (48, 160, 48, 255)), (int(2 * each) - 3, (48, 160, 48, 255)),
+              (int(2 * each) + 3, (32, 64, 208, 255)), (int(3 * each) - 3, (32, 64, 208, 255))]
+    tail = [int(3 * each) + 2, 3 * tab_w - 1]        # 壓掉的那段：什麼都不畫
+    got = {x: pixel(x) for x, _ in expect}
+    check("壓扁層的像素：三片各窄過衝量的三分之一、透明處鋪分頁列底色、右端空出過衝量",
+          hidden_at_zero and overlay.isVisible() and overlay.x() == left0
+          and all(got[x] == want for x, want in expect)
+          and all(pixel(x)[3] == 0 for x in tail),
+          f"got={got} tail={[pixel(x) for x in tail]}")
+    overlay.set_squeeze(0)
+    check("壓扁量歸零時壓扁層收起來", not overlay.isVisible())
+    probe.close()
+    probe.deleteLater()
+
+    # --- 真的分頁列 ---------------------------------------------------------
+    def viewport_edge(bar, x):
+        viewport = bar._scroll.viewport()
+        return bar._strip.mapFrom(viewport, QPoint(x, 0)).x()
+
+    def leftovers(bar):
+        # 截圖（QLabel）與壓扁層都是分頁條的直接子元件；平常一個都不該有
+        return [c for c in bar._strip.children()
+                if isinstance(c, (QLabel, _SqueezeOverlay))]
+
+    def painted_right(squeeze):
+        # 與 paintEvent 同一套分攤（那套本身由上面的像素檢查單獨驗過）
+        share = squeeze._squeeze / len(squeeze._slices)
+        return squeeze.x() + sum(max(1.0, r.width() - share) for r in squeeze._slices)
+
+    def record(bar, trigger, realtime=False, mid=None):
+        """觸發開新分頁並記錄到動畫結束；沒有開始滑入就回 None。
+
+        預設逐毫秒撥動畫（見區塊說明）；realtime=True 讓它照真實時間跑。
+        mid=(毫秒, callable)：撥到那一毫秒時插進去做一件事（改視窗寬度之類）。
+        """
+        scroll = bar._scroll.horizontalScrollBar()
+        clock = QElapsedTimer()
+        clock.start()
+        trigger()
+        slide = bar._slide
+        if slide is None:
+            return None
+        anim, snap, squeeze, button = slide
+        rec = {
+            "start": snap.x(), "edge": viewport_edge(bar, bar._scroll.viewport().width()),
+            "vis_left": viewport_edge(bar, 0), "slot": button.x(), "width": button.width(),
+            "hidden_at_start": button.isHidden(), "anim_ms": anim.duration(),
+            "scroll": scroll.value(), "scroll_max": scroll.maximum(),
+            "left_rects": [b.geometry() for b in bar._buttons[:-1]],
+            # 壓扁層在動畫結束時就 deleteLater，事後再問它會碰到已刪除的 C++ 物件
+            "overlay_x": squeeze.x() if squeeze is not None else None,
+            "slices": [QRect(r) for r in squeeze._slices] if squeeze is not None else [],
+            "frames": [],
+        }
+        visible = [b for b in bar._buttons[:-1] if b.geometry().right() >= rec["vis_left"]]
+        rec["sliver"] = (visible[0].geometry().right() + 1 - rec["vis_left"]) if visible else 0
+
+        def sample(t):
+            rec["frames"].append({
+                "t": t, "x": snap.x(), "y": snap.y(),
+                "sq": squeeze._squeeze if squeeze is not None else 0.0,
+                "right": painted_right(squeeze) if squeeze is not None else None,
+                "vis": squeeze.isVisible() if squeeze is not None else False,
+                "ox": squeeze.x() if squeeze is not None else None,
+                "scroll": scroll.value(), "strip_w": bar._strip.width(),
+                "left": [b.geometry() for b in bar._buttons[:-1]],
+            })
+
+        # 只記「這一次」的動畫：被收尾或被另一個動畫頂掉（_slide 換人）就停，
+        # 那時截圖已經 deleteLater，再讀它就是碰已刪除的 C++ 物件
+        if realtime:
+            while bar._slide is slide and clock.elapsed() < 3000:
+                app.processEvents()
+                if bar._slide is slide:
+                    sample(clock.elapsed())
+        else:
+            anim.pause()
+            for ms in range(anim.duration() + 1):
+                if mid is not None and ms == mid[0]:
+                    mid[1]()            # 插進來的動作可能跑事件迴圈，動畫在這裡就可能換人
+                    if bar._slide is not slide:
+                        break
+                anim.setCurrentTime(ms)
+                if bar._slide is not slide:
+                    break
+                sample(ms)
+        rec["finished"] = bar._slide is not slide
+        rec["elapsed"] = clock.elapsed()
+        pump(60)
+        rec["after_slot"] = button.x()
+        rec["after_shown"] = all(b.isVisible() for b in bar._buttons)
+        rec["after_rects"] = [b.geometry() for b in bar._buttons[:-1]]
+        rec["leftovers"] = len(leftovers(bar))
+        rec["retained"] = [b for b in bar._buttons if b.sizePolicy().retainSizeWhenHidden()]
+        return rec
+
+    def gaps(rec):
+        return [round(abs(f["right"] - f["x"]), 3) for f in rec["frames"] if f["sq"] > 0]
+
+    def deepest(rec):
+        return rec["slot"] - min(f["x"] for f in rec["frames"])
+
+    def steady(rec):
+        """滑動途中整列不動：捲動、分頁條寬度、左邊分頁、壓扁層位置、截圖高度。"""
+        first = rec["frames"][0]
+        keys = ("y", "ox", "scroll", "strip_w", "left")
+        return [k for k in keys if any(f[k] != first[k] for f in rec["frames"])]
+
+    def adjacent(rec):
+        """新分頁緊接在上一個分頁右邊；滑動途中最多只壓進它過衝量那麼深。"""
+        if not rec["left_rects"]:
+            return True
+        edge = rec["left_rects"][-1].right() + 1
+        return rec["slot"] == edge and all(f["x"] >= edge - overshoot for f in rec["frames"])
+
+    settings = _settings_handle()
+    settings.remove(config.KEY_ANIMATIONS)
+    windows = []
+    try:
+        v = MarkdownViewer(SAMPLE)
+        windows.append(v)
+        v.resize(1040, 500)
+        v.show()
+        v.activateWindow()
+        pump(300)
+        bar = v.tab_bar
+        count = v.tab_count()
+        v.open_path(README, new_tab=True)
+        started_now = bar._slide is not None
+        pump(100)
+        check("開檔產生的新分頁不做滑入動畫（只有「＋」與 Ctrl+T 才有）",
+              bar.animations_enabled and v.tab_count() == count + 1
+              and not started_now and bar._slide is None and not leftovers(bar),
+              f"tabs={v.tab_count()} vs {count + 1} started_now={started_now} "
+              f"later={bar._slide is not None}")
+        v.open_path(MERMAID_DOC, new_tab=True)
+        pump(150)
+
+        count = v.tab_count()
+        rec = record(bar, bar.new_button.click)
+        check("按「＋」開始滑入：多一個分頁，真分頁先藏起來，截圖起點就是捲動區右緣（整個藏在「＋」底下）",
+              rec is not None and v.tab_count() == count + 1
+              and rec["hidden_at_start"] and rec["start"] == rec["edge"],
+              "沒有開始滑入" if rec is None else f"start={rec['start']} edge={rec['edge']}")
+        if rec is not None:
+            check("前提：分頁還放得下，沒有捲動（下面幾條驗的是不捲動的情況）",
+                  rec["scroll_max"] == 0 and rec["vis_left"] == 0)
+            check("新分頁緊接在上一個分頁右邊，滑動途中最多只壓進它過衝量那麼深（不會蓋上去）",
+                  adjacent(rec),
+                  f"slot={rec['slot']} prev_right={rec['left_rects'][-1].right() if rec['left_rects'] else None}")
+            check(f"截圖衝過槽位剛好 {overshoot:g}px，結束時真分頁停在槽位上",
+                  deepest(rec) == overshoot and rec["after_slot"] == rec["slot"],
+                  f"slot={rec['slot']} deepest={deepest(rec)} after={rec['after_slot']}")
+            peak_ms = min(rec["frames"], key=lambda f: f["x"])["t"]
+            check("動畫的時間軸對準 TAB_SLIDE_IN_MS：衝到最遠落在 25%～60% 之間",
+                  0.25 * duration_ms <= peak_ms <= 0.6 * duration_ms, f"peak at {peak_ms} ms")
+            squeezed = [f for f in rec["frames"] if f["sq"] > 0]
+            check(f"衝過頭時左邊分頁被壓扁：壓掉的量最多 {overshoot:g}px、等於截圖越過槽位的量",
+                  squeezed and max(f["sq"] for f in squeezed) == overshoot
+                  and all(f["sq"] == rec["slot"] - f["x"] for f in squeezed),
+                  f"max={max((f['sq'] for f in squeezed), default=0)}")
+            check("壓扁層畫到的右緣每一幀都貼著截圖左緣（中間沒有縫透出沒壓扁的真分頁）",
+                  max(gaps(rec), default=1) == 0, f"gaps={sorted(set(gaps(rec)))[-3:]}")
+            check("壓扁量與截圖位置用同一個整數（125%／150% 縮放下兩者不會差半像素）",
+                  all(float(f["sq"]).is_integer() for f in rec["frames"]),
+                  str([f["sq"] for f in rec["frames"] if not float(f["sq"]).is_integer()][:3]))
+            check("沒衝過頭的幀，壓扁層收起來、露出真分頁；衝過頭的幀才顯示",
+                  all(not f["vis"] for f in rec["frames"] if f["x"] >= rec["slot"])
+                  and all(f["vis"] for f in rec["frames"] if f["x"] < rec["slot"]))
+            check("滑動途中整列不動：捲動位置、分頁條寬度、左邊分頁、壓扁層位置、截圖高度每一幀都一樣",
+                  not steady(rec), f"變動的項目：{steady(rec)}")
+            check("結束後：真分頁都看得到、左邊分頁寬度復原、截圖與壓扁層清掉、不再保留隱藏位置",
+                  rec["after_shown"] and rec["after_rects"] == rec["left_rects"]
+                  and rec["leftovers"] == 0 and not rec["retained"],
+                  f"shown={rec['after_shown']} leftovers={rec['leftovers']} "
+                  f"retained={len(rec['retained'])}")
+
+        rec = record(bar, bar.new_button.click, realtime=True)
+        check("照真實時間跑：動畫長度就是 TAB_SLIDE_IN_MS，真的跑滿、也會準時結束",
+              rec is not None and rec["anim_ms"] == duration_ms and rec["finished"]
+              and 0.9 * duration_ms <= rec["elapsed"] <= 2 * duration_ms
+              and rec["after_shown"] and rec["leftovers"] == 0,
+              "沒有開始滑入" if rec is None else f"anim={rec['anim_ms']} ms elapsed={rec['elapsed']} ms")
+
+        def ctrl_t():
+            QTest.keyClick(v, Qt.Key.Key_T, Qt.KeyboardModifier.ControlModifier)
+
+        count = v.tab_count()
+        rec = record(bar, ctrl_t)
+        check("真的按 Ctrl+T：多一個分頁，走同一個滑入動畫（衝過頭剛好那麼多），也正常收尾",
+              rec is not None and v.tab_count() == count + 1 and rec["finished"]
+              and deepest(rec) == overshoot and rec["after_shown"] and rec["leftovers"] == 0,
+              f"tabs={v.tab_count()} vs {count + 1}" if rec is None else f"deepest={deepest(rec)}")
+
+        # 中途打斷：滑到一半把分頁關掉、連按兩次「＋」、切主題
+        bar.new_button.click()
+        pump(60)
+        mid_slide = bar._slide is not None
+        v.close_tab_at(v.tab_count() - 1)
+        cut_now = bar._slide is None
+        pump(80)
+        check("滑到一半關掉分頁：動畫立刻收掉，截圖與壓扁層清掉，其餘分頁都看得到",
+              mid_slide and cut_now and not leftovers(bar)
+              and all(b.isVisible() for b in bar._buttons),
+              f"mid={mid_slide} cut={cut_now} leftovers={len(leftovers(bar))}")
+        count = v.tab_count()
+        bar.new_button.click()
+        pump(40)
+        rec = record(bar, bar.new_button.click)
+        check("連按兩次「＋」：第一個動畫收尾、第二個照常跑完，最後兩個新分頁都在、沒有殘留",
+              rec is not None and rec["finished"] and v.tab_count() == count + 2
+              and rec["after_shown"] and rec["leftovers"] == 0 and not rec["retained"],
+              f"tabs={v.tab_count()} vs {count + 2}")
+        theme = v._theme
+        rec = record(bar, bar.new_button.click, mid=(80, v.toggle_theme))
+        check("滑到一半切換主題：動畫照常收尾，沒有殘留",
+              rec is not None and v._theme != theme and rec["finished"]
+              and rec["after_shown"] and rec["leftovers"] == 0)
+        v.toggle_theme()
+        pump(50)
+
+        # 設定開關
+        chip = v.settings_panel.animations_chip
+        initially = chip.isChecked() and bar.animations_enabled
+        chip.click()
+        pump(50)
+        count = v.tab_count()
+        rec = record(bar, bar.new_button.click)
+        pump(50)
+        check("設定面板關掉「介面動畫」：寫進設定；按「＋」照樣多一個分頁，直接出現、是作用中的那個",
+              initially and not v._animations and not bar.animations_enabled
+              and not settings.value(config.KEY_ANIMATIONS, True, type=bool)
+              and rec is None and v.tab_count() == count + 1
+              and v._active == v.tab_count() - 1
+              and bar._buttons[-1].isVisible() and not leftovers(bar),
+              f"initially={initially} key={settings.value(config.KEY_ANIMATIONS)} "
+              f"tabs={v.tab_count()} vs {count + 1}")
+        other = MarkdownViewer()
+        windows.append(other)
+        check("關掉之後新開的視窗也讀到「不做動畫」",
+              not other._animations and not other.tab_bar.animations_enabled)
+        other.close()
+        v.reset_settings()
+        pump(100)
+        check("恢復預設值把介面動畫打開（面板按鈕、分頁列、設定三處一致）",
+              v._animations and bar.animations_enabled and chip.isChecked()
+              and settings.value(config.KEY_ANIMATIONS, False, type=bool))
+        texts = {}
+        for code in ("zh_TW", "en"):
+            with open(os.path.join(PROJECT_ROOT, "languages", f"{code}.json"),
+                      encoding="utf-8") as handle:
+                data = json.load(handle)
+            texts[code] = [data.get(k, "") for k in
+                           ("settings.animations", "settings.animations.chip",
+                            "settings.animations.hint")]
+        check("兩種語言都有「動畫」那列的名稱、按鈕文字與說明",
+              all(all(texts[c]) for c in texts), str(texts))
+
+        # 分頁多到要捲動
+        v.set_animations(False)
+        scroll = bar._scroll.horizontalScrollBar()
+        # 固定次數上限，不用分頁數當條件：「＋」要是壞到不加分頁，條件永遠不成立會卡死
+        for _ in range(40):
+            if scroll.maximum() > 0:
+                break
+            bar.new_button.click()
+            pump(30)
+        v.set_animations(True)
+        rec = record(bar, bar.new_button.click)
+        check("分頁滿出來：整列先捲到最右，新分頁從「＋」底下滑出剛好自己一個寬度",
+              rec is not None and rec["scroll_max"] > 0 and rec["scroll"] == rec["scroll_max"]
+              and rec["start"] == rec["edge"] and rec["start"] - rec["slot"] == rec["width"],
+              "沒有開始滑入" if rec is None else
+              f"scroll={rec['scroll']}/{rec['scroll_max']} dist={rec['start'] - rec['slot']} "
+              f"w={rec['width']}")
+        if rec is not None:
+            check("滿出來時只擠看得到的分頁：壓扁層從畫面左緣起算，捲到畫面外的不算",
+                  rec["overlay_x"] is not None
+                  and rec["vis_left"] <= rec["overlay_x"] <= rec["vis_left"] + overshoot
+                  and all(r.left() >= rec["vis_left"] for r in rec["slices"])
+                  and max(gaps(rec), default=1) == 0,
+                  f"overlay_x={rec['overlay_x']} vis_left={rec['vis_left']} "
+                  f"gaps={max(gaps(rec), default=None)}")
+            check(f"滿出來時一樣衝過頭剛好 {overshoot:g}px、壓扁量也剛好那麼多，新分頁不會蓋上前一個",
+                  deepest(rec) == overshoot and max(f["sq"] for f in rec["frames"]) == overshoot
+                  and adjacent(rec),
+                  f"deepest={deepest(rec)} max_sq={max(f['sq'] for f in rec['frames'])}")
+            check("滿出來時滑動途中整列也不動（捲動位置、分頁條寬度、左邊分頁、壓扁層）",
+                  not steady(rec), f"變動的項目：{steady(rec)}")
+            last = bar._buttons[-1]
+            check("滿出來時結束後新分頁完整露出，右緣貼齊「＋」",
+                  rec["after_shown"]
+                  and last.x() + last.width() - scroll.value() == bar._scroll.viewport().width(),
+                  f"right={last.x() + last.width() - scroll.value()} "
+                  f"viewport={bar._scroll.viewport().width()}")
+        bar.new_button.click()
+        pump(40)
+        rec = record(bar, ctrl_t)
+        check("滿出來時前一個還在滑就按 Ctrl+T：照樣捲到最右、滑出一個寬度、沒有縫、沒有殘留",
+              rec is not None and rec["scroll"] == rec["scroll_max"]
+              and rec["start"] - rec["slot"] == rec["width"]
+              and max(gaps(rec), default=1) == 0 and rec["leftovers"] == 0 and rec["after_shown"])
+
+        # 最左邊只露出一截的分頁：窄到不超過過衝量就不算（份額比它還寬會留縫），
+        # 寬一點的照算、只算露出來的那截
+        chrome = v.width() - bar._scroll.viewport().width()
+        slivers = {}
+        for sliver in (1, 13, 40):
+            v.resize(chrome + tab_w * 5 + sliver, 500)
+            pump(200)
+            slivers[sliver] = record(bar, bar.new_button.click)
+        rec = slivers[1]
+        check("最左邊只露出 1px 的分頁不算進壓扁範圍，壓扁層每一幀仍貼著截圖",
+              rec is not None and rec["sliver"] == 1
+              and rec["slices"] and rec["slices"][0].x() > rec["vis_left"]
+              and max(gaps(rec), default=1) == 0,
+              "沒有開始滑入" if rec is None else
+              f"sliver={rec['sliver']} first={rec['slices'][0].x() if rec['slices'] else None} "
+              f"vis_left={rec['vis_left']}")
+        ok = all(slivers[s] is not None and slivers[s]["sliver"] == s
+                 and slivers[s]["slices"]
+                 and slivers[s]["slices"][0].x() == slivers[s]["vis_left"]
+                 and slivers[s]["slices"][0].width() == s
+                 and max(gaps(slivers[s]), default=1) == 0 for s in (13, 40))
+        check("露出 13px、40px 的分頁照算進壓扁範圍，只算露出來的那截（從畫面左緣起）",
+              ok, str({s: (r["sliver"], (r["slices"][0].x(), r["slices"][0].width()) if r["slices"]
+                           else None, r["vis_left"]) if r else None
+                       for s, r in slivers.items() if s != 1}))
+
+        # 滑到一半改視窗寬度（加寬）：終點是滑動開始時算的，結束時換回真分頁就對了
+        rec = record(bar, bar.new_button.click,
+                     mid=(120, lambda: (v.resize(v.width() + 120, 500), pump(80))))
+        last = bar._buttons[-1]
+        check("滑到一半把視窗拉寬：動畫照常收尾、沒有殘留，新分頁最後完整露出、貼齊「＋」",
+              rec is not None and rec["finished"] and rec["leftovers"] == 0 and rec["after_shown"]
+              and last.x() + last.width() - scroll.value() == bar._scroll.viewport().width())
+
+        # 左邊沒有分頁可擠：不過衝、沒有壓扁層（分頁列單獨拿出來，才做得出「只有一個分頁」）
+        lone = TabBar()
+        lone.resize(600, config.TAB_HEIGHT + 1)
+        lone.set_tabs([("lone.md", None)], 0)
+        lone.show()
+        pump(80)
+        rec = record(lone, lone.slide_in_last_tab)
+        check("左邊沒有分頁時：照樣滑入，但不過衝、沒有壓扁層，收尾乾淨",
+              rec is not None and rec["overlay_x"] is None and not rec["slices"]
+              and min(f["x"] for f in rec["frames"]) >= rec["slot"]
+              and rec["finished"] and rec["leftovers"] == 0 and rec["after_shown"],
+              "沒有開始滑入" if rec is None else
+              f"overlay={rec['overlay_x']} min={min(f['x'] for f in rec['frames'])} slot={rec['slot']}")
+        lone.close()
+        lone.deleteLater()
+
+        # 視窗顯示之前就建好整列（還原上次分頁、拆出新視窗都是這條路）
+        hidden = MarkdownViewer()
+        windows.append(hidden)
+        hidden.resize(1040, 500)
+        for _ in range(14):
+            hidden.new_tab()
+        quiet = hidden.tab_bar._slide is None and not leftovers(hidden.tab_bar)
+        hidden.show()
+        pump(300)
+        hs = hidden.tab_bar._scroll.horizontalScrollBar()
+        check("視窗顯示前就建好的一整列：建的時候不做動畫，顯示出來後捲到作用中的分頁（最後一個）",
+              quiet and hidden._active == hidden.tab_count() - 1 and hs.maximum() > 0
+              and hs.value() == hs.maximum(),
+              f"quiet={quiet} scroll={hs.value()}/{hs.maximum()}")
+        middle = MarkdownViewer()
+        windows.append(middle)
+        middle.resize(1040, 500)
+        for _ in range(14):
+            middle.new_tab()
+        middle.activate_tab(5)
+        middle.show()
+        pump(300)
+        ms_bar = middle.tab_bar
+        mscroll = ms_bar._scroll.horizontalScrollBar()
+        target = ms_bar._buttons[5]
+        inside = (target.x() - mscroll.value() >= 0
+                  and target.x() + target.width() - mscroll.value() <= ms_bar._scroll.viewport().width())
+        check("作用中的分頁在中間時：顯示出來後捲到它（完整露出），而不是一律捲到最右",
+              middle._active == 5 and inside and mscroll.value() != mscroll.maximum(),
+              f"x={target.x()} scroll={mscroll.value()}/{mscroll.maximum()}")
+
+        # 滑到一半關掉整個視窗：步進與收尾都是 slot，碰到已刪除的元件就是例外
+        errors_before = len(slot_errors)
+        doomed = MarkdownViewer(SAMPLE)
+        doomed.resize(800, 400)
+        doomed.show()
+        pump(200)
+        doomed.tab_bar.new_button.click()
+        pump(60)
+        sliding = doomed.tab_bar._slide is not None
+        doomed.close()
+        doomed.deleteLater()
+        pump(500)
+        check("滑到一半關掉整個視窗：不丟例外、不崩潰",
+              sliding and len(slot_errors) == errors_before,
+              f"sliding={sliding} errors={slot_errors[errors_before:][:3]}")
+    finally:
+        for w in windows:
+            try:
+                w.close()
+            except RuntimeError:
+                pass
+        pump(200)
+        settings.remove(config.KEY_ANIMATIONS)
+        sys.excepthook = real_hook
+    check("整個區塊沒有任何 slot 裡的例外（PyQt6 預設會直接中止行程）",
+          not slot_errors, str(slot_errors[:3]))
+
+
+# ===========================================================================
+# 區塊：分頁列捲動
+# ===========================================================================
+def section_tab_scroll(args) -> None:
+    """分頁滿出來時的捲動：沒有捲軸，滾輪左右捲，整排不會上下動。
+
+    以前分頁滿出來會冒出一條 6px 的橫向捲軸，可視區剩 28px、分頁條卻是 34px，
+    多出 6px 的直向捲動範圍：滾輪把整排分頁上下推，ensureWidgetVisible 還會
+    順手往下捲 2px，作用中分頁頂端那條強調色線被切掉。這裡驗它不再發生，以及
+    滾輪改成左右捲之後的方向、步距、觸控板與左右撥的滾輪。
+    """
+    from PyQt6.QtCore import QEventLoop, QPoint, QPointF, Qt, QTimer
+    from PyQt6.QtGui import QColor, QWheelEvent
+    from PyQt6.QtWidgets import QApplication
+
+    from app import styles
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    step = config.TAB_MIN_WIDTH
+
+    def wheel(viewport, angle=(0, 0), pixels=(0, 0)):
+        """送一個滾輪事件到分頁列可視區，回傳事件有沒有被吃掉。"""
+        pos = QPointF(viewport.width() / 2, viewport.height() / 2)
+        event = QWheelEvent(pos, QPointF(viewport.mapToGlobal(pos.toPoint())),
+                            QPoint(*pixels), QPoint(*angle), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        handled = QApplication.sendEvent(viewport, event)
+        pump(20)
+        return handled
+
+    settings = _settings_handle()
+    v = MarkdownViewer(SAMPLE)
+    try:
+        v.resize(1040, 500)
+        v.show()
+        pump(300)
+        v.set_animations(False)
+        bar = v.tab_bar
+        sa = bar._scroll
+        hs, vs = sa.horizontalScrollBar(), sa.verticalScrollBar()
+        viewport = sa.viewport()
+
+        wheel(viewport, angle=(0, -120))
+        wheel(viewport, angle=(-120, 0))
+        check("分頁放得下時：上下滾、左右撥都什麼都不捲",
+              hs.maximum() == 0 and hs.value() == 0 and vs.value() == 0,
+              f"H={hs.value()}/{hs.maximum()} V={vs.value()}")
+
+        # 捲動範圍要至少四格寬：剛好滿出來就停的話範圍只有幾 px，
+        # 量「一格捲多少」會撞到盡頭被夾掉（固定次數上限，不會因為「＋」壞掉而卡死）
+        for _ in range(60):
+            if hs.maximum() >= 4 * step:
+                break
+            bar.new_button.click()
+            pump(20)
+        pump(100)
+        active = bar._buttons[v._active]
+        top = active.mapTo(viewport, QPoint(0, 0)).y()
+        check("分頁滿出來：沒有捲軸，可視區就是整個分頁高度，沒有直向捲動範圍",
+              hs.maximum() > 0 and not hs.isVisible() and not vs.isVisible()
+              and viewport.height() == bar._strip.height() == config.TAB_HEIGHT
+              and vs.maximum() == 0,
+              f"H={hs.value()}/{hs.maximum()} viewport={viewport.height()} "
+              f"strip={bar._strip.height()} V={vs.value()}/{vs.maximum()}")
+        image = bar.grab().toImage()
+        accent = QColor(styles.palette(v._theme)["accent"])
+        centre = active.mapTo(bar, QPoint(active.width() // 2, 0))
+        line = [image.pixelColor(centre.x(), centre.y() + dy) for dy in (0, 1)]
+        check("分頁滿出來：作用中分頁貼齊頂端，頂端那條強調色線完整露出（沒被往上捲掉）",
+              top == 0 and all(c.name() == accent.name() for c in line),
+              f"top={top} line={[c.name() for c in line]} accent={accent.name()}")
+
+        hs.setValue(hs.maximum() // 2)
+        start = hs.value()
+        wheel(viewport, angle=(0, -120))
+        down = hs.value() - start
+        wheel(viewport, angle=(0, 120))
+        up = hs.value() - start
+        check(f"滾輪往下一格往右捲 {step}px（一個分頁的最小寬度），往上一格捲回來；直向不動",
+              down == step and up == 0 and vs.value() == 0,
+              f"down={down} back={up} V={vs.value()}")
+        start = hs.value()
+        wheel(viewport, angle=(0, -15))
+        fine = hs.value() - start
+        check("高解析滾輪的小刻度照比例捲（1/8 格）",
+              fine == round(15 / 120 * step), f"moved={fine}")
+        start = hs.value()
+        wheel(viewport, angle=(-120, 0))
+        tilt = hs.value() - start
+        start = hs.value()
+        wheel(viewport, angle=(-120, 0), pixels=(-30, 0))
+        swipe = hs.value() - start
+        check("可以左右撥的滾輪也左右捲；觸控板（帶像素量）照實際移動量捲",
+              tilt == step and swipe == 30, f"tilt={tilt} swipe={swipe}")
+
+        hs.setValue(0)
+        bar.new_button.click()
+        pump(150)
+        last = bar._buttons[-1]
+        check("捲到最左之後按「＋」：照樣捲回最右，新分頁完整露出、貼齊「＋」",
+              hs.value() == hs.maximum()
+              and last.x() + last.width() - hs.value() == viewport.width(),
+              f"H={hs.value()}/{hs.maximum()}")
+    finally:
+        v.close()
+        pump(150)
+        settings.remove(config.KEY_ANIMATIONS)
+
+
+# ===========================================================================
+# 區塊：分頁列滑動與漸層
+# ===========================================================================
+def section_tab_scroll_hints(args) -> None:
+    """分頁滿出來時看得出捲動方向：平滑捲動＋兩端漸層。
+
+    瞬間跳一格的話整排分頁直接換位置，看不出往哪邊動；沒有捲軸也看不出哪一側
+    還藏著分頁。所以滾輪一格、切到畫面外的分頁都改成 TAB_SCROLL_MS 先快後慢地
+    滑過去（受「介面動畫」開關控制），兩端各一條 TAB_EDGE_FADE 寬、從分頁列底色
+    淡到透明的漸層，哪一側還有分頁就畫在哪一側（不受開關控制）。
+
+    幾何那幾條和「新分頁動畫」一樣先把動畫暫停、用 setCurrentTime 逐毫秒撥；
+    slot 例外也一樣整段攔下來，最後一條講清楚。
+    """
+    from PyQt6.QtCore import QAbstractAnimation, QEventLoop, QPoint, QPointF, Qt, QTimer
+    from PyQt6.QtGui import QColor, QWheelEvent
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication
+
+    from app import styles
+    from app.tab_bar import TabButton, _EdgeFade
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    slot_errors: list[str] = []
+    real_hook = sys.excepthook
+    sys.excepthook = lambda kind, value, tb: slot_errors.append(f"{kind.__name__}: {value}")
+
+    step = config.TAB_MIN_WIDTH
+    dur = config.TAB_SCROLL_MS
+    fade = config.TAB_EDGE_FADE
+    settle = dur + 200
+
+    def wheel(viewport, angle=(0, 0), pixels=(0, 0)):
+        """送一個滾輪事件到分頁列可視區（不等事件迴圈，呼叫端自己決定要不要等）。"""
+        pos = QPointF(viewport.width() / 2, viewport.height() / 2)
+        event = QWheelEvent(pos, QPointF(viewport.mapToGlobal(pos.toPoint())),
+                            QPoint(*pixels), QPoint(*angle), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(viewport, event)
+
+    def colour_gap(a: QColor, b: QColor) -> int:
+        return max(abs(a.red() - b.red()), abs(a.green() - b.green()), abs(a.blue() - b.blue()))
+
+    settings = _settings_handle()
+    v = MarkdownViewer(SAMPLE)
+    try:
+        v.resize(1040, 500)
+        v.show()
+        pump(300)
+        bar = v.tab_bar
+        sa = bar._scroll
+        hs = sa.horizontalScrollBar()
+        viewport = sa.viewport()
+        anim = bar._scroll_anim
+        left, right = bar._fade_left, bar._fade_right
+        running = lambda: anim.state() == QAbstractAnimation.State.Running  # noqa: E731
+
+        check("分頁放得下時：兩端都沒有漸層",
+              hs.maximum() == 0 and not left.isVisible() and not right.isVisible(),
+              f"max={hs.maximum()} left={left.isVisible()} right={right.isVisible()}")
+
+        # 加分頁時先關動畫（不等每次滑入），捲動範圍至少六格，量連續滾動才不會撞到盡頭
+        v.set_animations(False)
+        for _ in range(80):
+            if hs.maximum() >= 6 * step:
+                break
+            bar.new_button.click()
+            pump(10)
+        pump(100)
+        v.set_animations(True)
+
+        # --- A. 平滑捲動 ----------------------------------------------------
+        bar._stop_scroll()
+        hs.setValue(hs.maximum() // 2)
+        start = hs.value()
+        wheel(viewport, angle=(0, -120))
+        right_after = hs.value()
+        anim.pause()
+        samples = []
+        for ms in range(dur + 1):
+            anim.setCurrentTime(ms)
+            samples.append(hs.value())
+        half = samples[dur // 2] - start
+        check(f"平滑捲動：滾輪一格不是瞬間到位，{dur}ms 滑到剛好一格（{step}px）",
+              anim.duration() == dur and right_after < start + step
+              and samples[-1] == start + step,
+              f"duration={anim.duration()} 當下={right_after - start} 結束={samples[-1] - start}")
+        check("平滑捲動：一路往同一個方向走（不倒退），而且先快後慢（一半時間已走過八成）",
+              all(b >= a for a, b in zip(samples, samples[1:])) and half >= 0.8 * step
+              and samples[dur // 4] - start < step,
+              f"一半時間={half}px 四分之一={samples[dur // 4] - start}px")
+        anim.resume()
+        pump(settle)
+        check("平滑捲動：照真實時間跑完會停在終點，不留著動畫",
+              hs.value() == start + step and not running() and bar._scroll_target is None,
+              f"H={hs.value() - start} running={running()} target={bar._scroll_target}")
+
+        # 起點拉回左邊：往右三格不能撞到盡頭（撞到會被夾住，量不出「剛好三格」）
+        bar._stop_scroll()
+        hs.setValue(step // 2)
+        start = hs.value()
+        trail = []
+        hs.valueChanged.connect(trail.append)
+        wheel(viewport, angle=(0, -120))
+        pump(40)
+        wheel(viewport, angle=(0, -120))
+        wheel(viewport, angle=(0, -120))
+        pump(settle)
+        hs.valueChanged.disconnect(trail.append)
+        backwards = [(a, b) for a, b in zip([start] + trail, trail) if b <= a]
+        check("連續滾三格：滑到一半再滾會接著走，最後剛好三格，途中不倒退",
+              hs.value() == start + 3 * step and not backwards,
+              f"moved={hs.value() - start} 倒退={backwards[:3]}")
+
+        bar._stop_scroll()
+        hs.setValue(hs.maximum() // 2)
+        start = hs.value()
+        wheel(viewport, angle=(0, -120))
+        pump(30)
+        wheel(viewport, angle=(0, 120))
+        pump(settle)
+        check("往下滾一格、還在滑時往上滾一格：回到原位",
+              hs.value() == start, f"moved={hs.value() - start}")
+
+        bar._stop_scroll()
+        hs.setValue(hs.maximum() - step // 2)
+        # 連滾三格撞到最右，還在滑的時候就往回滾：要等滑完才回滾的話，終點早就
+        # 被捲軸自己夾回最右，看不出有沒有累積
+        for _ in range(3):
+            wheel(viewport, angle=(0, -120))
+        wheel(viewport, angle=(0, 120))
+        target_back = bar._scroll_target
+        pump(settle)
+        check("捲到底後多滾的格數不累積：連滾三格撞到最右、還在滑時往回滾一格，就從最右往回一格",
+              target_back == hs.maximum() - step and hs.value() == hs.maximum() - step,
+              f"回滾目標={target_back} H={hs.value()} 最右={hs.maximum()}")
+
+        bar._stop_scroll()
+        hs.setValue(hs.maximum() // 2)
+        wheel(viewport, angle=(0, -120))
+        was_running = running()
+        start = hs.value()
+        wheel(viewport, angle=(0, 0), pixels=(0, -30))
+        check("觸控板（帶像素量）照實際量當場捲，正在滑的滾輪動畫停掉、不再搶位置",
+              was_running and not running() and hs.value() == start + 30
+              and bar._scroll_target is None,
+              f"was_running={was_running} running={running()} moved={hs.value() - start}")
+        start = hs.value()
+        pump(settle)
+        check("觸控板捲完：位置沒有被留下的動畫拉走", hs.value() == start,
+              f"drift={hs.value() - start}")
+
+        v.set_animations(False)
+        start = hs.value()
+        wheel(viewport, angle=(0, -120))
+        check("關掉「介面動畫」：滾輪一格瞬間到位，不跑動畫",
+              hs.value() == start + step and not running(),
+              f"moved={hs.value() - start} running={running()}")
+        v.set_animations(True)
+
+        bar._stop_scroll()
+        hs.setValue(0)
+        wheel(viewport, angle=(0, -120))
+        pump(30)
+        sliding_scroll = running()
+        bar.new_button.click()
+        pump(20)
+        stopped = not running()
+        pump(config.TAB_SLIDE_IN_MS + settle)
+        check("滾輪還在滑時按「＋」：捲動動畫先停，整列照樣捲到最右，之後不被拉回",
+              sliding_scroll and stopped and hs.value() == hs.maximum()
+              and bar._slide is None,
+              f"sliding={sliding_scroll} stopped={stopped} H={hs.value()}/{hs.maximum()}")
+
+        # --- A. 切到畫面外的分頁也用滑的 --------------------------------------
+        def reference(index):
+            """同一個起點下 ensureWidgetVisible(…, 40, 0) 會捲到哪裡。"""
+            saved = hs.value()
+            sa.ensureWidgetVisible(bar._buttons[index], 40, 0)
+            result = hs.value()
+            hs.setValue(saved)
+            return result
+
+        # 目標用倒數第二個與第二個：最後一個／第一個多留的 40px 會被捲動範圍的
+        # 盡頭夾掉，「兩側各留 40px」那條規則就驗不到
+        last = len(bar._buttons) - 1
+        v.activate_tab(0)
+        pump(settle)
+        bar._stop_scroll()
+        hs.setValue(0)
+        expected = reference(last - 1)
+        v.activate_tab(last - 1)
+        jumped = hs.value()
+        anim_on = running()
+        pump(settle)
+        check("切到畫面右邊外的分頁：用滑的過去，停的位置和 ensureWidgetVisible 一樣（右側留 40px）",
+              anim_on and jumped < expected < hs.maximum() and hs.value() == expected,
+              f"running={anim_on} 當下={jumped} 結束={hs.value()} 預期={expected}")
+
+        bar._stop_scroll()
+        hs.setValue(hs.maximum())
+        expected = reference(1)
+        v.activate_tab(1)
+        pump(settle)
+        check("切到畫面左邊外的分頁：一樣滑到 ensureWidgetVisible 的位置（左側留 40px）",
+              0 < expected and hs.value() == expected, f"H={hs.value()} 預期={expected}")
+
+        # 從中間找一個整顆看得到、而且左緣離畫面左緣超過 40px 的分頁：貼著左緣的
+        # 話，「看得到也照捲」會捲到 left-40，剛好和不捲分不出來的情況要避開
+        bar._stop_scroll()
+        hs.setValue(hs.maximum() // 2)
+        start = hs.value()
+        visible = next(i for i, b in enumerate(bar._buttons)
+                       if i != v._active and b.x() > start + 40
+                       and b.x() + b.width() <= start + viewport.width())
+        v.activate_tab(visible)
+        check("切到本來就整顆看得到的分頁：不捲", hs.value() == start and not running(),
+              f"moved={hs.value() - start} running={running()}")
+
+        v.activate_tab(last)
+        pump(settle)
+        v.next_tab()
+        pump(settle)
+        check("在最後一個分頁按 Ctrl+Tab 繞回第一個：滑回最左",
+              v._active == 0 and hs.value() == 0, f"active={v._active} H={hs.value()}")
+
+        # --- B. 兩端漸層 ---------------------------------------------------
+        def strengths():
+            return (left._strength if left.isVisible() else 0.0,
+                    right._strength if right.isVisible() else 0.0)
+
+        bar._stop_scroll()
+        hs.setValue(0)
+        at_left = strengths()
+        hs.setValue(hs.maximum())
+        at_right = strengths()
+        hs.setValue(hs.maximum() // 2)
+        middle_s = strengths()
+        check("漸層：捲到最左只有右邊有、最右只有左邊有、中間兩邊都有（都是全濃度）",
+              at_left == (0.0, 1.0) and at_right == (1.0, 0.0) and middle_s == (1.0, 1.0),
+              f"最左={at_left} 最右={at_right} 中間={middle_s}")
+        hs.setValue(fade // 2)
+        near_left = strengths()
+        hs.setValue(hs.maximum() - fade // 4)
+        near_right = strengths()
+        check("漸層：快到盡頭時跟著淡掉（濃度＝離盡頭的距離／漸層寬度）",
+              abs(near_left[0] - 0.5) < 0.05 and near_left[1] == 1.0
+              and abs(near_right[1] - 0.25) < 0.05 and near_right[0] == 1.0,
+              f"離左端 {fade // 2}px={near_left} 離右端 {fade // 4}px={near_right}")
+
+        hs.setValue(hs.maximum() // 2)
+        geo_ok = (left.geometry().getRect() == (0, 0, fade, viewport.height())
+                  and right.geometry().getRect()
+                  == (viewport.width() - fade, 0, fade, viewport.height()))
+        check(f"漸層：貼著可視區兩端、{fade}px 寬、整個分頁高",
+              geo_ok, f"left={left.geometry().getRect()} right={right.geometry().getRect()} "
+              f"viewport={viewport.width()}x{viewport.height()}")
+        # 停在最左、之後不碰捲動位置：變寬變窄只改捲動範圍、位置還是 0，
+        # 漸層要靠範圍變動那一路跟上
+        hs.setValue(0)
+        v.resize(800, 500)
+        pump(150)
+        narrow = (right.isVisible(), right.geometry().getRect(), viewport.width())
+        v.resize(1040, 500)
+        pump(150)
+        wide = (right.isVisible(), right.geometry().getRect(), viewport.width())
+        check("漸層：停在最左時把視窗變窄、再變寬，右邊那條一直貼在可視區右緣",
+              hs.value() == 0
+              and all(shown and rect == (width - fade, 0, fade, viewport.height())
+                      for shown, rect, width in (narrow, wide)),
+              f"變窄={narrow} 變寬={wide} H={hs.value()}")
+
+        def edge_pixels(theme):
+            """作用中分頁（底色和內容區一樣）貼在左／右緣時，最外面那一點的顏色。"""
+            v.apply_theme(theme)
+            pump(50)
+            values = styles.palette(theme)
+            # 拍整條分頁列：只拍可視區的話，分頁那層樣式表底色不會被畫進去
+            origin = viewport.mapTo(bar, QPoint(0, 0))
+            y = origin.y() + viewport.height() - 3
+            shots = []
+            # 左緣用第二個分頁、右緣用倒數第二個：兩邊都還有分頁，漸層才會出現，
+            # 而且捲動範圍一定夠把它們貼齊那一側
+            for index, side in ((1, "left"), (last - 1, "right")):
+                v.activate_tab(index)
+                pump(settle)
+                button = bar._buttons[index]
+                bar._stop_scroll()
+                if side == "left":
+                    hs.setValue(button.x())
+                    edge, inner = 0, fade + 2
+                else:
+                    hs.setValue(button.x() + button.width() - viewport.width())
+                    # 最右邊 1px 是分頁的分隔線
+                    edge, inner = viewport.width() - 2, viewport.width() - fade - 3
+                pump(30)
+                image = bar.grab().toImage()
+                shots.append((image.pixelColor(origin.x() + edge, y),
+                              image.pixelColor(origin.x() + inner, y)))
+            return QColor(values["surface"]), QColor(values["window_bg"]), shots
+
+        original_theme = v._theme
+        for theme in ("light", "dark"):
+            surface, window_bg, shots = edge_pixels(theme)
+            (at_left, in_left), (at_right, in_right) = shots
+            check(f"漸層像素（{theme}）：左右端點蓋成分頁列底色，漸層裡面是原本的分頁底色",
+                  colour_gap(at_left, surface) <= 3 and colour_gap(in_left, window_bg) <= 3
+                  and colour_gap(at_right, surface) < colour_gap(at_right, window_bg)
+                  and colour_gap(in_right, window_bg) <= 3,
+                  f"左端={at_left.name()}/{in_left.name()} 右端={at_right.name()}/{in_right.name()} "
+                  f"底色={surface.name()} 分頁={window_bg.name()}")
+        v.apply_theme(original_theme)
+        pump(50)
+
+        v.activate_tab(last)
+        pump(settle)
+        bar._stop_scroll()
+        target_index = last // 3
+        target_button = bar._buttons[target_index]
+        hs.setValue(target_button.x() + 3)
+        pump(30)
+        point = QPoint(5, viewport.height() // 2)
+        hit = viewport.childAt(point)
+        owner = hit
+        while owner is not None and not isinstance(owner, TabButton):
+            owner = owner.parentWidget()
+        window_point = viewport.mapTo(v, point)
+        QTest.mouseClick(v.windowHandle(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, window_point)
+        pump(100)
+        check("漸層不擋滑鼠：點在左端漸層上，點到的是底下的分頁、它被切成作用中",
+              left.isVisible() and not isinstance(hit, _EdgeFade)
+              and owner is target_button and v._active == target_index,
+              f"漸層={left.isVisible()} 命中={type(hit).__name__} active={v._active} 預期={target_index}")
+    finally:
+        v.close()
+        pump(150)
+        settings.remove(config.KEY_ANIMATIONS)
+        sys.excepthook = real_hook
+    check("整個區塊沒有任何 slot 裡的例外（PyQt6 預設會直接中止行程）",
+          not slot_errors, str(slot_errors[:3]))
+
+
+def section_task_list(args) -> None:
+    """任務清單的勾選框：緊密清單、鬆散清單（項目之間有空行）、不該轉的情況。
+
+    以前只看 <li> 自己的文字：項目之間有空行時 Python-Markdown 會把內容包進
+    <li><p>，整份清單顯示成 `[ ] 文字`。GFM 的規則是「項目的第一個區塊是段落、
+    段落以標記開頭」——第二段、引言、行內程式碼開頭、註腳定義都不算。
+    """
+    from PyQt6.QtCore import QEventLoop, QTimer, QUrl
+    from PyQt6.QtGui import QTextDocument
+    from PyQt6.QtWidgets import QApplication
+
+    from app import document
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    def convert(src: str) -> str:
+        """轉換丟例外時記成失敗、回傳空字串，讓後面那條檢查照常變紅，區塊不中斷。"""
+        try:
+            return document.markdown_to_html(src, "light")
+        except Exception as exc:  # noqa: BLE001
+            check(f"任務清單轉換時丟出例外（輸入 {src[:24]!r}）", False,
+                  f"{type(exc).__name__}: {exc}")
+            return ""
+
+    def boxes(html: str) -> list[str]:
+        return re.findall(r'src="mdres:checkbox-(on|off)"', html)
+
+    def literal(html: str) -> list[str]:
+        """沒被轉掉、留在畫面上的標記文字（程式碼裡的不算）。"""
+        text = re.sub(r"<code>.*?</code>|<pre>.*?</pre>", "", html, flags=re.S)
+        return re.findall(r"\[[ xX]\]", text)
+
+    html = convert("- [x] 已完成\n\n- [ ] 待辦\n")
+    check("鬆散清單（項目之間有空行）每一項都換成勾選框、打勾狀態對",
+          boxes(html) == ["on", "off"] and not literal(html), html)
+
+    html = convert("1. [ ] 甲\n2. [x] 乙\n\n3. [ ] 丙\n")
+    check("混合清單（最後一項前才有空行）空行前後的項目都有框",
+          boxes(html) == ["off", "on", "off"] and not literal(html), html)
+
+    html = convert("- [x] 第一段\n\n    [ ] 第二段\n\n- 乙\n")
+    check("鬆散項目第二段開頭的 [ ] 不是任務標記",
+          boxes(html) == ["on"] and "<p>[ ] 第二段</p>" in html, html)
+
+    html = convert("- > [ ] 引言裡\n\n- 乙\n")
+    check("項目第一個區塊是引言時不畫框",
+          not boxes(html) and "[ ] 引言裡" in html, html)
+
+    tight = convert("- `[ ] 程式碼`\n- *[x] 斜* 尾\n")
+    loose = convert("- `[ ] 程式碼`\n\n- *[x] 斜* 尾\n")
+    check("項目以行內程式碼或斜體開頭時不畫框（框不會被插進 code／em 裡）",
+          not boxes(tight) and not boxes(loose)
+          and "<code>[ ] 程式碼</code>" in tight and "<em>[x] 斜</em>" in tight,
+          f"緊密={tight} 鬆散={loose}")
+
+    html = convert("正文[^1]\n\n[^1]: [ ] 註腳文字\n")
+    check("註腳定義的內容以 [ ] 開頭時不畫框（先確認真的輸出了註腳區）",
+          '<div class="footnote">' in html and "<p>[ ] 註腳文字" in html and not boxes(html),
+          html)
+
+    html = convert("正文[^1]\n\n[^1]: 說明\n\n    - [ ] 甲\n    - [x] 乙\n\n"
+                   "    另一段\n\n    - [ ] 丙\n\n    - [x] 丁\n")
+    check("註腳裡真正的清單（緊密與鬆散）照樣畫框",
+          boxes(html) == ["off", "on", "off", "on"], html)
+
+    html = convert('<div class="footnote extra" markdown="1">\n\n1. [ ] 甲\n2. [x] 乙\n\n</div>\n\n'
+                   '<div markdown="1">\n\n1. [x] 丙\n2. [ ] 丁\n\n</div>\n')
+    check("手寫 div（含 class 帶 footnote 字樣的）裡的有序清單照樣畫框",
+          boxes(html) == ["off", "on", "on", "off"], html)
+
+    tight = convert("- [ ]甲\n- [X] 乙\n")
+    loose = convert("- [X] 丙\n\n- [x]丁\n")
+    check("標記後沒有空白不算任務；大寫 X 算打勾",
+          boxes(tight) == ["on"] and "[ ]甲" in tight
+          and boxes(loose) == ["on"] and "[x]丁" in loose,
+          f"緊密={tight} 鬆散={loose}")
+
+    html = convert("- [ ] **粗體**尾巴\n\n- [x] [連結](https://example.com)\n")
+    check("標記後接粗體或連結：框在段落最前面、行內元素原樣保留",
+          # 可點的勾選框外面會多包一層 <a class="tasklink">（見「可點的勾選框」區塊）
+          bool(re.search(r'<p>(?:<a class="tasklink" [^>]*>)?<img [^>]*checkbox-off[^>]*/>'
+                         r'(?:</a>)?<strong>粗體</strong>尾巴</p>', html))
+          and bool(re.search(r'<p>(?:<a class="tasklink" [^>]*>)?<img [^>]*checkbox-on[^>]*/>'
+                             r'(?:</a>)?<a href="https://example.com">連結</a></p>', html)),
+          html)
+
+    html = convert("- [x] a\n\n- [ ] \n\n- [ ] c\n")
+    check("只有框的空任務項目照樣畫框，段落不套圖片段落的邊距（imgblock）",
+          boxes(html) == ["on", "off", "off"] and "imgblock" not in html, html)
+
+    html = convert("- \n- x\n\n- y\n")
+    check("空項目（只有項目符號）不出錯、不畫框",
+          "<li></li>" in html and not boxes(html), html)
+
+    html = convert("- [x] 完成\n- [ ] 待辦\n")
+    check("緊密清單維持原樣：框直接放在 li 裡、狀態對",
+          boxes(html) == ["on", "off"] and not literal(html)
+          and bool(re.search(r'<li>(?:<a class="tasklink" [^>]*>)?<img [^>]*checkbox-on', html)),
+          html)
+
+    # 真視窗：超過分段渲染門檻的長文件，連分段補上的部分一起驗
+    folder = tempfile.mkdtemp(prefix="mdreader-tasklist-")
+    path = os.path.join(folder, "loose.md")
+    sections = 300
+    with open(path, "w", encoding="utf-8") as handle:
+        for index in range(sections):
+            handle.write(f"## 節 {index}\n\n- [x] 完成 {index}\n\n- [ ] 待辦 {index}\n\n")
+
+    v = MarkdownViewer()
+    try:
+        v.resize(1040, 700)
+        v.show()
+        pump(300)
+        # 這裡故意不 pump：片段是靠事件迴圈補的，一 pump 就補完了
+        v.open_path(path, push_history=False)
+        check("前提：長文件真的走分段渲染（有待補的片段）",
+              len(v._tab.pending_chunks) > 0, str(len(v._tab.pending_chunks)))
+        # 讓事件迴圈照真實路徑把片段補完
+        for _ in range(50):
+            if not v._tab.pending_chunks:
+                break
+            pump(50)
+        v.flush_pending_chunks()
+        pump(100)
+        doc = v.browser.document()
+        plain = doc.toPlainText()
+        check("真視窗：整份鬆散清單（含分段補上的部分）不留 [ ]／[x] 文字",
+              "[ ]" not in plain and "[x]" not in plain,
+              f"[ ]={plain.count('[ ]')} [x]={plain.count('[x]')}")
+
+        names: list[str] = []
+        block = doc.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                fmt = it.fragment().charFormat()
+                if fmt.isImageFormat():
+                    names.append(fmt.toImageFormat().name())
+                it += 1
+            block = block.next()
+        check("真視窗：文件裡的勾選框圖片數量與狀態都對",
+              names.count("mdres:checkbox-on") == sections
+              and names.count("mdres:checkbox-off") == sections
+              and set(names) == {"mdres:checkbox-on", "mdres:checkbox-off"},
+              f"on={names.count('mdres:checkbox-on')} off={names.count('mdres:checkbox-off')} "
+              f"其他={sorted(set(names) - {'mdres:checkbox-on', 'mdres:checkbox-off'})[:3]}")
+
+        image = QTextDocument.ResourceType.ImageResource.value
+        drawn = [v.browser.loadResource(image, QUrl(name))
+                 for name in ("mdres:checkbox-on", "mdres:checkbox-off")]
+        check("真視窗：勾選框圖片畫得出來（loadResource 回傳非空圖）",
+              all(p is not None and not p.isNull() for p in drawn),
+              str([None if p is None else p.size() for p in drawn]))
+    finally:
+        v.close()
+        pump(150)
+
+
+def section_image_width(args) -> None:
+    """圖片寬度與重繪：寬圖、破圖佔位不凸出內文欄；搜尋列推進文件的圖不殘留。
+
+    兩個都是做按鈕時順便查到的既有問題：
+    - 圖片縮放用「可視寬度減邊距」，沒扣掉內文寬度上限的左右留白——欄寬 900、
+      視窗 1470 時圖被放到 1440，整份文件凸出去，底下冒出橫向捲軸。
+    - 搜尋列用 addResource 把高亮圖推進文件，推進去的圖不會被 setHtml 清掉、
+      又優先於 loadResource：搜尋過再關掉，之後換字級、主題，圖表都不重畫。
+    """
+    from PyQt6.QtCore import QEventLoop, QTimer, QUrl
+    from PyQt6.QtGui import QColor, QImage, QTextDocument
+    from PyQt6.QtWidgets import QApplication
+
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    image_type = QTextDocument.ResourceType.ImageResource.value
+    folder = tempfile.mkdtemp(prefix="mdreader-imgwidth-")
+    wide = os.path.join(folder, "wide.png")
+    picture = QImage(2400, 120, QImage.Format.Format_RGB32)
+    picture.fill(QColor("#336699"))
+    picture.save(wide)
+    filler = "".join(f"第 {i} 段內文，讓文件長到出現直向捲軸。\n\n" for i in range(60))
+    wide_doc = os.path.join(folder, "wide.md")
+    wide_again = os.path.join(folder, "wide-again.md")
+    for target in (wide_doc, wide_again):
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("# 寬圖\n\n![寬圖](wide.png)\n\n" + filler)
+    broken_doc = os.path.join(folder, "broken.md")
+    with open(broken_doc, "w", encoding="utf-8") as handle:
+        handle.write("![載不到的圖](" + "很長的資料夾名稱/" * 60 + "x.png)\n\n" + filler)
+    diagram_doc = os.path.join(folder, "diagram.md")
+    with open(diagram_doc, "w", encoding="utf-8") as handle:
+        handle.write("# 圖\n\n```mermaid\nflowchart LR\n  A[甲節點] --> B[乙節點]\n```\n\n")
+    other_doc = os.path.join(folder, "other.md")
+    with open(other_doc, "w", encoding="utf-8") as handle:
+        handle.write("# 另一份\n")
+
+    settings = _settings_handle()
+    v = MarkdownViewer()
+    try:
+        v.set_content_width(900)
+        v.resize(1470, 900)
+        v.show()
+        pump(300)
+        v.open_path(wide_doc, push_history=False)
+        pump(400)
+        b = v.browser
+
+        def picture_width() -> int:
+            loaded = b.document().resource(image_type, QUrl.fromLocalFile(wide))
+            return loaded.width() if isinstance(loaded, QImage) else -1
+
+        check("限寬 900、視窗 1470：寬圖縮到內文欄寬以內，沒有橫向捲軸",
+              0 < picture_width() <= b.column_width()
+              and b.horizontalScrollBar().maximum() == 0,
+              f"圖寬={picture_width()} 欄寬={b.column_width()} "
+              f"橫向捲軸={b.horizontalScrollBar().maximum()}")
+
+        # 從沒有直向捲軸的短文件切過去：圖載入時捲軸還沒出現，欄寬是照沒有捲軸算的
+        v.set_content_width(0)
+        v.open_path(other_doc, push_history=False)
+        v.resize(800, 700)
+        pump(600)
+        v.open_path(wide_again, push_history=False)
+        pump(400)
+        check("不限寬、視窗 800：直向捲軸出現後寬圖也不凸出去",
+              b.verticalScrollBar().maximum() > 0
+              and b.horizontalScrollBar().maximum() == 0,
+              f"圖寬={picture_width()} 欄寬={b.column_width()} "
+              f"橫向捲軸={b.horizontalScrollBar().maximum()}")
+
+        v.resize(1470, 900)
+        pump(600)
+        v.set_content_width(720)
+        pump(300)
+        check("內文寬度從不限切到 720：寬圖照新欄寬重畫，沒有橫向捲軸",
+              0 < picture_width() <= 720 and b.horizontalScrollBar().maximum() == 0,
+              f"圖寬={picture_width()} 橫向捲軸={b.horizontalScrollBar().maximum()}")
+
+        v.set_content_width(900)
+        v.open_path(broken_doc, push_history=False)
+        pump(400)
+        check("破圖佔位（超長路徑）也不凸出內文欄",
+              v.browser.horizontalScrollBar().maximum() == 0,
+              f"橫向捲軸={v.browser.horizontalScrollBar().maximum()}")
+    finally:
+        v.close()
+        pump(150)
+        settings.remove(config.KEY_CONTENT_WIDTH)
+
+    v = MarkdownViewer()
+    try:
+        v.resize(1000, 760)
+        v.show()
+        pump(300)
+        v.open_path(diagram_doc, push_history=False)
+        pump(400)
+        bar = v.find_bar
+        images = bar._diagram_images()
+        url = QUrl(f"mermaid:{images[0][1]}") if images else QUrl()
+
+        def diagram() -> QImage | None:
+            loaded = v.browser.document().resource(image_type, url)
+            return loaded if isinstance(loaded, QImage) else None
+
+        start = diagram()
+        v.show_find()
+        pump(200)
+        bar.input.setText("甲節點")
+        pump(bar.DEBOUNCE_MS + 300)
+        check("前提：搜尋到圖表裡的字，高亮圖推進了文件",
+              bool(images) and bool(bar._pushed), f"圖={len(images)} 推過={bar._pushed}")
+        bar.deactivate()
+        pump(200)
+        size = v._font_point_size
+        v._set_font_point_size(size + 4)
+        pump(400)
+        bigger = diagram()
+        check("搜尋過再關掉搜尋列，調大字級後圖表照新字級重畫（推進去的圖沒有殘留）",
+              start is not None and bigger is not None and bigger.width() > start.width(),
+              f"原本={None if start is None else start.size()} "
+              f"字級 +4 後={None if bigger is None else bigger.size()}")
+        v._set_font_point_size(size)
+        pump(300)
+
+        v.show_find()
+        pump(200)
+        bar.input.setText("甲節點")
+        pump(bar.DEBOUNCE_MS + 300)
+        pinned = diagram()
+        before_key = pinned.cacheKey() if pinned is not None else None
+        v.apply_theme("dark" if v._theme == "light" else "light")
+        pump(500)
+        repainted = diagram()
+        check("搜尋列開著時換主題：高亮圖依新主題重畫，不是留著舊的那張",
+              repainted is not None and repainted.cacheKey() != before_key
+              and bool(bar._pushed),
+              f"推過={bar._pushed}")
+
+        first_doc = v.browser.document()
+        highlighted = diagram()
+        highlighted_key = highlighted.cacheKey() if highlighted is not None else None
+        v.open_path(other_doc, new_tab=True)
+        pump(400)
+        left_behind = first_doc.resource(image_type, url)
+        check("換到別的分頁時，舊分頁裡推進去的高亮圖被撤掉",
+              isinstance(left_behind, QImage) and left_behind.cacheKey() != highlighted_key,
+              "舊分頁的文件還拿得到推進去的那張高亮圖")
+    finally:
+        v.close()
+        pump(150)
+
+
+def section_buttons(args) -> None:
+    """Markdown 按鈕 [文字](連結){.button}：轉換、繪製、互動。
+
+    Qt 的行內元素沒有 padding 與圓角，按鈕是 <a> 裡一張自己畫的圖片
+    （mdbutton:變體/序號/縮排層數/表格欄數）。滑鼠移上去、按下、Tab 選到
+    是改那個字元的圖片名稱（網址最後一段帶狀態），不是 addResource 推圖——
+    推進去的圖不會被 setHtml 清掉，換主題、字級後按鈕會卡在舊圖。
+    """
+    import html as html_module
+
+    from PyQt6.QtCore import QEvent, QEventLoop, QPoint, QPointF, Qt, QTimer, QUrl
+    from PyQt6.QtGui import (
+        QColor, QFontMetricsF, QImage, QMouseEvent, QTextCursor, QTextDocument,
+    )
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication
+
+    from app import browser as browser_mod
+    from app import document, icons, styles
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    def convert(src: str) -> str:
+        """轉換丟例外時記成失敗、回傳空字串，讓後面那條檢查照常變紅。"""
+        try:
+            return document.markdown_to_html(src, "light")
+        except Exception as exc:  # noqa: BLE001
+            check(f"按鈕轉換時丟出例外（輸入 {src[:24]!r}）", False,
+                  f"{type(exc).__name__}: {exc}")
+            return ""
+
+    button_re = re.compile(
+        r'<img alt="([^"]*)" class="mdbutton" src="mdbutton:([^"]+)" '
+        r'style="vertical-align: middle" />')
+
+    def buttons(text: str) -> list[tuple[str, str]]:
+        return [(html_module.unescape(alt), src) for alt, src in button_re.findall(text)]
+
+    # ---- 轉換 ---------------------------------------------------------------
+    html = convert("[開啟說明](docs/a.md){.button}")
+    check("按鈕轉換：連結裡換成 mdbutton 圖片，href 保留、標籤放在 alt、段落標 btnblock",
+          '<p class="btnblock"><a class="button" href="docs/a.md"><img alt="開啟說明" '
+          'class="mdbutton" src="mdbutton:primary/1/0/0" style="vertical-align: middle" />'
+          '</a></p>' in html, html)
+
+    forms = {
+        "{: .button }": "[甲](a.md){: .button }",
+        "參考式": "[乙][r]{.button}\n\n[r]: https://example.com",
+        "角括號網址": "<https://example.com>{.button}",
+        "帶 title": '[丙](c.md "提示"){.button}',
+    }
+    results = {name: convert(src) for name, src in forms.items()}
+    check("按鈕轉換：attr_list 的各種寫法（{: }、參考式、角括號網址、帶 title）都變按鈕",
+          all(len(buttons(h)) == 1 for h in results.values())
+          and 'title="提示"' in results["帶 title"],
+          str({name: len(buttons(h)) for name, h in results.items()}))
+
+    secondary = convert("[甲](a){.button .secondary} [乙](b){#go .button .secondary}")
+    upper = convert("[丙](c){.Button}")
+    check("按鈕轉換：.secondary 是外框樣式；class 大小寫不同（.Button）不轉",
+          [src.split("/")[0] for _alt, src in buttons(secondary)] == ["secondary", "secondary"]
+          and not buttons(upper),
+          f"{buttons(secondary)} {buttons(upper)}")
+
+    skipped = {
+        "空標籤": "[](x){.button}",
+        "圖片連結": "[![圖](a.png)](x){.button}",
+        "圖片加文字的連結": "[![圖](a.png) 下載](x){.button}",
+        "{.button} 前有空白": "[甲](x) {.button}",
+        "class 是 buttons": "[甲](x){.buttons}",
+        "沒有連結目標": "[甲](){.button}",
+    }
+    leftovers = {name: len(buttons(convert(src))) for name, src in skipped.items()}
+    check("按鈕轉換：空標籤、圖片連結、{.button} 前有空白、class 不是 button、沒有連結目標都不轉",
+          not any(leftovers.values()), str(leftovers))
+
+    html = convert("[Q &amp; A](x){.button} [版權 &copy; 2026](x){.button} "
+                   "[按 <kbd>Ctrl</kbd> 鍵](x){.button} [a<br>b](x){.button} [a \\* b](x){.button}")
+    check("按鈕標籤的佔位符還原：&amp;、&copy;、<kbd>、<br>、\\* 都變回正常文字",
+          [alt for alt, _src in buttons(html)] == ["Q & A", "版權 © 2026", "按 Ctrl 鍵", "a b", "a * b"]
+          and "\x02" not in html and "wzxhzdk" not in html,
+          str([alt for alt, _src in buttons(html)]))
+
+    html = convert("[**粗體**   按鈕](x){.button}")
+    check("按鈕標籤的格式被壓平（粗體只留文字、連續空白壓成一個）",
+          [alt for alt, _src in buttons(html)] == ["粗體 按鈕"], html)
+
+    source = "[甲](a){.button} [乙](b){.button}\n\n- [丙](c){.button}\n"
+    first, second = convert(source), convert(source)
+    serials = [src.split("/")[1] for _alt, src in buttons(first)]
+    check("按鈕序號從 1 起、互不重複；同一份文字轉兩次結果逐字相同",
+          serials == ["1", "2", "3"] and first == second, f"{serials} 相同={first == second}")
+
+    html = convert("- 外\n    - [甲](a){.button}\n\n> [乙](b){.button}\n\n"
+                   "| 欄 | 欄 |\n|---|---|\n| [丙](c){.button} | d |\n")
+    check("按鈕網址記下縮排層數與表格欄數（巢狀清單 2、引言 1、兩欄表格 2）",
+          [src for _alt, src in buttons(html)]
+          == ["primary/1/2/0", "primary/2/1/0", "primary/3/0/2"],
+          str(buttons(html)))
+
+    alone = convert("[甲](a){.button} [乙](b){.button}")
+    mixed = convert("文字 [甲](a){.button}")
+    check("只放按鈕的段落標 btnblock，和文字同段的不標",
+          '<p class="btnblock">' in alone and "btnblock" not in mixed, f"{alone} | {mixed}")
+
+    long_label = "這是一顆標籤超過二十個字的按鈕會自動補上提示文字"
+    auto = convert(f"[{long_label}](a){{.button}}")
+    short = convert("[短標籤](a){.button}")
+    kept = convert(f'[{long_label}](a "作者的提示"){{.button}}')
+    check("長標籤沒寫 title 時自動補全文當提示；短的不補；作者寫的不蓋掉",
+          f'title="{long_label}"' in auto and "title=" not in short
+          and 'title="作者的提示"' in kept, f"{auto} | {short} | {kept}")
+
+    # ---- 繪製 ---------------------------------------------------------------
+    image_type = QTextDocument.ResourceType.ImageResource.value
+    folder = tempfile.mkdtemp(prefix="mdreader-buttons-")
+
+    def write(name: str, text: str) -> str:
+        path = os.path.join(folder, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return path
+
+    row_doc = write("row.md",
+                    "[主要](https://example.com/a){.button} "
+                    "[次要](https://example.com/b){.button .secondary} "
+                    "[第三](https://example.com/c){.button}\n\n"
+                    + "".join(f"第 {i} 段內文。\n\n" for i in range(60)))
+
+    def button_positions(browser) -> list[int]:
+        found = []
+        doc = browser.document()
+        block = doc.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                fragment = it.fragment()
+                fmt = fragment.charFormat()
+                if fmt.isImageFormat() and fmt.toImageFormat().name().startswith("mdbutton:"):
+                    found.append(fragment.position())
+                it += 1
+            block = block.next()
+        return found
+
+    def name_at(browser, position: int) -> str:
+        cursor = QTextCursor(browser.document())
+        cursor.setPosition(position + 1)
+        return cursor.charFormat().toImageFormat().name()
+
+    def center_of(browser, position: int, fraction: float = 0.5) -> QPoint:
+        doc = browser.document()
+        block = doc.findBlock(position)
+        line = block.layout().lineForTextPosition(position - block.position())
+        left = line.cursorToX(position - block.position())
+        right = line.cursorToX(position - block.position() + 1)
+        left = left[0] if isinstance(left, tuple) else left
+        right = right[0] if isinstance(right, tuple) else right
+        rect = doc.documentLayout().blockBoundingRect(block)
+        return QPoint(int(rect.left() + left + (right - left) * fraction
+                          - browser.horizontalScrollBar().value()),
+                      int(rect.top() + line.y() + line.height() / 2
+                          - browser.verticalScrollBar().value()))
+
+    def loaded(browser, name: str) -> QImage | None:
+        try:
+            image = browser.loadResource(image_type, QUrl(name))
+        except Exception:  # noqa: BLE001
+            return None
+        return image if isinstance(image, QImage) and not image.isNull() else None
+
+    def pixel(image: QImage, x: float, y: float) -> QColor:
+        dpr = image.devicePixelRatio()
+        return image.pixelColor(int(x * dpr), int(y * dpr))
+
+    def luminance(colour: QColor) -> float:
+        def channel(value: float) -> float:
+            return value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4
+        return (0.2126 * channel(colour.redF()) + 0.7152 * channel(colour.greenF())
+                + 0.0722 * channel(colour.blueF()))
+
+    def contrast(a: QColor, b: QColor) -> float:
+        high, low = sorted((luminance(a), luminance(b)), reverse=True)
+        return (high + 0.05) / (low + 0.05)
+
+    margin = config.BUTTON_FOCUS_MARGIN
+    clicks: list[str] = []
+    v = MarkdownViewer()
+    v._open_external = lambda url: clicks.append(url.toString())
+    try:
+        v.resize(1000, 700)
+        v.show()
+        pump(300)
+        v.apply_theme("light")
+        v.open_path(row_doc, push_history=False)
+        pump(400)
+        b = v.browser
+        positions = button_positions(b)
+        check("前提：這份文件有三顆按鈕", len(positions) == 3, str(positions))
+        first_name = "mdbutton:primary/1/0/0"
+
+        image = loaded(b, first_name)
+        font = b.button_font()
+        metrics = QFontMetricsF(font)
+        expected_height = round(metrics.height() * config.BUTTON_HEIGHT_RATIO) + 2 * margin
+        logical = (image.width() / image.devicePixelRatio(),
+                   image.height() / image.devicePixelRatio()) if image else (0, 0)
+        check("按鈕畫得出來：高度＝標籤行高 × 倍數＋焦點邊",
+              image is not None and abs(logical[1] - expected_height) <= 1,
+              f"圖={logical} 預期高={expected_height}")
+        pad = round(font.pixelSize() * config.BUTTON_PADDING_EM)
+        check("按鈕寬度＝標籤寬＋兩側內距＋焦點邊",
+              abs(logical[0] - (metrics.horizontalAdvance("主要") + 2 * pad + 2 * margin)) <= 1.5,
+              f"寬={logical[0]} 標籤={metrics.horizontalAdvance('主要'):.1f} 內距={pad}")
+
+        middle = margin + (logical[1] - 2 * margin) / 2
+        light = styles.palette("light")
+        check("淺色主題的實心按鈕底色是 button_bg",
+              image is not None and pixel(image, margin + 2, middle).name() == light["button_bg"],
+              pixel(image, margin + 2, middle).name() if image else "沒有圖")
+
+        hover = loaded(b, first_name + "/hover")
+        pressed = loaded(b, first_name + "/pressed")
+        normal_lum = luminance(pixel(image, margin + 2, middle)) if image else 0
+        check("滑鼠移上去、按下的底色依序變暗（白字對比只會更高）",
+              hover is not None and pressed is not None
+              and normal_lum > luminance(pixel(hover, margin + 2, middle))
+              > luminance(pixel(pressed, margin + 2, middle)),
+              f"{pixel(image, margin + 2, middle).name()} "
+              f"{pixel(hover, margin + 2, middle).name() if hover else '-'} "
+              f"{pixel(pressed, margin + 2, middle).name() if pressed else '-'}")
+
+        ratios = {theme: contrast(QColor(styles.palette(theme)["button_text"]),
+                                  QColor(styles.palette(theme)["button_bg"]))
+                  for theme in ("light", "dark")}
+        check("兩種主題的按鈕字對底色對比都至少 4.5:1",
+              all(r >= 4.5 for r in ratios.values()),
+              str({k: round(r, 2) for k, r in ratios.items()}))
+
+        second_name = "mdbutton:secondary/2/0/0"
+        outline = loaded(b, second_name)
+        outline_hover = loaded(b, second_name + "/hover")
+        inside = pixel(outline_hover, margin + 4, middle) if outline_hover else QColor()
+        check("外框按鈕：平常中間透明；滑鼠移上去鋪半透明底（不是被塗成不透明的黑）",
+              outline is not None and pixel(outline, margin + 4, middle).alpha() == 0
+              and 0 < inside.alpha() < 255,
+              f"平常 alpha={pixel(outline, margin + 4, middle).alpha() if outline else '-'} "
+              f"hover={inside.name(QColor.NameFormat.HexArgb)}")
+
+        focused = loaded(b, first_name + "/focus")
+        ring = pixel(focused, 1.5, middle) if focused else QColor()
+        check("Tab 選到的按鈕外圍有焦點框，平常那一圈是透明的",
+              focused is not None and ring.alpha() > 128 and image is not None
+              and pixel(image, 1.5, middle).alpha() == 0,
+              f"焦點框={ring.name(QColor.NameFormat.HexArgb)}")
+
+        single, _ = icons.button_image("主要", font, "primary", "normal", light, 2000, 1.0)
+        double, _ = icons.button_image("主要", font, "primary", "normal", light, 2000, 2.0)
+        check("DPR 2 時實體像素加倍、邏輯尺寸不變",
+              abs(double.width() - 2 * single.width()) <= 2
+              and double.devicePixelRatio() == 2.0,
+              f"1x={single.size()} 2x={double.size()} dpr={double.devicePixelRatio()}")
+
+        seen_fonts: list[str] = []
+        real_button_image = icons.button_image
+
+        def spying_button_image(label, used_font, *rest):
+            seen_fonts.append(used_font.family())
+            return real_button_image(label, used_font, *rest)
+
+        icons.button_image = spying_button_image
+        try:
+            b.set_language("en")
+            loaded(b, first_name)
+            b.set_language("zh_TW")
+            loaded(b, first_name)
+        finally:
+            icons.button_image = real_button_image
+        check("按鈕字型跟內文一樣隨介面語言換（英文 Segoe UI、中文微軟正黑體）",
+              seen_fonts == ["Segoe UI", "Microsoft JhengHei"], str(seen_fonts))
+
+        bad = ["mdbutton:foo", "mdbutton:primary/x/0/0", "mdbutton:primary/1/0",
+               "mdbutton:weird/1/0/0", "mdbutton:primary/99/0/0", "mdbutton:primary/1/0/0/blink"]
+        survived = {name: loaded(b, name) is not None for name in bad}
+        check("手寫的怪 mdbutton 網址退回破圖佔位，不丟例外",
+              all(survived.values()), str(survived))
+
+        amp_doc = write("amp.md", "[Q &amp; A](https://example.com/q){.button}\n")
+        v.open_path(amp_doc, push_history=False)
+        pump(300)
+        check("閱讀區拿到的按鈕標籤是還原後的文字（&amp; 變回 &）",
+              list(v.browser._button_labels.values()) == ["Q & A"],
+              str(v.browser._button_labels))
+        v.open_path(row_doc, push_history=False)
+        pump(300)
+        check("含按鈕（沒有截斷）的文件不算可縮放圖片，拉視窗不必重新渲染",
+              not v._tab.has_scalable_images and not b.buttons_outgrown(),
+              f"scalable={v._tab.has_scalable_images} outgrown={b.buttons_outgrown()}")
+
+        # ---- 互動 -----------------------------------------------------------
+        point = center_of(b, positions[0])
+        QTest.mouseMove(b.viewport(), point)
+        pump(80)
+        check("滑鼠移到按鈕上游標變成手指",
+              b.viewport().cursor().shape() == Qt.CursorShape.PointingHandCursor,
+              str(b.viewport().cursor().shape()))
+
+        QTest.mouseMove(b.viewport(), center_of(b, positions[1]))
+        pump(60)
+        names = [name_at(b, p) for p in positions]
+        check("滑鼠移上去只換那一顆：第二顆是 hover，其他維持一般",
+              names == [first_name, second_name + "/hover", "mdbutton:primary/3/0/0"], str(names))
+        # 指在右半邊：hitTest 這時回傳的是圖片後面那個位置
+        QTest.mouseMove(b.viewport(), center_of(b, positions[2], 0.8))
+        pump(60)
+        names = [name_at(b, p) for p in positions]
+        check("移到另一顆（指在它的右半邊）時前一顆恢復一般",
+              names == [first_name, second_name, "mdbutton:primary/3/0/0/hover"], str(names))
+
+        QApplication.sendEvent(b.viewport(), QEvent(QEvent.Type.Leave))
+        pump(60)
+        check("滑鼠離開閱讀區（viewport 收到 Leave）按鈕恢復一般",
+              name_at(b, positions[2]) == "mdbutton:primary/3/0/0" and b._hover_pos is None,
+              name_at(b, positions[2]))
+
+        point = center_of(b, positions[0])
+        QTest.mouseMove(b.viewport(), point)
+        pump(40)
+        QTest.mousePress(b.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+        pump(40)
+        during = name_at(b, positions[0])
+        QTest.mouseRelease(b.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+        pump(80)
+        after = name_at(b, positions[0])
+        check("按下換成 pressed，放開後回到 hover",
+              during == first_name + "/pressed" and after == first_name + "/hover",
+              f"按著={during} 放開={after}")
+        check("點按鈕走一般連結的路：外部網址交給 _open_external",
+              clicks == ["https://example.com/a"], str(clicks))
+
+        real_cursor = browser_mod.QCursor
+        target_global = b.viewport().mapToGlobal(point)
+
+        class FixedCursor:
+            @staticmethod
+            def pos():
+                return target_global
+
+        browser_mod.QCursor = FixedCursor
+        try:
+            b.verticalScrollBar().setValue(300)
+            pump(80)
+            scrolled_hover = b._hover_pos
+            name_after_scroll = name_at(b, positions[0])
+            b.verticalScrollBar().setValue(0)
+            pump(80)
+            back_hover = b._hover_pos
+        finally:
+            browser_mod.QCursor = real_cursor
+        check("滾輪捲走後依游標位置重算：按鈕離開游標就不再亮，捲回來又亮",
+              scrolled_hover is None and name_after_scroll == first_name
+              and back_hover == positions[0],
+              f"捲走={scrolled_hover} {name_after_scroll} 捲回={back_hover}")
+        QApplication.sendEvent(b.viewport(), QEvent(QEvent.Type.Leave))
+        pump(40)
+
+        hovered_targets: list[str] = []
+        b.highlighted.connect(lambda url: hovered_targets.append(url.toString()))
+        b.setFocus()
+        start = QTextCursor(b.document())
+        start.setPosition(0)
+        b.setTextCursor(start)
+        QTest.keyClick(b, Qt.Key.Key_Tab)
+        pump(60)
+        check("Tab 選到按鈕：畫焦點框，狀態列收到連結目標",
+              name_at(b, positions[0]) == first_name + "/focus"
+              and "https://example.com/a" in hovered_targets,
+              f"{name_at(b, positions[0])} {hovered_targets}")
+        clicks.clear()
+        QTest.keyClick(b, Qt.Key.Key_Return)
+        pump(80)
+        check("Tab 選到按鈕後按 Enter 會觸發連結", clicks == ["https://example.com/a"], str(clicks))
+        point = center_of(b, positions[0])
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point)
+        pump(80)
+        QApplication.sendEvent(b.viewport(), QEvent(QEvent.Type.Leave))
+        pump(60)
+        check("滑鼠點過之後不再畫鍵盤焦點框（同 :focus-visible）",
+              name_at(b, positions[0]) == first_name, name_at(b, positions[0]))
+
+        QTest.mouseMove(b.viewport(), center_of(b, positions[1]))
+        pump(60)
+        v.apply_theme("dark")
+        pump(400)
+        positions = button_positions(b)
+        dark_image = loaded(b, first_name)
+        names = [name_at(b, p) for p in positions]
+        check("換主題後按鈕全部回到一般狀態、改用深色主題的底色（滑鼠移上去過的也一樣）",
+              names == [first_name, second_name, "mdbutton:primary/3/0/0"]
+              and dark_image is not None
+              and pixel(dark_image, margin + 2, middle).name()
+              == styles.palette("dark")["button_bg"],
+              f"{names} {pixel(dark_image, margin + 2, middle).name() if dark_image else '-'}")
+        QTest.mouseMove(b.viewport(), center_of(b, positions[1], 0.3))
+        pump(60)
+        check("換主題後再把滑鼠移到同一顆按鈕上，照樣會亮",
+              name_at(b, positions[1]) == second_name + "/hover", name_at(b, positions[1]))
+        QApplication.sendEvent(b.viewport(), QEvent(QEvent.Type.Leave))
+        pump(40)
+        before = loaded(b, first_name)
+        size = v._font_point_size
+        v._set_font_point_size(size + 4)
+        pump(400)
+        grown = loaded(b, first_name)
+        check("字級調大後按鈕跟著變大",
+              before is not None and grown is not None and grown.height() > before.height(),
+              f"{None if before is None else before.size()} → {None if grown is None else grown.size()}")
+        v._set_font_point_size(size)
+        v.apply_theme("light")
+        pump(300)
+
+        # 滑鼠點連結後 Qt 會把它選起來當鍵盤焦點、畫一圈虛線框（使用者回報）
+        links_doc = write("links.md",
+                          "[按鈕](https://example.com/a){.button} 文字 "
+                          "[一般連結文字](https://example.com/b) 結尾\n\n"
+                          "[跳到下面](#下面){.button}\n\n"
+                          + "".join(f"填充段落 {i}。\n\n" for i in range(50))
+                          + "## 下面\n\n底部\n")
+        v.open_path(links_doc, push_history=False)
+        pump(300)
+        b = v.browser
+        plain = b.document().toPlainText()
+        clicks.clear()
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, center_of(b, 0))
+        pump(80)
+        check("滑鼠點按鈕之後不留選取（不會出現虛線焦點框）",
+              clicks == ["https://example.com/a"] and not b.textCursor().hasSelection(),
+              f"{clicks} 選取={b.textCursor().selectedText()!r}")
+        link_pos = plain.index("一般連結文字")
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, center_of(b, link_pos + 2))
+        pump(80)
+        check("滑鼠點一般文字連結之後也不留選取",
+              clicks[-1:] == ["https://example.com/b"] and not b.textCursor().hasSelection(),
+              f"{clicks} 選取={b.textCursor().selectedText()!r}")
+
+        start_point = center_of(b, link_pos + 1)
+        end_point = center_of(b, link_pos + 4)
+        QTest.mousePress(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, start_point)
+        QApplication.sendEvent(b.viewport(), QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(end_point),
+            QPointF(b.viewport().mapToGlobal(end_point)),
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        QTest.mouseRelease(b.viewport(), Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier, end_point)
+        pump(80)
+        check("在連結文字上拖曳選字，選取照常留著（只有「點」連結才清掉）",
+              len(b.textCursor().selectedText()) >= 2, repr(b.textCursor().selectedText()))
+
+        jump_pos = plain.index("￼", 1)
+        before = b.verticalScrollBar().value()
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, center_of(b, jump_pos))
+        pump(200)
+        check("點「#錨點」按鈕跳過去後不留選取，也不會被捲回按鈕那裡",
+              b.verticalScrollBar().value() > before + 200 and not b.textCursor().hasSelection(),
+              f"捲動 {before}→{b.verticalScrollBar().value()} 選取={b.textCursor().hasSelection()}")
+    finally:
+        v.close()
+        pump(150)
+
+    # ---- 長標籤與視窗寬度 -----------------------------------------------------
+    long_text = "很長的按鈕標籤" * 30
+    containers = {
+        "段落": f"[{long_text}](x){{.button}}\n",
+        "三層清單": f"- a\n    - b\n        - [{long_text}](x){{.button}}\n",
+        "引言": f"> [{long_text}](x){{.button}}\n",
+        "兩欄表格": f"| 欄 | 欄 |\n|---|---|\n| [{long_text}](x){{.button}} | b |\n",
+    }
+    renders: list[int] = []
+    v = MarkdownViewer()
+    real_render = v._render
+
+    def counting_render(*a, **k):
+        renders.append(1)
+        return real_render(*a, **k)
+
+    v._render = counting_render
+    try:
+        v.resize(700, 700)
+        v.show()
+        pump(300)
+        overflow = {}
+        for name, text in containers.items():
+            v.open_path(write(f"long-{name}.md", text), push_history=False)
+            pump(300)
+            sizes = list(v.browser._button_sizes.values())
+            overflow[name] = (v.browser.horizontalScrollBar().maximum(),
+                              bool(sizes) and sizes[0][1])
+        check("長標籤在段落、三層清單、引言、兩欄表格裡都被截斷，沒有橫向捲軸",
+              all(bar == 0 and elided for bar, elided in overflow.values()), str(overflow))
+
+        renders.clear()
+        v.resize(1000, 700)
+        pump(600)
+        check("截斷過的按鈕：視窗變寬後照新寬度重新渲染",
+              len(renders) >= 1 and v.browser.horizontalScrollBar().maximum() == 0,
+              f"重新渲染 {len(renders)} 次")
+
+        v.resize(700, 700)
+        pump(600)
+        v.open_path(write("long-段落-again.md", containers["段落"]), push_history=False)
+        pump(300)
+        renders.clear()
+        # 縮 23px：剛好在 viewer 的 24px 重新渲染門檻以下。縮太少會被截斷時一個字
+        # 一個字砍出來的空隙（中文一字約 15px）吃掉，驗不出寬度上限有沒有留餘裕
+        v.resize(677, 700)
+        pump(600)
+        check("視窗縮窄不到 24px（不重新渲染）時，截斷的按鈕也不凸出去",
+              not renders and v.browser.horizontalScrollBar().maximum() == 0,
+              f"重新渲染 {len(renders)} 次 橫向捲軸={v.browser.horizontalScrollBar().maximum()}")
+
+        v.open_path(row_doc, push_history=False)
+        pump(300)
+        cursor = QTextCursor(v.browser.document())
+        cursor.setPosition(20)
+        cursor.setPosition(30, QTextCursor.MoveMode.KeepAnchor)
+        v.browser.setTextCursor(cursor)
+        renders.clear()
+        v.resize(800, 700)
+        pump(600)
+        check("一般按鈕的文件拉視窗不重新渲染，選取的文字還在",
+              not renders and v.browser.textCursor().hasSelection(),
+              f"重新渲染 {len(renders)} 次 選取={v.browser.textCursor().hasSelection()}")
+
+        many = write("many.md", "".join(
+            f"## 第 {i} 節\n\n[按鈕 {i}](https://example.com/{i}){{.button}}\n\n"
+            for i in range(300)))
+        v.open_path(many, push_history=False)
+        check("前提：長文件走分段渲染（有待補的片段）",
+              len(v._tab.pending_chunks) > 0, str(len(v._tab.pending_chunks)))
+        for _ in range(60):
+            if not v._tab.pending_chunks:
+                break
+            pump(50)
+        v.flush_pending_chunks()
+        pump(200)
+        check("分段補上的按鈕也畫得出來（300 顆都載入過）",
+              len(v.browser._button_sizes) == 300, str(len(v.browser._button_sizes)))
+    finally:
+        v.close()
+        pump(150)
+
+
+def section_clickable_tasks(args) -> None:
+    """能點的勾選框：點了切換 [ ]／[x] 並寫回 .md（只改那一個位元組）。
+
+    轉換前在每個任務行插行號記號（qt_html.TaskMarkPreprocessor），轉換時換成
+    <a href="mdtask:行號:摘要">；寫回（app/task_toggle.py）前比對行號、勾選狀態、
+    那一行的摘要與磁碟上的內容，任何一樣對不上就拒絕，寧可請使用者再點一次也
+    不寫錯行。寫成功只換那顆框的圖，不重新渲染。
+    """
+    import stat
+
+    from PyQt6.QtCore import QEventLoop, QPoint, Qt, QTimer
+    from PyQt6.QtGui import QTextCursor
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication
+
+    from app import document, language, qt_html, task_toggle
+    from app.viewer import MarkdownViewer
+
+    app = QApplication.instance() or QApplication([])
+
+    def pump(ms=100):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+        for _ in range(3):
+            app.processEvents()
+
+    link_re = re.compile(r'<a class="tasklink" href="mdtask:(\d+):([0-9a-f]{8})">'
+                         r'<img class="taskbox" src="mdres:checkbox-(on|off)" /></a>')
+
+    def convert(src: str) -> str:
+        try:
+            return document.markdown_to_html(src, "light")
+        except Exception as exc:  # noqa: BLE001
+            check(f"可點勾選框轉換時丟出例外（輸入 {src[:24]!r}）", False,
+                  f"{type(exc).__name__}: {exc}")
+            return ""
+
+    def lines_of(text: str) -> list[str]:
+        return re.split(r"\r\n|\r|\n", text)
+
+    def labelled(text: str) -> list[str]:
+        """每個可點勾選框對到的原文那一行（照寫回時的換算）。"""
+        offset = task_toggle.body_line_offset(text)
+        source = lines_of(text)
+        return [source[offset + int(line)].strip()
+                for line, _digest, _state in link_re.findall(convert(text))]
+
+    # ---- 轉換：行號對到原文 ---------------------------------------------------
+    doc = ("# 標題\n\n- [ ] 緊密一\n- [x] 緊密二\n\n段落\n\n- [ ] 鬆散一\n\n- [x] 鬆散二\n\n"
+           "1. [ ] 有序\n    - [ ] 巢狀\n\n> - [ ] 引言裡\n")
+    check("每個任務行都變成可點的連結，行號對到原文那一行（緊密、鬆散、有序、巢狀、引言裡）",
+          labelled(doc) == ["- [ ] 緊密一", "- [x] 緊密二", "- [ ] 鬆散一", "- [x] 鬆散二",
+                            "1. [ ] 有序", "- [ ] 巢狀", "> - [ ] 引言裡"],
+          str(labelled(doc)))
+
+    fm = "---\ntitle: a\rtags: b\n---\n- [ ] 一\n- [ ] 二\n"
+    crlf = "---\r\ntitle: a\r\n---\r\n- [ ] 一\r\n- [x] 二\r\n"
+    lone_cr = "- [ ] 一\r- [ ] 二\r"
+    check("front matter（含單獨 \\r）、CRLF、單獨 \\r 換行時行號都對",
+          labelled(fm) == ["- [ ] 一", "- [ ] 二"]
+          and labelled(crlf) == ["- [ ] 一", "- [x] 二"]
+          and labelled(lone_cr) == ["- [ ] 一", "- [ ] 二"],
+          f"{labelled(fm)} {labelled(crlf)} {labelled(lone_cr)}")
+
+    leaky = {
+        "圍欄": "```python\n- [ ] 圍欄裡\n```\n",
+        "縮排程式碼": "text\n\n    :::python\n    - [ ] foo = bar\n",
+        "原始 HTML": "<div>\n- [ ] 原始\n</div>\n",
+        "註腳定義": "正文[^1]\n\n[^1]: [ ] 註腳\n",
+        "沒關上的圍欄": "Use ``` here\n```\n\n- [ ] 之後\n",
+    }
+    results = {name: convert(src) for name, src in leaky.items()}
+    # 被 Pygments 上色的程式碼：記號沒先清掉的話會被切碎，多出一串行號數字
+    code_text = re.sub(r"<[^>]+>", "", results["縮排程式碼"])
+    check("圍欄、縮排程式碼、原始 HTML、註腳定義裡都不留記號，程式碼不會多出數字",
+          not any("\x02" in h or "mdtask" in h for name, h in results.items()
+                  if name != "沒關上的圍欄")
+          and "- [ ] foo = bar" in code_text and not re.search(r"\d", code_text),
+          str({name: ("\x02" in h, "mdtask" in h) for name, h in results.items()}) + code_text)
+    check("沒關上的 ``` 之後的任務照樣能點（圍欄範圍照 Python-Markdown 判斷）",
+          len(link_re.findall(results["沒關上的圍欄"])) == 1, results["沒關上的圍欄"])
+
+    empty = convert("- [ ] \n- [ ]　全形空白\n")
+    check("空任務不能點（插記號會改變排版）；框後接全形空白的能點",
+          len(link_re.findall(empty)) == 1 and "全形空白" in empty, empty)
+
+    converter = document._build_converter("light")
+    wanted = ("normalize_whitespace", "task_mark", "mermaid_fence",
+              "fenced_code_block", "html_block")
+    ranked = [item.name for item in sorted(converter.preprocessors._priority,
+                                           key=lambda item: -item.priority)
+              if item.name in wanted]
+    check("前處理順序：normalize_whitespace → task_mark → mermaid_fence → fenced_code_block → html_block",
+          ranked == list(wanted), str(ranked))
+
+    plain = document._build_converter("light")
+    plain.preprocessors.deregister("task_mark")
+    samples = [doc, fm, crlf, "- [ ] **粗**尾\n- [x] https://example.com 網址\n",
+               "- [ ] ~~刪~~ `碼` <b>粗</b> &amp;\n"]
+    unchanged = []
+    for src in samples:
+        _table, body = document.split_front_matter(src)
+        marked = re.sub(r'<a class="tasklink" href="mdtask:\d+:[0-9a-f]{8}">(<img [^>]*/>)</a>',
+                        r"\1", converter.convert(body))
+        plain.reset()
+        converter.reset()
+        unchanged.append(marked == plain.convert(body))
+    check("除了多包一層 <a>，輸出和不插記號時逐字相同", all(unchanged), str(unchanged))
+
+    # ---- 寫回 ---------------------------------------------------------------
+    folder = tempfile.mkdtemp(prefix="mdreader-clicktask-")
+    source = "---\ntitle: 測試\n---\n# 待辦\n\n- [ ] 第一項 十卅\n- [X] 第二項\n\n  - [ ] 巢狀\n"
+
+    def first_link(text: str, nth: int = 0):
+        line, digest, state = link_re.findall(convert(text))[nth]
+        return int(line), digest, state == "on"
+
+    def toggle_file(name: str, raw: bytes, nth: int = 0):
+        path = os.path.join(folder, name)
+        with open(path, "wb") as handle:
+            handle.write(raw)
+        text, meta = document.read_text_file(path)
+        line, digest, checked = first_link(text, nth)
+        try:
+            toggled, new_meta = task_toggle.write_toggle(path, text, meta, line, digest, checked)
+        except task_toggle.ToggleError as error:
+            return path, raw, open(path, "rb").read(), error.key, None, meta
+        return path, raw, open(path, "rb").read(), toggled, new_meta, meta
+
+    def changed_bytes(before: bytes, after: bytes) -> int:
+        if len(before) != len(after):
+            return -1
+        return sum(1 for a, b in zip(before, after) if a != b)
+
+    encodings = {
+        "utf-8": source.encode("utf-8"),
+        "utf-8-sig": b"\xef\xbb\xbf" + source.encode("utf-8"),
+        "cp950（含十卅）": source.encode("cp950"),
+        "gbk": source.replace("卅", "").encode("gbk"),
+        "utf-16 LE": b"\xff\xfe" + source.encode("utf-16-le"),
+        "utf-16 BE": b"\xfe\xff" + source.encode("utf-16-be"),
+    }
+    outcome = {}
+    for name, raw in encodings.items():
+        _path, before, after, toggled, _meta, _old = toggle_file(f"{len(outcome)}.md", raw)
+        line = lines_of(toggled.text)[toggled.line] if not isinstance(toggled, str) else toggled
+        outcome[name] = (changed_bytes(before, after), line)
+    check("各編碼（UTF-8、BOM、cp950、GBK、UTF-16 LE／BE）都只改一個位元組、改到對的那一行",
+          all(n == 1 and line == "- [x] 第一項 十卅".replace("十卅", "十卅" if "gbk" not in k else "十")
+              for k, (n, line) in outcome.items()),
+          str(outcome))
+
+    path, before, after, toggled, meta2, meta1 = toggle_file("upper.md", source.encode("utf-8"), 1)
+    check("大寫 X 取消勾選；字數跟著少一個",
+          not isinstance(toggled, str) and lines_of(toggled.text)[toggled.line] == "- [ ] 第二項"
+          and meta2.char_count == meta1.char_count - 1,
+          f"{toggled if isinstance(toggled, str) else lines_of(toggled.text)[toggled.line]}")
+
+    path = os.path.join(folder, "twice.md")
+    with open(path, "wb") as handle:
+        handle.write(source.encode("utf-8"))
+    original = open(path, "rb").read()
+    for _ in range(2):
+        text, meta = document.read_text_file(path)
+        line, digest, checked = first_link(text)
+        task_toggle.write_toggle(path, text, meta, line, digest, checked)
+    check("同一個框點兩次回到原本的位元組", open(path, "rb").read() == original)
+
+    latin = os.path.join(folder, "latin.md")
+    with open(latin, "wb") as handle:
+        handle.write(b"- [ ] a \xff\xff\xff b\n- [ ] c\n\xfe")
+    rejected = []
+    for code in ("zh_TW", "en"):
+        language.set_current(code)
+        text, meta = document.read_text_file(latin)
+        line, digest, checked = first_link(text)
+        try:
+            task_toggle.write_toggle(latin, text, meta, line, digest, checked)
+            rejected.append(False)
+        except task_toggle.ToggleError as error:
+            # 狀態列要講「可能不正確」（meta.encoding），不是只丟一個 codec 名稱
+            rejected.append(error.key == "status.taskEncodingUnsafe"
+                            and error.args_map.get("encoding") == meta.encoding)
+    language.set_current(config.DEFAULT_LANGUAGE)
+    check("編碼是保底猜的（latin-1）時不寫、狀態列說「可能不正確」，換了介面語言也一樣",
+          rejected == [True, True] and open(latin, "rb").read().startswith(b"- [ ] a"),
+          str(rejected))
+
+    path = os.path.join(folder, "external.md")
+    with open(path, "wb") as handle:
+        handle.write(source.encode("utf-8"))
+    text, meta = document.read_text_file(path)
+    line, digest, checked = first_link(text)
+    with open(path, "ab") as handle:
+        handle.write(b"- [ ] new\n")
+    edited = open(path, "rb").read()
+    try:
+        task_toggle.write_toggle(path, text, meta, line, digest, checked)
+        key = None
+    except task_toggle.ToggleError as error:
+        key = (error.key, error.reload)
+    check("檔案在外面被改過：不寫、要求重新載入",
+          key == ("status.taskChanged", True) and open(path, "rb").read() == edited, str(key))
+
+    text, meta = document.read_text_file(path)
+    line, digest, checked = first_link(text)
+    try:
+        task_toggle.write_toggle(path, text, meta, line, "00000000", checked)
+        key = None
+    except task_toggle.ToggleError as error:
+        key = error.key
+    check("那一行的摘要對不上（行號錯位）就拒絕，不寫錯行",
+          key == "status.taskMismatch" and open(path, "rb").read() == edited, str(key))
+    try:
+        task_toggle.write_toggle(path, text, meta, line, digest, not checked)
+        key = None
+    except task_toggle.ToggleError as error:
+        key = error.key
+    check("畫面上的勾選狀態和檔案不一樣（畫面沒跟上）就拒絕",
+          key == "status.taskMismatch" and open(path, "rb").read() == edited, str(key))
+
+    os.utime(path, (1_000_000_000, 1_000_000_000))
+    try:
+        toggled, _meta = task_toggle.write_toggle(path, text, meta, line, digest, checked)
+        ok = lines_of(toggled.text)[toggled.line].startswith("- [x]")
+    except task_toggle.ToggleError as error:
+        ok = error.key
+    check("只動了修改時間、內容沒變：照常寫（以內容為準，不看戳記）", ok is True, str(ok))
+
+    readonly = os.path.join(folder, "readonly.md")
+    with open(readonly, "wb") as handle:
+        handle.write(source.encode("utf-8"))
+    os.chmod(readonly, stat.S_IREAD)
+    try:
+        text, meta = document.read_text_file(readonly)
+        line, digest, checked = first_link(text)
+        try:
+            task_toggle.write_toggle(readonly, text, meta, line, digest, checked)
+            key = None
+        except task_toggle.ToggleError as error:
+            key = error.key
+        check("唯讀檔：不寫，狀態列說是唯讀",
+              key == "status.taskReadOnly"
+              and open(readonly, "rb").read() == source.encode("utf-8"), str(key))
+    finally:
+        os.chmod(readonly, stat.S_IREAD | stat.S_IWRITE)
+
+    # ---- 真視窗互動 ---------------------------------------------------------
+    # 手寫的連結指向真實存在的「乙」那一行（摘要也對）：不先確認點的是勾選框
+    # 本身的話，點它就會把乙切換掉
+    page = os.path.join(folder, "page.md")
+    forged = f"mdtask:3:{qt_html.task_digest('乙')}"
+    with open(page, "wb") as handle:
+        handle.write((f"# 待辦\n\n- [ ] 甲\n- [x] 乙\n\n[手寫的連結]({forged})\n\n"
+                      + "".join(f"## 節 {i}\n\n- [ ] 項目 {i}\n\n" for i in range(300))
+                      ).encode("utf-8"))
+
+    def boxes(browser) -> list[tuple[int, str, str]]:
+        found = []
+        block = browser.document().begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                fragment = it.fragment()
+                fmt = fragment.charFormat()
+                if fmt.isImageFormat() and "checkbox" in fmt.toImageFormat().name():
+                    found.append((fragment.position(), fmt.toImageFormat().name(), fmt.anchorHref()))
+                it += 1
+            block = block.next()
+        return found
+
+    def point_of(browser, position: int) -> QPoint:
+        doc = browser.document()
+        block = doc.findBlock(position)
+        line = block.layout().lineForTextPosition(position - block.position())
+        left = line.cursorToX(position - block.position())
+        right = line.cursorToX(position - block.position() + 1)
+        left = left[0] if isinstance(left, tuple) else left
+        right = right[0] if isinstance(right, tuple) else right
+        rect = doc.documentLayout().blockBoundingRect(block)
+        return QPoint(int(rect.left() + (left + right) / 2 - browser.horizontalScrollBar().value()),
+                      int(rect.top() + line.y() + line.height() / 2
+                          - browser.verticalScrollBar().value()))
+
+    opened: list[str] = []
+    renders: list[int] = []
+    v = MarkdownViewer()
+    v._open_external = lambda url: opened.append(url.toString())
+    real_render = v._render
+    v._render = lambda *a, **k: (renders.append(1), real_render(*a, **k))[1]
+    try:
+        v.resize(900, 600)
+        v.show()
+        pump(300)
+        v.open_path(page, push_history=False)
+        check("前提：長文件走分段渲染（有待補的片段）",
+              len(v._tab.pending_chunks) > 0, str(len(v._tab.pending_chunks)))
+        pump(200)
+        v.flush_pending_chunks()
+        pump(200)
+        b = v.browser
+        first = boxes(b)[0]
+        renders.clear()
+        QTest.mouseMove(b.viewport(), point_of(b, first[0]))
+        pump(60)
+        check("滑鼠移到勾選框上，狀態列說「按一下勾選或取消勾選（會寫回檔案）」",
+              language.t("status.taskHint") in v.status_label.text(), v.status_label.text())
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point_of(b, first[0]))
+        pump(100)
+        data = open(page, "rb").read().decode("utf-8")
+        check("滑鼠點勾選框：寫回檔案、換成打勾的圖、不重新渲染、不留選取",
+              data.splitlines()[2] == "- [x] 甲" and boxes(b)[0][1] == "mdres:checkbox-on"
+              and not renders and not b.textCursor().hasSelection(),
+              f"{data.splitlines()[2]!r} {boxes(b)[0][1]} 重新渲染 {len(renders)} 次")
+        check("寫回後狀態列說更新了哪個檔案的第幾行",
+              language.t("status.taskUpdated", name="page.md", line=3) == v.status_label.text(),
+              v.status_label.text())
+        cached = v._tab._html_cache.get(v._theme)
+        check("HTML 快取跟著換成新內容（之後換字級、主題不用整份重轉）",
+              cached is not None and cached[0] is v._tab.text
+              and f'href="{first[2]}"><img class="taskbox" src="mdres:checkbox-on"' in cached[1],
+              "快取沒有跟著更新")
+        pump(config.WATCH_DEBOUNCE_MS + 400)
+        check("自動重載不會把自己的寫入當成外部修改再重讀一次", not renders,
+              f"重新渲染 {len(renders)} 次")
+
+        b.setFocus()
+        start = QTextCursor(b.document())
+        start.setPosition(0)
+        b.setTextCursor(start)
+        QTest.keyClick(b, Qt.Key.Key_Tab)
+        QTest.keyClick(b, Qt.Key.Key_Tab)
+        pump(60)
+        hint = v.status_label.text()
+        QTest.keyClick(b, Qt.Key.Key_Return)
+        pump(100)
+        data = open(page, "rb").read().decode("utf-8")
+        check("Tab 選到勾選框時狀態列有提示，按 Enter 也能切換",
+              language.t("status.taskHint") in hint and data.splitlines()[3] == "- [ ] 乙",
+              f"{hint!r} {data.splitlines()[3]!r}")
+
+        plain_text = b.document().toPlainText()
+        link_at = plain_text.index("手寫的連結") + 2
+        before = open(page, "rb").read()
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point_of(b, link_at))
+        pump(100)
+        check("手寫的 [連結](mdtask:…) 點了不寫檔，也不交給系統開",
+              open(page, "rb").read() == before and not opened, f"開啟 {opened}")
+
+        last = boxes(b)[-1]
+        b.verticalScrollBar().setValue(b.verticalScrollBar().maximum())
+        pump(80)
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point_of(b, last[0]))
+        pump(100)
+        data = open(page, "rb").read().decode("utf-8").splitlines()
+        check("分段渲染補上的勾選框（最後一個）也改到正確的那一行",
+              "- [x] 項目 299" in data and "- [ ] 項目 298" in data, repr(data[-4:]))
+
+        with open(page, "ab") as handle:
+            handle.write("- [ ] 外面加的\n".encode("utf-8"))
+        b.verticalScrollBar().setValue(0)
+        pump(50)
+        target = boxes(b)[0]
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point_of(b, target[0]))
+        pump(300)
+        data = open(page, "rb").read().decode("utf-8").splitlines()
+        check("檔案在外面被改過再點：不寫、重新載入、狀態列請你再點一次",
+              data[2] == "- [x] 甲" and data[-1] == "- [ ] 外面加的"
+              and language.t("status.taskChanged") == v.status_label.text()
+              and len(boxes(b)) == 303,
+              f"{data[2]!r} {v.status_label.text()!r} 框 {len(boxes(b))}")
+
+        v.new_tab()
+        pump(200)
+        QApplication.clipboard().setText("- [ ] 貼上一\n- [ ] 貼上二\n")
+        v.paste_markdown()
+        pump(200)
+        b = v.browser
+        target = boxes(b)[1]
+        QTest.mouseClick(b.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point_of(b, target[0]))
+        pump(100)
+        check("貼上的分頁只改記憶體：內容換成打勾、畫面換圖",
+              v._tab.text.splitlines()[1] == "- [x] 貼上二" and boxes(b)[1][1] == "mdres:checkbox-on"
+              and v._tab.path is None,
+              repr(v._tab.text))
+    finally:
+        # 貼上的分頁關視窗時會跳「要不要存檔」的對話框，offscreen 沒人按得到
+        v._ask_save_pasted = lambda _tab: True
+        v.close()
+        pump(150)
+
+
 SECTIONS = [
     ("渲染與閱讀", section_rendering),
     ("渲染快取", section_render_cache),
     ("Mermaid 圖表", section_mermaid),
+    ("任務清單", section_task_list),
+    ("圖片寬度與重繪", section_image_width),
+    ("按鈕", section_buttons),
+    ("可點的勾選框", section_clickable_tasks),
     ("介面語言", section_language),
     ("分頁操作", section_tabs),
     ("分頁狀態還原", section_session),
@@ -7238,6 +9545,9 @@ SECTIONS = [
     ("關閉穩定度", section_teardown),
     ("錄影擷取排除", section_capture_exclusion),
     ("分頁快速鍵", section_tab_shortcuts),
+    ("新分頁動畫", section_tab_animation),
+    ("分頁列捲動", section_tab_scroll),
+    ("分頁列滑動與漸層", section_tab_scroll_hints),
     ("檔案監看", section_watch),
     ("可攜版", section_portable),
     ("安裝檔", section_installer),

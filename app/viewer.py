@@ -66,6 +66,7 @@ from . import (
     qt_html,
     resources,
     styles,
+    task_toggle,
     theme as theme_utils,
     win32,
 )
@@ -365,6 +366,9 @@ class MarkdownViewer(QWidget):
         self._restore_tabs = self._settings.value(
             config.KEY_RESTORE_TABS, config.DEFAULT_RESTORE_TABS, type=bool
         )
+        self._animations = self._settings.value(
+            config.KEY_ANIMATIONS, config.DEFAULT_ANIMATIONS, type=bool
+        )
         # 搜尋列的比對選項。和語言一樣要在 _build_ui 之前讀好：搜尋列一建出來
         # 就要把兩顆按鈕的勾選狀態擺對，不然開 Ctrl+F 的第一眼會是全部沒亮，
         # 按下去才「跳」成上次的設定。
@@ -436,6 +440,7 @@ class MarkdownViewer(QWidget):
         self.title_bar.set_pinned(self._always_on_top)
         self.title_bar.set_capture_excluded(self._exclude_capture)
         self.tab_bar.exclude_from_capture = self._exclude_capture
+        self.tab_bar.animations_enabled = self._animations
         self.status_bar.setVisible(self._status_visible)
         self._sync_settings_panel()
 
@@ -505,6 +510,7 @@ class MarkdownViewer(QWidget):
             self.flush_pending_chunks()
         tab.browser.setParent(self.stack)
         tab.browser.set_theme(self._theme)
+        tab.browser.set_language(self._language)
         tab.browser.anchorClicked.connect(self._on_anchor_clicked)
         tab.browser.highlighted.connect(self._on_link_hovered)
         self.stack.addWidget(tab.browser)
@@ -637,6 +643,7 @@ class MarkdownViewer(QWidget):
             self.toggle_settings()
         tab.browser.setParent(self.stack)
         tab.browser.set_theme(self._theme)
+        tab.browser.set_language(self._language)
         tab.browser.anchorClicked.connect(self._on_anchor_clicked)
         tab.browser.highlighted.connect(self._on_link_hovered)
         tab.dirty = True
@@ -818,6 +825,7 @@ class MarkdownViewer(QWidget):
         self._add_tab(DocumentTab(), activate=True)
         self._show_welcome()
         self._sync_tab_bar()
+        self.tab_bar.slide_in_last_tab()
 
     def paste_markdown(self) -> None:
         """把剪貼簿裡的 Markdown 原始碼貼進目前分頁並渲染。
@@ -1163,6 +1171,13 @@ class MarkdownViewer(QWidget):
         self.activateWindow()
         win32.force_foreground(int(self.winId()))
 
+    def set_animations(self, enabled: bool) -> None:
+        """介面動畫開關。只影響這個視窗；其他已開的視窗下次啟動才讀到新值。"""
+        self._animations = bool(enabled)
+        self._settings.setValue(config.KEY_ANIMATIONS, self._animations)
+        self.tab_bar.animations_enabled = self._animations
+        self._sync_settings_panel()
+
     # -- 分頁狀態保存 --------------------------------------------------------
     def set_restore_tabs(self, enabled: bool) -> None:
         self._restore_tabs = bool(enabled)
@@ -1279,6 +1294,7 @@ class MarkdownViewer(QWidget):
         self.settings_panel.statusBarChanged.connect(self.set_status_bar_visible)
         self.settings_panel.confirmLinksChanged.connect(self.set_confirm_links)
         self.settings_panel.restoreTabsChanged.connect(self.set_restore_tabs)
+        self.settings_panel.animationsChanged.connect(self.set_animations)
         self.settings_panel.resetRequested.connect(self.reset_settings)
         self.settings_panel.font_minus.clicked.connect(self.zoom_out)
         self.settings_panel.font_plus.clicked.connect(self.zoom_in)
@@ -1336,6 +1352,7 @@ class MarkdownViewer(QWidget):
         # 只重繪看得到的那個分頁，其餘標記待重繪，切過去時才處理
         for tab in self._tabs:
             tab.browser.set_theme(theme)
+            tab.browser.set_language(self._language)
             tab.dirty = True
         if render and self._tabs:
             self._render()
@@ -1385,6 +1402,9 @@ class MarkdownViewer(QWidget):
         self._settings.setValue(config.KEY_CONTENT_WIDTH, self._content_width)
         self._mark_all_dirty()
         self._apply_content_width()
+        # 圖片與按鈕是載入時就依欄寬畫好的，欄寬換了要重畫，不然會凸出新的欄外
+        if self._tab.has_scalable_images or self.browser.buttons_outgrown():
+            self._render()
         self._sync_settings_panel()
 
     # -- 語言 ----------------------------------------------------------------
@@ -1581,6 +1601,7 @@ class MarkdownViewer(QWidget):
             status_bar=self._status_visible,
             confirm_links=self._confirm_links,
             restore_tabs=self._restore_tabs,
+            animations=self._animations,
         )
 
     def reset_settings(self) -> None:
@@ -1591,6 +1612,8 @@ class MarkdownViewer(QWidget):
         self._auto_reload = config.DEFAULT_AUTO_RELOAD
         self._confirm_links = config.DEFAULT_CONFIRM_LINKS
         self._restore_tabs = config.DEFAULT_RESTORE_TABS
+        self._animations = config.DEFAULT_ANIMATIONS
+        self.tab_bar.animations_enabled = self._animations
         self._find_case_sensitive = config.DEFAULT_FIND_CASE_SENSITIVE
         self._find_whole_words = config.DEFAULT_FIND_WHOLE_WORDS
         self._find_bar_corner = config.DEFAULT_FIND_BAR_CORNER
@@ -1610,6 +1633,7 @@ class MarkdownViewer(QWidget):
             (config.KEY_AUTO_RELOAD, self._auto_reload),
             (config.KEY_CONFIRM_LINKS, self._confirm_links),
             (config.KEY_RESTORE_TABS, self._restore_tabs),
+            (config.KEY_ANIMATIONS, self._animations),
             (config.KEY_STATUS_VISIBLE, self._status_visible),
             (config.KEY_FIND_CASE_SENSITIVE, self._find_case_sensitive),
             (config.KEY_FIND_WHOLE_WORDS, self._find_whole_words),
@@ -1741,9 +1765,10 @@ class MarkdownViewer(QWidget):
         html = self._tab.build_html(self._theme)
         self._tab.dirty = False
 
-        # 任務清單的核取方塊也是 <img>，但尺寸固定，不需要隨視窗重繪
+        # 任務清單的核取方塊也是 <img>，但尺寸固定，不需要隨視窗重繪；按鈕只有
+        # 被截斷或放不進新寬度時才要（browser.buttons_outgrown），不算在這裡
         self._tab.has_scalable_images = bool(
-            re.search(r'<img[^>]+src="(?!mdres:)', html)
+            re.search(r'<img[^>]+src="(?!mdres:|mdbutton:)', html)
         )
         self._tab.last_render_width = self.browser.viewport().width()
 
@@ -1764,6 +1789,9 @@ class MarkdownViewer(QWidget):
         self.browser.set_content_column_width(
             self.browser.viewport().width() - 2 * self._content_side_margin()
         )
+        # 搜尋列推進文件的高亮圖不會被 setHtml 清掉、又優先於 loadResource，
+        # 先撤掉；重建完 refresh_for_new_document 會依新主題、字級再推
+        self.find_bar.release_pushed_images()
         self.browser.setHtml(head)
         # setHtml 會重建文件，root frame 的邊距回到預設值——快取要跟著失效，
         # 否則下面這次會誤判「和上次算出來的一樣」而跳過，邊距就套不上去
@@ -1909,6 +1937,11 @@ class MarkdownViewer(QWidget):
         真的 hover 時因型別不符而完全不觸發（測試才抓到）。本機檔案顯示成
         原生路徑，看起來才像這個程式的其他地方。
         """
+        # 勾選框的連結是 mdtask:行號:摘要，給人看的是「點了會怎樣」
+        if url.scheme() == qt_html.TASK_SCHEME:
+            key = "status.taskHint" if self._tab.path else "status.taskHintPasted"
+            self.status_label.setText("　·　" + t(key))
+            return
         # toLocalFile 回傳的是正斜線；狀態列路徑與其他地方都用 Windows
         # 原生的反斜線，這裡正規化以免同一列出現兩種風格
         text = (os.path.normpath(url.toLocalFile()) if url.isLocalFile()
@@ -2183,6 +2216,11 @@ class MarkdownViewer(QWidget):
     def _on_anchor_clicked(self, url: QUrl) -> None:
         """所有外部連結一律交給系統預設瀏覽器，閱讀區內絕不載入網頁。"""
         scheme = url.scheme().lower()
+        # 勾選框（mdtask:行號:摘要）：切換並寫回。不管是不是真的勾選框都不能往下走，
+        # 否則手寫的 mdtask: 連結會被丟給系統去開
+        if scheme == qt_html.TASK_SCHEME:
+            self._toggle_task(url)
+            return
         if scheme in ("http", "https", "ftp", "ftps", "mailto"):
             self._open_external(url)
             return
@@ -2220,6 +2258,53 @@ class MarkdownViewer(QWidget):
             return
 
         self._open_external(url)
+
+    def _toggle_task(self, url: QUrl) -> None:
+        """點勾選框：切換那一行的 [ ]／[x] 並寫回檔案（貼上的分頁只改記憶體）。
+
+        只認「點中勾選框本身」：anchorClicked 只給網址，手寫的 [點我](mdtask:3)
+        和真的勾選框分不出來。點擊（含 Tab＋Enter）時 Qt 會把被點的連結選起來，
+        所以看選取：剛好一個字元、是勾選框圖片、而且它的連結就是這個網址。
+        寫成功才換圖，不重新渲染：不閃、捲動位置不動，大文件也不用重排。
+        """
+        browser = self.browser
+        selection = browser.textCursor()
+        position = selection.selectionStart()
+        probe = QTextCursor(browser.document())
+        probe.setPosition(min(position + 1, browser.document().characterCount() - 1))
+        fmt = probe.charFormat()
+        name = fmt.toImageFormat().name() if fmt.isImageFormat() else ""
+        if (
+            selection.selectionEnd() - position != 1
+            or name not in (qt_html.CHECKBOX_ON, qt_html.CHECKBOX_OFF)
+            or fmt.anchorHref() != url.toString()
+        ):
+            return
+        try:
+            body_line, digest = url.path().split(":")
+            body_line = int(body_line)
+        except ValueError:
+            return
+        checked = name == qt_html.CHECKBOX_ON
+        tab = self._tab
+        try:
+            if tab.path:
+                toggled, meta = task_toggle.write_toggle(
+                    tab.path, tab.text, tab.meta, body_line, digest, checked
+                )
+            else:
+                toggled = task_toggle.toggle_in_text(tab.text, body_line, digest, checked)
+                meta = document.meta_for_pasted(toggled.text)
+        except task_toggle.ToggleError as error:
+            if error.reload and tab.path:
+                self.reload()
+            self._set_status(error.message)
+            return
+        tab.apply_task_toggle(toggled.text, meta, url.toString(), not checked)
+        browser.set_checkbox_checked(position, not checked)
+        # 滑鼠移開勾選框時狀態列會換回檔案資訊（新的字數與修改時間）
+        key = "status.taskUpdated" if tab.path else "status.taskUpdatedPasted"
+        self._set_status(t(key, name=tab.display_name, line=toggled.line + 1))
 
     def _open_external(self, url: QUrl) -> None:
         """交給系統預設瀏覽器開啟；設定為「連結詢問」時先確認。"""
@@ -2516,12 +2601,16 @@ class MarkdownViewer(QWidget):
         self._position_settings_panel()
         if self.find_bar.isVisible():
             self._position_find_bar()
-        if self._tab.has_scalable_images:
+        if self._tab.has_scalable_images or self.browser.has_buttons:
             self._resize_timer.start(180)
 
     def _on_resize_settled(self) -> None:
         width = self.browser.viewport().width()
         if abs(width - self._tab.last_render_width) < 24:
+            return
+        # 按鈕的尺寸不隨欄寬變，只有被截斷或放不進新寬度的才要重畫——一般含按鈕
+        # 的文件拉視窗不重新渲染（重新渲染會把使用者選取的文字洗掉）
+        if not self._tab.has_scalable_images and not self.browser.buttons_outgrown():
             return
         self._render()
 

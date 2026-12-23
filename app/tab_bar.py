@@ -34,8 +34,15 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QPoint, QRect, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QFontMetrics, QMouseEvent
+import math
+
+from PyQt6.QtCore import (
+    QAbstractAnimation, QEasingCurve, QEvent, QPoint, QRect, QRectF, QSize, Qt,
+    QVariantAnimation, pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QColor, QFontMetrics, QLinearGradient, QMouseEvent, QPainter, QPixmap,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -58,6 +65,142 @@ TEAR_OFF_MARGIN = 48
 # 要讓開它們，否則會蓋掉作用中分頁頂端那條強調色，以及分頁之間的分隔線。
 _TAB_BORDER_TOP = 2
 _TAB_BORDER_RIGHT = 1
+
+# 回正段（臨界阻尼）要跑幾個 1/ω 才算停住：殘差是 過衝量 × (1+u)·e^-u，
+# u=6 時約 1.7%，12px 的過衝只剩 0.2px，最後一幀直接對齊看不出跳動
+_SETTLE = 6.0
+# 不過衝的情況（左邊沒有分頁可擠）整段都是臨界阻尼，要從整段距離收到
+# 半個像素以內，u 得放大：(1+10)·e^-10 ≈ 0.05%
+_SETTLE_NO_OVERSHOOT = 10.0
+
+
+def slide_offset(elapsed: float, distance: float, duration: float,
+                 overshoot: float) -> float:
+    """新分頁滑入時，elapsed 秒的「離終點還差多少」。正值在終點右邊，負值是衝過頭。
+
+    運動是彈簧＋阻尼（PD 控制）：從靜止起步被終點拉過去，前段是欠阻尼，
+    衝過頭的最大量剛好等於 overshoot；到達過衝頂點（速度歸零）那一刻
+    切成臨界阻尼，從那裡以越來越慢的速度退回終點，不會再二次越過。
+
+    兩段用同一個 ω（剛性），只有阻尼在過衝頂點變大。阻尼比 ζ 由「過衝量／
+    距離」反推：欠阻尼二階系統從靜止出發的過衝比例是 exp(-πζ/√(1-ζ²))。
+    ω 再由「兩段加起來剛好 duration」反推，所以不論距離多遠，總時間固定。
+    """
+    if distance <= 0 or elapsed >= duration:
+        return 0.0
+    if overshoot <= 0 or distance <= overshoot:
+        u = _SETTLE_NO_OVERSHOOT * elapsed / duration
+        return distance * (1 + u) * math.exp(-u)
+    log_ratio = math.log(overshoot / distance)
+    zeta = -log_ratio / math.sqrt(math.pi ** 2 + log_ratio ** 2)
+    root = math.sqrt(1 - zeta ** 2)
+    omega = (math.pi / root + _SETTLE) / duration
+    damped = omega * root
+    t_peak = math.pi / damped
+    if elapsed < t_peak:
+        decay = math.exp(-zeta * omega * elapsed)
+        return distance * decay * (
+            math.cos(damped * elapsed) + zeta / root * math.sin(damped * elapsed)
+        )
+    u = omega * (elapsed - t_peak)
+    return -overshoot * (1 + u) * math.exp(-u)
+
+
+class _SqueezeOverlay(QWidget):
+    """新分頁衝過頭時，左邊那些分頁被壓扁的樣子。
+
+    開始滑入時把左邊整段拍成一張圖（先鋪分頁列底色——分頁和分頁條都是
+    透明底，不鋪的話底下真的分頁會從透明處透出來），之後每幀把每個分頁的
+    那一片各自水平壓縮：衝過頭的像素平均分給每一個分頁。壓縮後空出來的
+    右端正好被新分頁的截圖蓋住，所以不必另外補色。
+
+    slices 是分頁條座標、由左到右相連的矩形；第一片的左緣就是壓扁時固定
+    不動的那條邊。分頁多到要捲動時，呼叫端只傳畫面上看得到的部分（最左邊
+    那個只露出一截的分頁，傳的是露出來的那截），畫面左緣因此不會跟著動。
+    """
+
+    def __init__(self, strip: QWidget, slices: list[QRect], colour: str) -> None:
+        super().__init__(strip)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._slices = slices
+        self._squeeze = 0.0
+        left = slices[0].x()
+        area = QRect(left, 0, slices[-1].right() + 1 - left, strip.height())
+        self._left = left
+        grabbed = strip.grab(area)
+        self._dpr = grabbed.devicePixelRatio()
+        self._pixmap = QPixmap(grabbed.size())
+        self._pixmap.setDevicePixelRatio(self._dpr)
+        self._pixmap.fill(QColor(colour))
+        painter = QPainter(self._pixmap)
+        painter.drawPixmap(0, 0, grabbed)
+        painter.end()
+        self.setGeometry(area)
+        self.hide()
+
+    def set_squeeze(self, pixels: float) -> None:
+        """壓掉的總像素；0 就收起來，讓真的分頁露出來。"""
+        self._squeeze = max(0.0, pixels)
+        self.setVisible(self._squeeze > 0)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        share = self._squeeze / len(self._slices)
+        # 畫在覆蓋層自己的座標裡：覆蓋層的左緣就是第一片的左緣，截圖也是從那裡拍起
+        x = 0.0
+        for rect in self._slices:
+            width = max(1.0, rect.width() - share)
+            source = QRectF(
+                (rect.x() - self._left) * self._dpr, rect.y() * self._dpr,
+                rect.width() * self._dpr, rect.height() * self._dpr,
+            )
+            painter.drawPixmap(
+                QRectF(x, rect.y(), width, rect.height()), self._pixmap, source
+            )
+            x += width
+        painter.end()
+
+
+class _EdgeFade(QWidget):
+    """分頁滿出來時，告訴使用者「這一側還有分頁」的漸層。
+
+    分頁列沒有捲軸，不提示的話看不出左右哪邊還藏著分頁。漸層從分頁列底色
+    淡到透明，蓋在可視區的一端（掛在可視區上，不跟著分頁條捲走）。濃度由
+    呼叫端依「離盡頭還有幾 px」給：快捲到底時自己淡掉，不另外做淡入淡出。
+    滑鼠穿透：漸層底下的分頁照樣點得到、拖得動、按得到 ×。
+    """
+
+    def __init__(self, viewport: QWidget, side: str, colour: str) -> None:
+        super().__init__(viewport)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._side = side
+        self._colour = QColor(colour)
+        self._strength = 0.0
+        self.hide()
+
+    def set_colour(self, colour: str) -> None:
+        self._colour = QColor(colour)
+        self.update()
+
+    def set_strength(self, strength: float) -> None:
+        """0 = 收起來，1 = 端點是實色。"""
+        self._strength = max(0.0, min(1.0, strength))
+        self.setVisible(self._strength > 0)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        solid = QColor(self._colour)
+        solid.setAlphaF(self._strength)
+        clear = QColor(self._colour)
+        clear.setAlpha(0)
+        gradient = QLinearGradient(0, 0, self.width(), 0)
+        gradient.setColorAt(0.0, solid if self._side == "left" else clear)
+        gradient.setColorAt(1.0, clear if self._side == "left" else solid)
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), gradient)
+        painter.end()
 
 
 class DragGhost(QWidget):
@@ -470,6 +613,15 @@ class TabBar(QFrame):
         # 自己那條插入指示線，別的視窗上的要靠視窗層去清——少了這個通知，
         # 「拖去 B 畫了線、拖回自己列上放開」會讓 B 的指示線永久殘留。
         self.drag_ended = None
+        # 設定面板的「動畫」開關，由視窗層同步
+        self.animations_enabled = True
+        # 新分頁滑入動畫進行中：(動畫, 截圖, 壓扁覆蓋層或 None, 被藏起來的那顆
+        # 分頁)，平常是 None
+        self._slide: (
+            tuple[QVariantAnimation, QLabel, _SqueezeOverlay | None, TabButton] | None
+        ) = None
+        # 最近一次 set_tabs 的作用中索引；showEvent 要用它補捲（見 showEvent）
+        self._active_index = -1
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -479,8 +631,14 @@ class TabBar(QFrame):
         self._scroll.setObjectName("tabScroll")
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # 兩個方向的捲軸都不顯示。以前分頁滿出來時會冒出一條 6px 的橫向捲軸，
+        # 它佔掉可視區底部，可視區剩 28px、分頁條卻還是 34px，多出 6px 的直向
+        # 捲動範圍——直向捲軸雖然藏著，滾輪照樣捲它，整排分頁會上下動；
+        # ensureWidgetVisible 也會順手往下捲 2px，作用中分頁頂端那條強調色線
+        # 就被切掉了。現在可視區永遠是整個分頁高度，左右捲交給滾輪（見
+        # _wheel_scroll）與「切到作用中分頁時自動捲過去」。
         self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         outer.addWidget(self._scroll, 1)
 
         self._strip = QWidget(self._scroll)
@@ -490,6 +648,26 @@ class TabBar(QFrame):
         self._row.setSpacing(0)
         self._row.addStretch(1)
         self._scroll.setWidget(self._strip)
+        self._viewport = self._scroll.viewport()
+
+        # 平滑捲動（見 _scroll_to）：動畫只推捲軸的值；_scroll_target 是正在
+        # 滑向的終點，連續滾輪就從它再往後加，平常是 None
+        self._scroll_target: int | None = None
+        self._scroll_anim = QVariantAnimation(self)
+        self._scroll_anim.setDuration(config.TAB_SCROLL_MS)
+        self._scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._scroll_anim.valueChanged.connect(self._scroll_step)
+        self._scroll_anim.finished.connect(self._scroll_done)
+
+        # 兩端的「還有分頁」漸層。比分頁條晚建，所以疊在它上面
+        surface = styles.palette(self._theme)["surface"]
+        self._fade_left = _EdgeFade(self._viewport, "left", surface)
+        self._fade_right = _EdgeFade(self._viewport, "right", surface)
+        hbar = self._scroll.horizontalScrollBar()
+        hbar.valueChanged.connect(self._update_fades)
+        # 可視區變寬變窄時捲動範圍一定跟著變，rangeChanged 就會重新擺漸層
+        hbar.rangeChanged.connect(self._update_fades)
+        self._viewport.installEventFilter(self)
         # 標示插入位置（列內重排與跨視窗合併共用）。放在分頁條上當覆蓋層
         # （不進版面），否則插入標記會把分頁擠開、每次移動都重新排版。
         self._insert_marker = InsertMarker(self._strip)
@@ -525,6 +703,11 @@ class TabBar(QFrame):
                 button.set_active(index == active)
         else:
             self._cancel_drag()
+            # 整列重建後要瞬間捲到位（新分頁滑入要先捲到最右），正在滑的先停
+            self._stop_scroll()
+            # 滑入途中整列重建（例如動畫還沒跑完就 Ctrl+W）：先收尾，
+            # 不然截圖會留在分頁條上，而它指著的按鈕馬上就要被刪掉
+            self._finish_slide_in()
             for button in self._buttons:
                 button.setParent(None)
                 button.deleteLater()
@@ -534,12 +717,299 @@ class TabBar(QFrame):
                 self._connect_button(button)
                 self._row.insertWidget(index, button)
                 self._buttons.append(button)
+            self._settle_strip()
 
         # 永遠顯示（比照瀏覽器）。原本單分頁時隱藏，但那樣「單開一個 .md」
         # 就沒有分頁可以抓，永遠拖不去別的視窗合併。
         self.setVisible(len(entries) > 0)
+        self._active_index = active
         if 0 <= active < len(self._buttons):
-            self._scroll.ensureWidgetVisible(self._buttons[active], 40, 0)
+            if same_structure:
+                # 只是切了分頁（點分頁、Ctrl+Tab）：用滑的，看得出往哪邊走
+                self._reveal(self._buttons[active])
+            else:
+                self._scroll.ensureWidgetVisible(self._buttons[active], 40, 0)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        """分頁列第一次真的顯示出來時，補捲到作用中的分頁。
+
+        還原上次分頁、拆出新視窗這些路徑，set_tabs 是在視窗 show 之前跑的：
+        那時對隱藏的分頁條 resize 只會記一筆「待送的 Resize」，捲動區收不到、
+        捲軸範圍停在 0，set_tabs 結尾那次 ensureWidgetVisible 等於沒捲。
+        到這裡子元件的待送 Resize 都已經送出，捲軸範圍與視窗寬度才是真的。
+
+        Qt 虛擬函式：裡面拋例外會直接中止行程，所以只做有索引守衛的那一步。
+        """
+        super().showEvent(event)
+        self._stop_scroll()
+        index = self._active_index
+        if 0 <= index < len(self._buttons):
+            self._scroll.ensureWidgetVisible(self._buttons[index], 40, 0)
+
+    # -- 滾輪：左右捲分頁 -------------------------------------------------------
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        """分頁列可視區上的滾輪改成左右捲（見 _wheel_scroll）。
+
+        一律吃掉：放行的話捲動區會照它預設的方式再捲一次（左右撥的滾輪就會
+        捲兩次，而且步距是它自己的那一套）。
+        Qt 虛擬函式：裡面拋例外會直接中止行程，所以只做型別判斷與轉交。
+        """
+        if obj is self._viewport and event.type() == QEvent.Type.Wheel:
+            self._wheel_scroll(event)
+            return True
+        return super().eventFilter(obj, event)
+
+    def _wheel_scroll(self, event) -> None:
+        """滾輪往下（往後滾）＝往右捲、看後面的分頁；往上＝往左。
+
+        一般滾輪一格（angleDelta 120）捲一個分頁的最小寬度，用滑的（見
+        _scroll_to）；連續滾好幾格時從「正在滑向的終點」再往後加，不是從
+        半路的位置算，所以滾幾格就走幾格。觸控板這類帶 pixelDelta 的本來就是
+        連續的，照實際移動量直接捲。上下與左右取量大的那一軸：滾輪往下推、
+        觸控板橫著滑、滾輪往左撥，都是要分頁左右走。分頁放得下時捲動範圍是 0，
+        終點被夾回 0，自然不動。
+        """
+        bar = self._scroll.horizontalScrollBar()
+        pixels = event.pixelDelta()
+        if not pixels.isNull():
+            step = float(pixels.y() if abs(pixels.y()) >= abs(pixels.x()) else pixels.x())
+            self._scroll_to(bar.value() - round(step), animate=False)
+        else:
+            angle = event.angleDelta()
+            notch = angle.y() if abs(angle.y()) >= abs(angle.x()) else angle.x()
+            step = notch / 120 * config.TAB_MIN_WIDTH
+            base = bar.value() if self._scroll_target is None else self._scroll_target
+            self._scroll_to(base - round(step))
+        event.accept()
+
+    # -- 平滑捲動與兩端漸層 -----------------------------------------------------
+    def _scroll_to(self, target: int, animate: bool = True) -> None:
+        """把分頁列捲到 target（會夾在捲動範圍內）。
+
+        動畫開著就花 TAB_SCROLL_MS 先快後慢地滑過去：瞬間跳的話整排分頁直接
+        換位置，眼睛跟不上，分不出是往左還是往右。滑到一半又被叫（連續滾輪），
+        就從目前的位置重新起步滑向新終點，不會倒退也不會停頓。終點先夾在範圍內，
+        所以捲到底之後多滾的格數不會累積，往回滾馬上有反應。
+        """
+        bar = self._scroll.horizontalScrollBar()
+        target = max(bar.minimum(), min(bar.maximum(), int(target)))
+        if (not animate or not self.animations_enabled or config.TAB_SCROLL_MS <= 0
+                or not self.isVisible()):
+            self._stop_scroll()
+            bar.setValue(target)
+            return
+        current = bar.value() if self._scroll_target is None else self._scroll_target
+        if target == current:
+            return
+        self._scroll_target = target
+        self._scroll_anim.stop()
+        self._scroll_anim.setStartValue(float(bar.value()))
+        self._scroll_anim.setEndValue(float(target))
+        self._scroll_anim.start()
+
+    def _scroll_step(self, value) -> None:
+        """動畫的 slot：拋例外會中止行程，只做一件不會失敗的事。
+
+        停著的時候發來的值不理：動畫停在半路時改起點／終點，Qt 會拿舊的時間點
+        對新區間內插、當場再發 valueChanged，照單全收的話捲軸會先被拉到一個
+        錯的位置（連續滾輪時看起來像往後跳一下）。
+        """
+        if self._scroll_anim.state() == QAbstractAnimation.State.Stopped:
+            return
+        self._scroll.horizontalScrollBar().setValue(round(value))
+
+    def _scroll_done(self) -> None:
+        self._scroll_target = None
+
+    def _stop_scroll(self) -> None:
+        """停掉正在滑的捲動（停在半路），接下來要直接設捲動位置的地方先呼叫。"""
+        self._scroll_anim.stop()
+        self._scroll_target = None
+
+    def _reveal(self, button: TabButton) -> None:
+        """分頁不在畫面上時滑過去讓它露出來。
+
+        判斷和 ensureWidgetVisible(button, 40, 0) 一樣（整顆看得到就不動，
+        否則捲到兩側各留 40px），差別是用滑的，而且「看不看得到」拿的是
+        正在滑向的終點：連按 Ctrl+Tab 時，每次都從上一次要去的位置接著判斷。
+        """
+        width = self._viewport.width()
+        bar = self._scroll.horizontalScrollBar()
+        base = bar.value() if self._scroll_target is None else self._scroll_target
+        left = button.x()
+        right = left + button.width() - 1
+        if base <= left and right <= base + width - 1:
+            return
+        left -= 40
+        right += 40
+        if right - left + 1 > width:
+            target = (left + right) // 2 - width // 2
+        elif right > base + width - 1:
+            target = right - width + 1
+        else:
+            target = left
+        self._scroll_to(target)
+
+    def _update_fades(self, *_args) -> None:
+        """兩端漸層跟著捲動位置走：濃度＝離那一側盡頭還有幾 px／漸層寬度。
+
+        接在捲軸的 valueChanged／rangeChanged 上，是 slot，拋例外會中止行程，
+        所以只做算術與設定。
+        """
+        fade = config.TAB_EDGE_FADE
+        if fade <= 0:
+            self._fade_left.set_strength(0)
+            self._fade_right.set_strength(0)
+            return
+        bar = self._scroll.horizontalScrollBar()
+        height = self._viewport.height()
+        self._fade_left.setGeometry(0, 0, fade, height)
+        self._fade_right.setGeometry(self._viewport.width() - fade, 0, fade, height)
+        self._fade_left.set_strength((bar.value() - bar.minimum()) / fade)
+        self._fade_right.set_strength((bar.maximum() - bar.value()) / fade)
+
+    def _settle_strip(self) -> None:
+        """整列重建後，當場把版面與分頁條寬度算到位。
+
+        不做的話，下面的 ensureWidgetVisible 看到的是舊幾何：剛 insertWidget
+        的按鈕要等下一個事件回合才會 show，版面把它們當空項目跳過；分頁條
+        也要等捲動區處理 LayoutRequest 才會變寬。分頁多到要捲動時，捲軸
+        範圍還是 0，於是不會捲到新分頁，它有一截被切在「＋」底下。
+        按鈕都是剛建的，現在 show 和下一回合 show 是同一件事。
+        """
+        for button in self._buttons:
+            button.show()
+        self._row.activate()
+        needed = self._row.minimumSize().width()
+        width = max(self._scroll.viewport().width(), needed)
+        if width != self._strip.width():
+            # 捲動區靠分頁條的 Resize 事件更新捲軸範圍。分頁列看得到時 resize
+            # 當場就送出那個事件；還沒顯示時事件要等 show 才送，由 showEvent 補捲
+            self._strip.resize(width, self._strip.height())
+
+    # -- 新分頁滑入動畫 -------------------------------------------------------
+    def slide_in_last_tab(self) -> None:
+        """讓最後一個分頁從「＋」底下往左滑到自己的槽位，衝過頭一點再回正。
+
+        只給「＋」鈕與 Ctrl+T 用（viewer.new_tab），開檔產生的分頁不走這裡。
+        呼叫前 set_tabs 已經把新分頁排進版面，所以終點就是它現在的槽位。
+
+        做法是拿分頁的截圖去滑，真的那顆先藏起來（保留版面位置）：直接挪真
+        按鈕的話，任何一次重新排版都會把它拉回槽位，動畫會被打斷。起點是
+        分頁捲動區的右緣——「＋」就緊貼在那條邊外面，捲動區會把超出的部分
+        裁掉，看起來就是從「＋」底下鑽出來。位置由 slide_offset 逐幀算；
+        衝過頭的那段，左邊的分頁由 _SqueezeOverlay 畫成被壓扁的樣子。
+
+        分頁多到要捲動時：set_tabs 已經把整列捲到最右（整列瞬間往左跳，空出
+        「＋」左邊那一格），這裡照常從「＋」底下滑出，距離就是新分頁自己的
+        寬度；只擠畫面上看得到的分頁（使用者指定），畫面左緣不動。
+        """
+        self._finish_slide_in()
+        if (not self.animations_enabled or config.TAB_SLIDE_IN_MS <= 0
+                or not self._buttons or not self.isVisible()):
+            return
+        button = self._buttons[-1]
+        # 剛 insertWidget 的按鈕要等下一個事件回合才會被 show，在那之前版面
+        # 把它們當空項目跳過——而分頁數一變，set_tabs 是整列重建，所以**舊的
+        # 分頁也全是新按鈕**。不先 show 掉它們，新分頁會被排到 x=0，終點就錯了。
+        for other in self._buttons[:-1]:
+            other.show()
+        # 新分頁本身先藏、而且要「藏了也保留位置」，它才分得到槽位
+        policy = button.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        button.setSizePolicy(policy)
+        button.hide()
+        self._row.invalidate()
+        self._row.activate()
+        end = button.pos()
+        viewport = self._scroll.viewport()
+        start_x = self._strip.mapFrom(viewport, QPoint(viewport.width(), 0)).x()
+        if start_x <= end.x():
+            self._restore_slid_button(button)
+            return
+
+        # 要擠的是畫面上看得到的左邊分頁：捲到畫面外的不算，最左邊只露出
+        # 一截的那個只算露出來的那截。左邊一個都看不到就沒有東西可擠，
+        # 也就不過衝（衝過頭只會被捲動區左緣裁掉）。
+        #
+        # 露出的那截窄到不超過過衝量時乾脆不算：它分到的份額（過衝量／片數）
+        # 可能比它自己還寬，壓不下去的差額就會在新分頁左邊留一條縫，底下沒被
+        # 壓扁的真分頁從縫裡透出來。那一小截照舊由真按鈕畫，它在壓扁層固定
+        # 不動的左緣外面，畫面左緣一樣不會動。剩下的每一片至少比過衝量寬，
+        # 份額又不超過過衝量，所以每片都壓得下去，總量剛好等於過衝量。
+        visible_left = self._strip.mapFrom(viewport, QPoint(0, 0)).x()
+        slices = []
+        for other in self._buttons[:-1]:
+            rect = other.geometry()
+            if rect.right() < visible_left:
+                continue
+            if rect.left() < visible_left:
+                rect.setLeft(visible_left)
+                if rect.width() <= config.TAB_SLIDE_OVERSHOOT:
+                    continue
+            slices.append(rect)
+        squeeze = None
+        overshoot = 0.0
+        if slices:
+            squeeze = _SqueezeOverlay(
+                self._strip, slices, styles.palette(self._theme)["surface"],
+            )
+            overshoot = float(config.TAB_SLIDE_OVERSHOOT)
+
+        button.ensurePolished()
+        snapshot = QLabel(self._strip)
+        snapshot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        snapshot.setPixmap(button.grab())
+        snapshot.resize(button.size())
+        snapshot.move(start_x, end.y())
+        # 疊放：壓扁層蓋住真的分頁，新分頁的截圖再蓋在壓扁層上
+        snapshot.raise_()
+        snapshot.show()
+
+        distance = float(start_x - end.x())
+        duration = config.TAB_SLIDE_IN_MS / 1000.0
+
+        def step(progress) -> None:
+            # 先取整一次，兩邊用同一個值：截圖只能放在整數像素上，壓扁層的右緣
+            # 若用小數，在 125%／150% 縮放下兩者會差半個像素，中間露出一條
+            # 真分頁的細線
+            offset = round(
+                slide_offset(progress * duration, distance, duration, overshoot)
+            )
+            snapshot.move(end.x() + offset, end.y())
+            if squeeze is not None:
+                squeeze.set_squeeze(-offset)
+
+        # 值域 0→1、線性：真正的運動曲線在 step 裡算，動畫物件只負責按幀推時間
+        animation = QVariantAnimation(self)
+        animation.setDuration(config.TAB_SLIDE_IN_MS)
+        animation.setStartValue(0.0)
+        animation.setEndValue(1.0)
+        animation.valueChanged.connect(step)
+        animation.finished.connect(self._finish_slide_in)
+        self._slide = (animation, snapshot, squeeze, button)
+        animation.start()
+
+    def _finish_slide_in(self) -> None:
+        """收掉截圖與壓扁層、換回真的分頁。動畫跑完或被打斷都走這裡，重複呼叫無害。"""
+        if self._slide is None:
+            return
+        animation, snapshot, squeeze, button = self._slide
+        self._slide = None
+        animation.stop()
+        animation.deleteLater()
+        for overlay in (snapshot, squeeze):
+            if overlay is not None:
+                overlay.hide()
+                overlay.deleteLater()
+        self._restore_slid_button(button)
+
+    @staticmethod
+    def _restore_slid_button(button: TabButton) -> None:
+        policy = button.sizePolicy()
+        policy.setRetainSizeWhenHidden(False)
+        button.setSizePolicy(policy)
+        button.show()
 
     def _connect_button(self, button: TabButton) -> None:
         # 不用 lambda 捕捉索引：拖曳重排後索引會變，改成每次以「目前位置」回報
@@ -560,6 +1030,9 @@ class TabBar(QFrame):
         self._theme = theme
         self.new_button.apply_theme(theme)
         self._insert_marker.apply_theme(theme)
+        surface = styles.palette(theme)["surface"]
+        self._fade_left.set_colour(surface)
+        self._fade_right.set_colour(surface)
         for button in self._buttons:
             button.apply_theme(theme)
         # 拖曳進行中主題可能被系統切換（自動深色模式），幽靈也要跟上

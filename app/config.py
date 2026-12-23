@@ -143,6 +143,7 @@ KEY_CONTENT_WIDTH = "view/contentWidth"
 KEY_ALWAYS_ON_TOP = "window/alwaysOnTop"
 KEY_EXCLUDE_FROM_CAPTURE = "window/excludeFromCapture"   # 錄影／截圖擷取不到視窗
 KEY_STATUS_VISIBLE = "view/statusBarVisible"
+KEY_ANIMATIONS = "view/animations"     # 介面動畫（新分頁滑入、分頁列平滑捲動）
 KEY_AUTO_RELOAD = "behavior/autoReload"
 KEY_CONFIRM_LINKS = "behavior/confirmExternalLinks"
 KEY_LANGUAGE_MODE = "view/languageMode"
@@ -152,6 +153,7 @@ KEY_FIND_WHOLE_WORDS = "find/wholeWords"
 DEFAULT_THEME = "light"          # 系統偵測失敗時的保底值
 DEFAULT_AUTO_RELOAD = True
 DEFAULT_CONFIRM_LINKS = False
+DEFAULT_ANIMATIONS = True
 
 # --- 文件內搜尋的比對選項 ---------------------------------------------------
 # 兩個都預設關閉：不區分大小寫、不限全字，是「隨手找一下」最不會落空的組合。
@@ -198,6 +200,19 @@ MERMAID_IMAGE_CACHE = 128
 # 一次量測與版面的關鍵。搜尋列也靠它拿圖表裡的文字來比對。
 MERMAID_SCENE_CACHE = 256
 
+# --- Markdown 按鈕 ----------------------------------------------------------
+# [文字](連結){.button} 畫成圓角按鈕圖片（qt_html 轉換、browser.loadResource 畫）。
+BUTTON_HEIGHT_RATIO = 1.35       # 按鈕高度＝標籤字型行高 × 這個倍數
+BUTTON_PADDING_EM = 0.8          # 標籤左右內距（以標籤字級為單位）
+BUTTON_RADIUS_RATIO = 0.28       # 圓角半徑＝按鈕高度 × 這個倍數
+BUTTON_FOCUS_MARGIN = 3          # 四周預留給鍵盤焦點框的透明邊：1px 間隙＋2px 框
+# 寬度上限再少這麼多：viewer 的視窗寬度變動不到 24px 不重新渲染（_on_resize_settled），
+# 留這段餘裕，縮窄一點點時按鈕還是放得下，不會冒出橫向捲軸
+BUTTON_RESIZE_SLACK = 24
+BUTTON_INDENT_PX = 40            # 每一層清單／引言／定義縮排要從寬度上限扣掉的量
+BUTTON_CELL_PADDING_PX = 24      # 在表格裡時，每個儲存格的內距與框線
+BUTTON_TITLE_CHARS = 20          # 標籤超過這麼多字、作者又沒寫 title 時，自動補全文當 tooltip
+
 # --- 分頁 -------------------------------------------------------------------
 TAB_HEIGHT = 34
 TAB_INSERT_MARKER_WIDTH = 3   # 插入位置指示線的線寬
@@ -205,6 +220,10 @@ TAB_INSERT_CAP_SIZE = 13      # 線上下兩端的三角帽邊長；也決定指
 TAB_MAX_WIDTH = 190
 TAB_MIN_WIDTH = 92
 TAB_LABEL_WIDTH = 130            # 檔名可用寬度，超過就中間省略
+TAB_SLIDE_IN_MS = 300            # 新分頁滑入＋過衝＋回正的總時間；0 = 不做動畫
+TAB_SLIDE_OVERSHOOT = 12         # 新分頁衝過槽位的最大像素；衝過頭時左邊的分頁共被壓扁這麼多
+TAB_SCROLL_MS = 150              # 滾輪一格／切到畫面外的分頁時，分頁列滑過去的時間；0 = 瞬間跳
+TAB_EDGE_FADE = 24               # 分頁滿出來時兩端「這邊還有分頁」漸層的寬度；0 = 不畫
 # 關閉鈕是「疊在檔名上」的覆蓋層，不進版面——滑鼠移進移出不會改變分頁寬度。
 # 底下鋪一條與分頁同色的襯底（右段實色、左段漸層淡出），字才不會和叉叉糊在一起。
 TAB_CLOSE_SIZE = 18              # 關閉鈕邊長

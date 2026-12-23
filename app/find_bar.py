@@ -324,6 +324,9 @@ class FindBar(QWidget):
                 )
             except TypeError:
                 pass
+            # 每個分頁有自己的文件；推進舊分頁的高亮圖要撤掉，不然切回那個
+            # 分頁時圖上還留著高亮，而且之後換主題、字級也不會重畫
+            self._restore_diagrams()
         self._browser = browser
         browser.verticalScrollBar().valueChanged.connect(self._on_scrolled)
         # 換了文件，快取裡那些 QTextCursor 全都綁在舊文件上，不能再用；
@@ -809,6 +812,14 @@ class FindBar(QWidget):
                 self._push_diagram(position, key, None)
         self._pushed.clear()
 
+    def release_pushed_images(self) -> None:
+        """撤掉推進目前文件的所有高亮圖。文件重建（setHtml）或換文件之前呼叫。
+
+        addResource 推進去的圖不會被 setHtml 清掉，而且優先於 loadResource：
+        不撤的話，換主題、換字級之後圖表會一直顯示推進去的舊圖。
+        """
+        self._restore_diagrams()
+
     def _push_diagram(
         self, position: int, key: str, want: "mermaid.Highlight | None"
     ) -> None:
@@ -816,6 +827,15 @@ class FindBar(QWidget):
         if self._pushed.get(key, None) == want:
             return
         document = self._browser.document()
+        url = QUrl(f"{mermaid.SCHEME}:{key}")
+        if want is None:
+            # 換回乾淨的圖：撤掉推進去的那張，交還給 loadResource，不要再推一張
+            # 乾淨的上去——推上去的會一直釘在文件裡，之後換主題、字級都不會跟著變
+            # （搜尋過再關掉，把字級調大，圖還停在原本的大小）。
+            document.addResource(QTextDocument.ResourceType.ImageResource, url, None)
+            document.markContentsDirty(position, 1)
+            self._pushed.pop(key, None)
+            return
         image = mermaid.render(
             key, self._theme, self._browser.column_width(),
             document.defaultFont(), self._browser.devicePixelRatioF() or 1.0,
@@ -823,11 +843,7 @@ class FindBar(QWidget):
         )
         if image is None:
             return
-        document.addResource(
-            QTextDocument.ResourceType.ImageResource,
-            QUrl(f"{mermaid.SCHEME}:{key}"),
-            image,
-        )
+        document.addResource(QTextDocument.ResourceType.ImageResource, url, image)
         document.markContentsDirty(position, 1)
         self._pushed[key] = want
 

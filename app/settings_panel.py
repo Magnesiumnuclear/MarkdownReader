@@ -66,6 +66,7 @@ class SettingsPanel(QWidget):
     statusBarChanged = pyqtSignal(bool)
     confirmLinksChanged = pyqtSignal(bool)
     restoreTabsChanged = pyqtSignal(bool)
+    animationsChanged = pyqtSignal(bool)
     resetRequested = pyqtSignal()
     closed = pyqtSignal()
 
@@ -118,6 +119,7 @@ class SettingsPanel(QWidget):
         self._build_font_row()
         self._build_line_height_row()
         self._build_width_row()
+        self._build_animations_row()
 
         self._add_section("settings.section.behavior")
         self._build_behavior_rows()
@@ -339,6 +341,17 @@ class SettingsPanel(QWidget):
             "settings.width.hint",
         )
 
+    def _build_animations_row(self) -> None:
+        # 單一開關，寫法和行為區那幾列相同（<前綴>.chip / <前綴>.hint）
+        self.animations_chip = _Chip(t("settings.animations.chip"), parent=self)
+        self.animations_chip.toggled.connect(self.animationsChanged)
+        self._register_text(self.animations_chip, "settings.animations.chip")
+        self._add_row(
+            "settings.animations",
+            self._chip_row(self, [self.animations_chip]),
+            "settings.animations.hint",
+        )
+
     @staticmethod
     def _width_chip_text(width: int, label_key: str) -> tuple[str, str]:
         """寬度 chip 的文字與提示。抽出來讓 _retranslate_chips 能重跑同一份邏輯。"""
@@ -450,6 +463,7 @@ class SettingsPanel(QWidget):
         status_bar: bool,
         confirm_links: bool,
         restore_tabs: bool,
+        animations: bool,
     ) -> None:
         """依目前設定更新所有控制項外觀（不會反向送出訊號）。"""
         self._check(self._language_chips.get(language_mode))
@@ -466,6 +480,7 @@ class SettingsPanel(QWidget):
             (self.status_bar_chip, status_bar),
             (self.confirm_links_chip, confirm_links),
             (self.restore_tabs_chip, restore_tabs),
+            (self.animations_chip, animations),
         ):
             chip.blockSignals(True)
             chip.setChecked(value)

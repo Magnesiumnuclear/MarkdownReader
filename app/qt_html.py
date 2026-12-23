@@ -13,7 +13,10 @@ Qt 認得的等效結構（而不是用正規表達式改字串，以免誤傷�
   <hr>          -> <table class="rule"> <tr><td class="rulecell"></td></tr></table>
   h1 / h2 後方   -> 追加一列 table.hrule 當作 GitHub 風格的標題底線
   <table>       -> 加上 class="data" 以便和上述包裝用表格區分樣式
-  - [ ] / - [x] -> <img src="mdres:checkbox-off|on">（由 viewer 以 QPainter 繪製）
+  - [ ] / - [x] -> <img src="mdres:checkbox-off|on">（由 viewer 以 QPainter 繪製；
+                   緊密清單與項目之間有空行的鬆散清單都認，註腳定義不算）
+  [文字](連結){.button} -> <a href="連結"><img src="mdbutton:..." alt="文字"></a>
+                   （由 browser 以 QPainter 畫成圓角按鈕；只放按鈕的段落加 class="btnblock"）
   標題 id       -> 於標題開頭插入 <a name="id"> 讓 #錨點 連結可以跳轉
   ```mermaid    -> <img src="mermaid:鍵">（前處理階段攔截，由 app/mermaid 解析並繪製；
                    不支援的類型或解析失敗則保留原始碼區塊並在前面加一行標示）
@@ -24,8 +27,11 @@ from __future__ import annotations
 import html
 import re
 import xml.etree.ElementTree as ET
+import zlib
 
+from markdown import util
 from markdown.extensions import Extension
+from markdown.extensions.fenced_code import FencedBlockPreprocessor
 from markdown.inlinepatterns import SimpleTagInlineProcessor
 from markdown.postprocessors import Postprocessor
 from markdown.preprocessors import Preprocessor
@@ -33,12 +39,42 @@ from markdown.treeprocessors import Treeprocessor
 from markdown.util import AtomicString, code_escape
 from markdown.inlinepatterns import BACKTICK_RE, BacktickInlineProcessor
 
-from . import mermaid
+from . import config, mermaid
 from .language import t
 
 # 任務清單語法：位於清單項目開頭的 [ ] 或 [x]。後面的全形空白等是內容的縮排，要留著
 # （直接接在方括號後面的才算分隔，會吃掉）。
 _TASK_RE = re.compile(r"^\[([ xX])\](?:[ \t\n]+|\s+)")
+
+# ── 能點的勾選框：原始碼的哪一行 ─────────────────────────────────────────────
+# Python-Markdown 不給行號，靠「第幾個勾選框」對應不安全：註腳的內容會被搬到
+# 文件最後，順序對不上、數量卻對得上，點了會改到別行。所以轉換前先在每個任務行
+# 插一個記號 STX mdtask:行號:摘要 ETX，轉換時換成 <a href="mdtask:行號:摘要">。
+# 用 STX／ETX 包：NormalizeWhitespace（優先序 30）會先刪掉原文裡所有的 STX／ETX，
+# 文件內容偽造不了記號，也撞不到文件自己的字元；而且不是 STX 數字 ETX（那是
+# Python-Markdown 反斜線跳脫的佔位符）。
+TASK_SCHEME = "mdtask"
+# 任務行：(前綴＋「[」)(標記字元)(「]」＋空白)(剩下的文字)。寫回時（task_toggle）
+# 用同一個正則找行，兩邊對「哪些行是任務」的判斷才會一致。空白用 \s 和 _TASK_RE
+# 一樣——框後面接全形空白也算。
+TASK_LINE_RE = re.compile(
+    r"^(?P<lead>(?:[ \t]*>)*[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)(?P<mark>[ xX])"
+    r"(?P<close>\]\s+)(?P<rest>.*)$"
+)
+_TASK_MARK_RE = re.compile("^\x02mdtask:(\\d+):([0-9a-f]{8})\x03")
+_TASK_MARK_ANY_RE = re.compile("\x02mdtask:\\d+:[0-9a-f]{8}\x03")
+
+
+def task_digest(rest: str) -> str:
+    """任務行「標記之後那段文字」的摘要，跟著行號一起放進連結。
+
+    寫回前比對這一行的摘要：清單裡大多數項目勾選狀態相同，只比狀態的話，行號
+    算錯一行照樣會寫進去；比摘要，任何對應錯誤都只會變成「拒絕寫入」。空白全部
+    拿掉再算（前處理階段的行已經 expandtabs 過，原文還是 tab），STX／ETX 也拿掉
+    （NormalizeWhitespace 刪過了，原文可能還有）。
+    """
+    text = "".join(rest.split()).replace("\x02", "").replace("\x03", "")
+    return f"{zlib.crc32(text.encode('utf-8')) & 0xFFFFFFFF:08x}"
 
 # codehilite 產生的外層 div 會把底色寫死在 inline style 上，深色主題下會突兀，
 # 這兩個樣式只出現在最外層的開頭標籤，內容本身已 HTML 轉義，不會被誤傷。
@@ -49,6 +85,20 @@ _PRE_OPEN_RE = re.compile(r"<pre[^>]*>")
 CHECKBOX_SCHEME = "mdres"
 CHECKBOX_ON = f"{CHECKBOX_SCHEME}:checkbox-on"
 CHECKBOX_OFF = f"{CHECKBOX_SCHEME}:checkbox-off"
+
+# 按鈕 [文字](連結){.button}：<img src="mdbutton:變體/序號/縮排層數/表格欄數">，
+# 由 browser.loadResource 畫。標籤放在 alt，不放進網址——網址只帶畫圖要的參數，
+# 省掉百分比編碼的二次解碼與 `.`／`..` 被正規化掉這類坑。
+BUTTON_SCHEME = "mdbutton"
+BUTTON_VARIANTS = ("primary", "secondary")
+# 會讓按鈕可用寬度變窄的容器：清單、引言、定義（縮排），表格儲存格另計欄數
+_BUTTON_INDENT_TAGS = {"li", "blockquote", "dd"}
+
+# Treeprocessor 階段還沒展開的佔位符：行內 HTML 與實體（&amp;、<kbd>）收在
+# htmlStash，文字裡只剩 STX wzxhzdk:N ETX。（反斜線跳脫 \* 的 STX 字碼 ETX 不用管：
+# 後面的 unescape 處理器連屬性值都會還原，alt 拿到的就是 *）
+_STASH_PLACEHOLDER_RE = re.compile("\x02wzxhzdk:(\\d+)\x03")
+_TAG_RE = re.compile(r"<[^>]*>")
 
 # ── 裸網址自動連結（GFM autolink 子集） ──────────────────────────────────────
 # 三個具名群組：url（http/https scheme）、www（www. 起頭）、email（郵件地址）。
@@ -155,7 +205,10 @@ class MermaidPreprocessor(Preprocessor):
                 index += 1
                 continue
 
-            source = "\n".join(lines[index + 1:closing])
+            # 圍欄的認法和 fenced_code 不完全一樣（例如縮排 1–3 格），這裡認得、
+            # TaskMarkPreprocessor 照 fenced_code 判斷時不認得的圍欄裡可能被插了
+            # 行號記號；畫圖前清掉
+            source = _TASK_MARK_ANY_RE.sub("", "\n".join(lines[index + 1:closing]))
             notice = self._try_embed(source, out)
             if notice is not None:
                 out.extend(["", self.md.htmlStash.store(notice), ""])
@@ -205,6 +258,71 @@ class MermaidPreprocessor(Preprocessor):
         )
 
 
+class TaskMarkPreprocessor(Preprocessor):
+    """在每個任務行插行號記號（見 TASK_SCHEME 的說明）。
+
+    優先序 29：在 NormalizeWhitespace(30) 之後——這時的行和原文一行對一行，單獨
+    的 \\r 也已經算成換行——而在所有會改變行數的前處理（mermaid_fence 27、
+    fenced_code 25、html_block 20）之前。smoke_test 有一條守住這個順序。
+
+    圍欄裡的行不插，圍欄範圍直接用 Python-Markdown 自己的 FENCED_BLOCK_RE 判斷，
+    和 fenced_code 逐字一致：自己追蹤的話，沒關上的 ``` 會讓後面的任務全部點不動，
+    反過來也會把記號插進真正的程式碼。縮排程式碼裡的記號由
+    TaskMarkCodeTreeprocessor 清掉，其他沒變成勾選框的地方（原始 HTML 區塊、
+    註腳定義、不是清單的地方）由 TaskMarkPostprocessor 在最後清掉。
+
+    框後面沒有文字的空任務不插：插了以後這一行不再以空白結尾，會改變它和下一行
+    的解析（例如被當成 setext 標題）。空任務因此不能點。
+    """
+
+    def run(self, lines: list[str]) -> list[str]:
+        fenced = self._fenced_lines(lines)
+        out: list[str] = []
+        for index, line in enumerate(lines):
+            match = None if index in fenced else TASK_LINE_RE.match(line)
+            if match is None or not match.group("rest").strip():
+                out.append(line)
+                continue
+            cut = match.start("rest")
+            marker = f"\x02{TASK_SCHEME}:{index}:{task_digest(match.group('rest'))}\x03"
+            out.append(line[:cut] + marker + line[cut:])
+        return out
+
+    @staticmethod
+    def _fenced_lines(lines: list[str]) -> set[int]:
+        source = "\n".join(lines)
+        fenced: set[int] = set()
+        for match in FencedBlockPreprocessor.FENCED_BLOCK_RE.finditer(source):
+            first = source.count("\n", 0, match.start())
+            last = source.count("\n", 0, match.end())
+            fenced.update(range(first, last + 1))
+        return fenced
+
+
+class TaskMarkCodeTreeprocessor(Treeprocessor):
+    """清掉縮排程式碼裡的行號記號。
+
+    要趕在 codehilite（優先序 30）之前：Pygments 會把 STX／ETX 當錯誤字元各包
+    一層 span，記號被切碎，最後的 TaskMarkPostprocessor 就刪不掉了，畫面上的
+    程式碼會多出一串數字。文字維持 AtomicString，行內語法才不會跑進程式碼裡。
+    """
+
+    def run(self, root: ET.Element) -> None:
+        for code in root.iter("code"):
+            if code.text and "\x02" + TASK_SCHEME in code.text:
+                code.text = util.AtomicString(_TASK_MARK_ANY_RE.sub("", code.text))
+
+
+class TaskMarkPostprocessor(Postprocessor):
+    """最後一道：沒變成勾選框的任務行，記號都還在原處，刪掉就是原文。
+
+    優先序 5：在 raw_html（30）把原始 HTML 區塊放回去之後才跑，那裡面的也刪得到。
+    """
+
+    def run(self, text: str) -> str:
+        return _TASK_MARK_ANY_RE.sub("", text)
+
+
 class QtRichTextTreeprocessor(Treeprocessor):
     """把文件樹改寫成 Qt 相容結構。"""
 
@@ -212,7 +330,8 @@ class QtRichTextTreeprocessor(Treeprocessor):
         # ElementTree 沒有 parent 指標，先建對照表再改寫（標準作法）
         parents = {child: parent for parent in root.iter() for child in parent}
 
-        self._convert_task_items(root)
+        self._convert_task_items(root, parents)
+        self._convert_buttons(root, parents)
         self._tag_image_paragraphs(root)
         self._convert_blocks(root, parents)
         self._mark_data_tables(root)
@@ -260,9 +379,37 @@ class QtRichTextTreeprocessor(Treeprocessor):
             )
 
     # -- 任務清單 ------------------------------------------------------------
-    def _convert_task_items(self, root: ET.Element) -> None:
+    def _convert_task_items(self, root: ET.Element, parents: dict) -> None:
+        """把以 [ ] / [x] 開頭的清單項目換成勾選框圖片。
+
+        GFM 的規則是「項目的第一個區塊是段落，而且該段落以標記開頭」。
+        緊密清單的文字直接掛在 <li> 上；項目之間有空行（鬆散清單）時，
+        Python-Markdown 會把內容包進 <li><p>，文字在第一個 <p> 裡——只看
+        li.text 的話整份清單都顯示成 `[ ] 文字`。第一個區塊不是段落（引言、
+        以行內程式碼或強調開頭）就不是任務項目：拿 item[0] 直接比對的話，
+        `[ ] 程式碼` 的框會被插進 <code> 裡。
+        """
         for item in list(root.iter("li")):
-            text = item.text or ""
+            # 註腳定義到這裡已是 div.footnote > ol > li（footnotes 優先序 50，
+            # 比這裡早），內容以 [ ] 開頭也不是任務項目（GitHub 不畫框）。
+            # class 用整串相等，和 Python-Markdown 自己找註腳區的判斷一致；
+            # 手寫的 <div class="footnote extra"> 裡的清單照常轉。
+            parent = parents.get(item)
+            grand = parents.get(parent) if parent is not None else None
+            if (
+                parent is not None
+                and parent.tag == "ol"
+                and grand is not None
+                and grand.tag == "div"
+                and grand.get("class") == "footnote"
+            ):
+                continue
+
+            holder = item
+            # `- ` 只有項目符號時是沒有子元素的空 <li>，要先看 len 才能取 item[0]
+            if not (item.text or "").strip() and len(item) and item[0].tag == "p":
+                holder = item[0]
+            text = holder.text or ""
             match = _TASK_RE.match(text)
             if not match:
                 continue
@@ -276,10 +423,123 @@ class QtRichTextTreeprocessor(Treeprocessor):
                     "class": "taskbox",
                 },
             )
-            # li.text 會排在第一個子元素之前，因此把剩餘文字移到 img 的 tail
-            item.text = ""
-            box.tail = remainder
-            item.insert(0, box)
+            first = box
+            # 有行號記號的才能點：框包進 <a href="mdtask:行號:摘要">，點擊、Tab、
+            # Enter 就和一般連結一樣（viewer._on_anchor_clicked 接手寫回）
+            mark = _TASK_MARK_RE.match(remainder)
+            if mark is not None:
+                remainder = remainder[mark.end():]
+                first = ET.Element(
+                    "a",
+                    {
+                        "class": "tasklink",
+                        "href": f"{TASK_SCHEME}:{mark.group(1)}:{mark.group(2)}",
+                    },
+                )
+                first.append(box)
+            # 文字會排在第一個子元素之前，因此把剩餘文字移到框的 tail
+            holder.text = ""
+            first.tail = remainder
+            holder.insert(0, first)
+
+    # -- 按鈕 ----------------------------------------------------------------
+    def _convert_buttons(self, root: ET.Element, parents: dict) -> None:
+        """把 class 含 button 的連結（`[文字](連結){.button}`）換成按鈕圖片。
+
+        Qt 的行內元素沒有 padding 與圓角，「真文字＋圓角底色」做不到，只能
+        自己畫：<a> 裡面換成一張 <img src="mdbutton:...">，href 與 title 留著，
+        點擊、Tab、Enter、游標、狀態列就全都和一般連結一樣。
+
+        序號用這一趟的區域變數、從 1 開始：轉換器是重用的，同一份文字轉兩次
+        輸出要逐字元相同（渲染快取靠這一點）。
+        """
+        serial = 0
+        converted: list[ET.Element] = []
+        for link in list(root.iter("a")):
+            classes = (link.get("class") or "").split()
+            if "button" not in classes or not link.get("href"):
+                continue
+            # 圖片連結維持原樣：圖本身就是可點的東西，再包一層按鈕反而看不到圖
+            if any(child.tag == "img" for child in link.iter()):
+                continue
+            label = self._plain_text(link)
+            if not label:
+                continue
+
+            serial += 1
+            variant = "secondary" if "secondary" in classes else "primary"
+            # columns 是所在表格列的儲存格數，0 表示不在表格裡
+            depth, columns = 0, 0
+            node = parents.get(link)
+            while node is not None:
+                if node.tag in _BUTTON_INDENT_TAGS:
+                    depth += 1
+                elif node.tag in ("td", "th"):
+                    row = parents.get(node)
+                    if row is not None:
+                        columns = max(columns, sum(1 for c in row if c.tag in ("td", "th")))
+                node = parents.get(node)
+
+            for child in list(link):
+                link.remove(child)
+            link.text = None
+            link.append(
+                ET.Element(
+                    "img",
+                    {
+                        "src": f"{BUTTON_SCHEME}:{variant}/{serial}/{depth}/{columns}",
+                        "alt": label,
+                        "class": "mdbutton",
+                        # 預設是底邊對齊基線，按鈕會把整行往上撐、比旁邊的字高一截
+                        "style": "vertical-align: middle",
+                    },
+                )
+            )
+            # 太長的標籤畫的時候會被截斷；作者沒寫 title 就補上全文當 tooltip
+            if not link.get("title") and len(label) > config.BUTTON_TITLE_CHARS:
+                link.set("title", label)
+            converted.append(link)
+
+        if converted:
+            self._tag_button_paragraphs(root, set(converted))
+
+    def _plain_text(self, element: ET.Element) -> str:
+        """元素裡看得到的文字，佔位符還原、空白壓成一個。
+
+        這個 treeprocessor 比展開 htmlStash 的後處理早跑：`[Q &amp; A]` 的文字
+        還是 `Q STX wzxhzdk:0 ETX A`，直接放進 alt，後處理會把原始 HTML 塞進屬性值
+        （`<kbd>` 就變成裸的標籤），畫出來是控制字元。
+        """
+        stash = self.md.htmlStash.rawHtmlBlocks
+
+        def stashed(match: re.Match) -> str:
+            index = int(match.group(1))
+            raw = stash[index] if index < len(stash) else ""
+            if not isinstance(raw, str):
+                return ""
+            # <br> 是換行，在一行的按鈕上當空白；其他標籤（<kbd> 之類）只留內文
+            if raw.lstrip().lower().startswith("<br"):
+                return " "
+            return html.unescape(_TAG_RE.sub("", raw))
+
+        text = _STASH_PLACEHOLDER_RE.sub(stashed, "".join(element.itertext()))
+        return " ".join(text.split())
+
+    @staticmethod
+    def _tag_button_paragraphs(root: ET.Element, buttons: set) -> None:
+        """只放按鈕的段落改回 100% 行高（理由同 imgblock：Qt 把行高倍率套到
+        圖片所在的行框，按鈕下方會多出一截空白）。間距照一般段落。"""
+        for paragraph in root.iter("p"):
+            children = list(paragraph)
+            if not children or any(child not in buttons for child in children):
+                continue
+            if (paragraph.text or "").strip() or any(
+                (child.tail or "").strip() for child in children
+            ):
+                continue
+            classes = (paragraph.get("class") or "").split()
+            classes.append("btnblock")
+            paragraph.set("class", " ".join(classes).strip())
 
     # -- 圖片段落 ------------------------------------------------------------
     def _tag_image_paragraphs(self, root: ET.Element) -> None:
@@ -291,6 +551,10 @@ class QtRichTextTreeprocessor(Treeprocessor):
         for paragraph in root.iter("p"):
             children = list(paragraph)
             if len(children) != 1 or children[0].tag != "img":
+                continue
+            # 只有一個勾選框的段落是鬆散清單裡的空任務（`- [ ] `），不是圖片
+            # 段落：套上 imgblock 的邊距，它和前後項目的間距就對不上
+            if children[0].get("class") == "taskbox":
                 continue
             if (paragraph.text or "").strip() or (children[0].tail or "").strip():
                 continue
@@ -653,6 +917,10 @@ class QtRichTextExtension(Extension):
         md.treeprocessors.register(BareUrlTreeprocessor(md), "bare_url", 15)
         # 要在 fenced_code(25) 之前看到圍欄，見 MermaidPreprocessor 的說明
         md.preprocessors.register(MermaidPreprocessor(md), "mermaid_fence", 27)
+        # 能點的勾選框：任務行的行號記號（插、清程式碼裡的、最後清剩下的）
+        md.preprocessors.register(TaskMarkPreprocessor(md), "task_mark", 29)
+        md.treeprocessors.register(TaskMarkCodeTreeprocessor(md), "task_mark_code", 40)
+        md.postprocessors.register(TaskMarkPostprocessor(md), "task_mark", 5)
         md.treeprocessors.register(
             QtRichTextTreeprocessor(md), "qt_rich_text", 1
         )
