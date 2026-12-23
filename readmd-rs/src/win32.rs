@@ -82,7 +82,7 @@ pub fn double_click_time() -> Duration {
 }
 
 /// 視窗外緣：用 Windows 11 的圓角（最大化和貼齊時系統會自動改回直角），不要 1px 的框線。
-/// Windows 10 沒有這兩個設定，維持直角。
+/// Windows 10 沒有這兩個設定，維持直角。同時讓內容蓋滿整個視窗（見 `cover_whole_window`）。
 pub fn round_window(hwnd: u64) {
     imp::round_window(hwnd as isize);
 }
@@ -107,7 +107,9 @@ mod imp {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND, RECT, SYSTEMTIME};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FILETIME, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         DwmSetWindowAttribute,
@@ -131,12 +133,15 @@ mod imp {
     };
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows_sys::Win32::UI::Shell::{
-        ILFree, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW,
+        DefSubclassProc, ILFree, SHOpenFolderAndSelectItems, SHParseDisplayName, SetWindowSubclass,
+        ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HTCAPTION, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, PostMessageW, SC_MOVE,
-        SC_SIZE, SW_SHOWNORMAL, WM_LBUTTONUP, WM_SYSCOMMAND, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
-        WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+        HTCAPTION, IsZoomed, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, PostMessageW,
+        SC_MOVE, SC_SIZE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowPos, WM_LBUTTONUP, WM_NCCALCSIZE, WM_SYSCOMMAND, WMSZ_BOTTOM,
+        WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
+        WMSZ_TOPRIGHT,
     };
 
     use super::Grip;
@@ -262,6 +267,32 @@ mod imp {
             let (data, size) = ((&raw const value).cast(), size_of::<u32>() as u32);
             // SAFETY：`value` 是 4 位元組的區域變數；視窗代碼無效或系統不支援時只會回傳錯誤碼。
             unsafe { DwmSetWindowAttribute(hwnd as HWND, attribute as u32, data, size) };
+        }
+        let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        // SAFETY：在建立視窗的執行緒上呼叫（eframe 建立 app 時）；處理函式是靜態的，也沒有帶資料，
+        // 視窗銷毀時系統會自己拿掉。第二個呼叫只是讓系統重算一次內容的範圍。
+        unsafe {
+            SetWindowSubclass(hwnd as HWND, Some(cover_whole_window), 1, 0);
+            SetWindowPos(hwnd as HWND, null_mut(), 0, 0, 0, 0, flags);
+        }
+    }
+
+    /// winit 為了讓無邊框的視窗有陰影，把內容往下移 1px，最上緣就露出一排灰線，也收不到點擊。
+    /// 這裡搶先回答「內容就是整個視窗」；有圓角的視窗系統本來就會畫陰影。最大化時照舊交給 winit（避開工作列）。
+    unsafe extern "system" fn cover_whole_window(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        // SAFETY：參數原封不動來自系統。
+        unsafe {
+            if message == WM_NCCALCSIZE && wparam != 0 && IsZoomed(hwnd) == 0 {
+                return 0;
+            }
+            DefSubclassProc(hwnd, message, wparam, lparam)
         }
     }
 

@@ -242,12 +242,30 @@ try:
         edges = on_screen([(0, middle), (width - 1, middle), (width // 2, 0)])
         check("邊緣沒有框線", edges == [page] * 3, str(edges))
 
+    def client_on_screen():
+        origin, (width, height) = wt.POINT(0, 0), client()
+        user32.ClientToScreen(hwnd, ctypes.byref(origin))
+        return origin.x, origin.y, origin.x + width, origin.y + height
+
+    def work_area():
+        """視窗所在螢幕扣掉工作列的範圍。"""
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("size", wt.DWORD), ("monitor", wt.RECT), ("work", wt.RECT), ("flags", wt.DWORD)]
+
+        info = MONITORINFO(ctypes.sizeof(MONITORINFO))
+        user32.MonitorFromWindow.restype = ctypes.c_void_p
+        user32.GetMonitorInfoW(ctypes.c_void_p(user32.MonitorFromWindow(hwnd, 2)), ctypes.byref(info))
+        return info.work.left, info.work.top, info.work.right, info.work.bottom
+
     home = cursor()
+    check("內容蓋滿整個視窗", client_on_screen() == window_rect(), f"{client_on_screen()} {window_rect()}")
     if real_mouse:
         user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x13)  # 測試期間放最上層，不搶焦點
     before = window_rect()
     click(-MAXIMIZE)
     check("按最大化", wait(lambda: user32.IsZoomed(hwnd)), str(window_rect()))
+    pump(0.3)
+    check("最大化時內容剛好是工作區", client_on_screen() == work_area(), f"{client_on_screen()}")
     pump(0.3)
     click(-MAXIMIZE)
     check("再按一次還原", wait(lambda: not user32.IsZoomed(hwnd)) and wait(lambda: window_rect() == before), str(window_rect()))

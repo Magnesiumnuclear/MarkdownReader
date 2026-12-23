@@ -1,170 +1,109 @@
 # HANDOFF — readmd Rust 移植
 
-更新時間：2026-12-22 21:18（台北時間）
+更新時間：2026-12-23 12:12（台北時間）
 
 ## 目前任務
 
-使用者以 `/rust-port` 要求：「試著用 Rust 重寫 readmd，並且比對兩者啟動跟回應速度。**在我同意前都不准自行提交 Git，要先讓我看完。**」
+使用者以 `/rust-port` 要求：「試著用Rust重寫readmd 並且比對兩者啟動跟回應速度。在我同意前都不准自行提交Git要先讓我看完」
 
-- 範圍：核心閱讀器（不含標題列工具鈕、釘選、上一頁、設定面板、Mermaid、語言切換、拖曳分頁、貼上原始碼）。
-- GUI：eframe/egui 0.38.1。位置：`D:\software\Customize-Open-File\md\readmd-rs\`（未追蹤，**不得 commit**）。
-- 設計文件 `D:\software\Customize-Open-File\md\readmd-rs\DESIGN.md` 的 35 項決策，使用者已核准（「全部按照建議執行」）。
-- 8 步計畫：1–6 完成。**第 7 步（速度比較）資料已量完、RESULTS.md 已寫好，正在等文件核對 workflow 的結果**。第 8 步大部分已做完。
+- 範圍：核心閱讀器（不含返回、釘選、設定面板、錄影排除、Mermaid、語言切換、拖曳分頁、貼上原始碼）。GUI 用 eframe/egui 0.38.1。
+- 位置：`D:\software\Customize-Open-File\md\readmd-rs\`，分支 `fix/search-center-on-jump`。
+- 移植、速度比較、使用者同意的 8 項改進、自己畫的標題列都做完了。
+- 最近兩個要求：
+  1. 「安裝」：裝 `two-face` 0.5.1（語法集）。**已完成**，速度影響還在量。
+  2. 「修邊緣 用win11同樣的圓角 一樣還是程式畫 關閉按鈕右上角要能點 不用留邊框1px」。使用者選「**只改 Rust 版**」，原版不動。**已完成並通過實機驗收**。
 
 ## 已完成
 
-1. 相依套件都用 `=` 釘版本，也都查過 registry：
-   - eframe/egui 0.38.1、pulldown-cmark 0.13.6、syntect 5.3.0、image 0.25.10、windows-sys 0.101.0。
-   - encoding_rs 已移除，改用 Python 產生的 cp950、gbk 對照表。
-2. 全部模組、介面、排版對齊原版（Qt）都已完成。
-3. **審查 workflow**（wf_94665c8d-25b）共 30 項，主控修了 24 項，其餘記在 `readmd-rs\PORTING.md` 第 3 節。這次 session 修的：
-   - **主題與視窗**：
-     - 最小化時仍處理轉交：新增 `App::logic`。
-     - 登錄機碼字串：原本是 raw string 的 `\0`，等於沒有 NUL 結尾。
-     - 跟隨系統主題時用 `ThemePreference::System`。
-     - 視窗不在任何螢幕上時置中：`settings::restored_position`、`win32::on_any_monitor`。
-     - 「在檔案總管中顯示」改用 `SHOpenFolderAndSelectItems`。
-   - **連發轉交與檔案監看**：
-     - 第一個檔還沒排好前送來的檔算同一批：`BurstRouter` 的 `begin`、`start_batch`。
-     - 恢復 3 秒輪詢：`config::WATCH_POLL`。
-     - 重新載入只讀一次檔，而且先取時間戳記。
-     - 圖片載入帶世代編號。
-     - 管道：訊息上限 128 KB、`serve` 失敗時重試、`SECURITY_IDENTIFICATION`、關窗時先停伺服器。
-   - **搜尋列**：
-     - 延後載入的分頁載完後重新搜尋。
-     - 關掉搜尋列時，游標停在命中的結尾。
-   - **照原版（Qt）的文字處理**：
-     - 空白縮減，但不縮 NBSP。
-     - `expandtabs(4)`。
-     - HTML 實體表：258 個，由 `tools\gen_entities.py` 產生 `src\html_entities.rs`。
-     - 標題 id 不含圖片的替代文字。
-     - slug 編號照 Python 的整數加一。
-   - **效能**：
-     - 程式碼高亮依（區塊, 主題）快取在 `Flat` 裡。
-     - `row_heights` 的硬斷段落只找一次斷點。
-     - HTML 區塊裡大量 `<`、`&` 不再是平方時間。
-     - 自動連結剝結尾括號改成線性。
-4. **驗證**：
-   - `cargo test`：187 個全過（lib 174、差異 3、排版對照 10）。
-   - `cargo clippy --all-targets -- -D warnings`：無警告。
-   - release 建置成功：`readmd.exe` 10,980,352 bytes，21:13 建置。
-   - 突變驗證：66 個全部被抓到。報告在 `mutation_report6.txt`、`mutation_report7.txt`。
-   - 最小化轉交的實機驗收通過（`accept\minimized.py`），0.14 秒內還原並換到新檔。
-5. **速度比較**：
-   - 輸出：`scratchpad\bench_final\results.json`。量測時間 20:50–20:57，每項 10 次。
-   - 冷啟動 Rust 快 3.1–6.1 倍；轉交到換成新檔，Rust 17.6ms，原版經轉交器 33.9ms。
-   - 開檔首屏快 24–111 倍；搜尋快 4–121 倍，命中數兩版一致。
-   - 工作集 Rust 少 36–45%，私有記憶體 Rust 多 19–48MB。
-6. **追查實驗**，結論已寫進 RESULTS.md 的「讀數字時要注意」：
-   - 有程式碼的文件冷啟動多 30–50ms：syntect 第一次用某語言要編譯正規式（`cold_probe.py`）。
-   - Rust 轉交行程活 70ms：其中約 50ms 是卸載 DLL。暫時加 `TerminateProcess` 實驗後降到 15ms，實驗程式已移除，`main.rs` 已從備份還原（`handoff_probe.py`）。
-   - 私有記憶體較多：Rust 空視窗就 109MB，載入了 NVIDIA OpenGL 驅動 `nvoglv64.dll`；原版 77MB（`mem_probe.py`）。
-   - 三份文件高度兩版不同，逐區塊比對後全是方言差異或探針沒載入圖片（`scratchpad\cmp_bench\`）。
-7. **文件**：
-   - `readmd-rs\bench\RESULTS.md` 已寫好，186 行。
-   - `readmd-rs\PORTING.md` 已全部填完：測試對照、方言差異（新增 3 列）、其他差異、保留的原版行為、第 5 節審查、第 6 節驗證。
-8. `D:\shared\tools\check-project.ps1 -Path D:\software\Customize-Open-File\md\readmd-rs` 的結果：WARN 0、ERROR 0，只有 INFO（沒有 .project.json，不是 Python 專案）。
-9. 審查 workflow 已記到 `C:\Users\samho\.claude\workflow-timing.md`，含 tokstat 的 list-price。
+1. 使用者自己提交了三次：`2547e7e`、`438c994`（11:34，自畫標題列、two-face 等）、`2bda019`（圓角第一版）。
+2. **two-face 0.5.1**：
+   - `Cargo.toml` 用 `=0.5.1`、`default-features = false`、feature `syntect-fancy`；沒有建置腳本，`Cargo.lock` 只多這一個套件。
+   - `src\highlight.rs` 改用 `two_face::syntax::extra_newlines()`，語法從 75 種變 213 種（TOML、TypeScript、INI、Dockerfile、Kotlin、Swift 等）。
+   - **PowerShell 補不到**：那份語法要用 C 寫的 Oniguruma 引擎，純 Rust 引擎會排除它。安裝前的報告寫錯了，已向使用者更正。
+   - 別名 `shell`、`console`、`batch`、`python3`、`jsx`、`docker`、`csharp`、`objc`、`golang` 等也認不得。
+   - 安裝前後 check-project 都是 WARN 0、ERROR 0。
+3. **視窗外框**（`src\title_bar.rs`、`src\win32.rs`、`src\app.rs`）：
+   - Windows 11 圓角、沒有框線；三顆視窗按鈕貼齊上緣和右緣。代價是右上角不能拉著縮放。
+   - 實機驗收抓到：winit 把內容往下移 1px，最上緣有一排灰線、點不到。用 `win32::cover_whole_window`（視窗子類別攔 `WM_NCCALCSIZE`）修好，沒有加新套件。
+4. **驗證**（都在最終程式碼上，執行檔 12:08 建置、11,679,232 bytes）：
+   - `cargo test`：216 個全過（lib 198、差異 3、排版對照 15）；clippy `-D warnings` 無警告；`cargo fmt --check` 符合。
+   - `tools\accept_title_bar.py --real-mouse` 18/18、`tools\accept_missing.py`、`tools\accept_minimized.py`（0.16 秒）通過。
+   - 突變 107 個：這次只重跑相關的 17 個，全抓到；其餘是 2026-12-23 凌晨跑的。`cover_whole_window` 沒有單元測試，只由實機驗收涵蓋。
+   - 排版對照 28/28 組和原版相同（裝 two-face 之後、改外框之前跑的）。
+5. **速度報告** `readmd-rs\bench\RESULTS.md`：2026-12-23 02:29–03:03 用 02:16 的執行檔量的。冷啟動原版 860–1,371ms、Rust 220–282ms；轉交 31.8ms 對 16.7ms；首屏 20–617ms 對 0.3–7.2ms。
 
 ## 未完成
 
-- **文件核對 workflow 還在跑**：
-  - run `wf_71c1e53c-418`，task `w83hrpcrq`，21:15 開始，預估 21:35 完成，軟超時 21:45、硬超時 21:55。
-  - 3 個 agent：results 與 porting 用 claude-sonnet-5-5/high，porting-quick 用 claude-haiku-5-5/medium。
-  - 它們只讀，核對 RESULTS.md、PORTING.md 的每個說法。超過 15 項時寫到 `scratchpad\docs_check\<label>.json`。
-  - transcript：`C:\Users\samho\.claude\projects\D--software-Customize-Open-File-md\f1a0ba95-e841-49ad-97db-1abf1a1e98ec\subagents\workflows\wf_71c1e53c-418`
-- 依核對結果修 RESULTS.md、PORTING.md：主控自己改，逐項回頭查資料確認，不照單全收。
-- 這次 workflow 要記到 `workflow-timing.md`：
-  - 實際模型與 effort、耗時。
-  - tokens 兩種數字：/workflows 口徑，以及 tokstat 的 list-price（haiku 沒有單價，寫「未計」）。
-  - tokstat 指令：`py -3.13 -X utf8 D:\software\Gemini\temp\model-eval-0930\tools\tokstat.py <transcript dir>`。
-- 最後向使用者完整回報，然後等使用者看完並同意（**不要 commit**）。
+- **加 two-face 與改外框前後的冷啟動、記憶體、上色時間還沒有結果**：
+  - 背景工作 `bz0vydxpv` 正在跑 `tf\quiet.py`，輸出在 `tf\quiet.txt`（路徑見下方 scratchpad）。12:11 時還沒有任何輸出，在等鍵盤滑鼠閒置 15 秒、整機 CPU 低於 12%；最多等 30 分鐘，約 12:40 放棄。
+  - 比較的是 `tf\readmd_before.exe`（02:16 建置）和 `readmd-rs\target\release\readmd.exe`，量的期間不要重新建置。
+  - 使用者在用電腦時量的行程內數字：`code.md`、`readme.md` 前後相差在雜訊範圍（整份排版 195→211ms、52.9→51.9ms），不能當正式結果。
+- `readmd-rs\bench\RESULTS.md` 還沒寫 two-face 的影響，執行檔大小也還是舊的（表格是 02:16 那個執行檔量的，要註明）。
+- **還沒提交的改動**：`readmd-rs\PORTING.md`、`readmd-rs\src\win32.rs`、`readmd-rs\tools\accept_title_bar.py`，加上這份 `HANDOFF.md`。`2bda019` 還有上緣 1px 灰線的問題，修正在未提交的 `win32.rs`。
+- `readmd-rs\target\review\` 裡的 `feature-only.diff`、`window-maximized.png` 已過時（改圓角之前的），可刪或重做。
 
 ## 下一步
 
-1. 等 `w83hrpcrq` 完成通知，讀結果。若失敗，看 transcript 裡的 `journal.jsonl`。
-2. 修文件，再跑一次：
+1. 看 `tf\quiet.txt`。若是「等不到安靜的時候」，等電腦閒置時重跑：
+   ```
+   cd D:\software\Customize-Open-File\md\readmd-rs
+   py -3.13 -X utf8 C:\Users\samho\AppData\Local\Temp\claude\s\194001600486\scratchpad\tf\quiet.py 30
+   ```
+2. 把結果寫進 `readmd-rs\bench\RESULTS.md` 的「讀數字時要注意」：加 two-face 前後的冷啟動、記憶體、執行檔 11,079,680 → 11,679,232 bytes。
+3. 若又改了程式，重跑：
    ```
    cd D:\software\Customize-Open-File\md\readmd-rs
    cargo test -q
    cargo clippy -q --all-targets -- -D warnings
+   cargo fmt --check
+   cargo build --release
    ```
-3. 記錄 workflow 的耗時與 tokens。
-4. 用繁體中文寫最終報告，內容包括：
-   - 速度摘要：照 RESULTS.md 摘要表。
-   - 🟢 `[安全檢查]`：image 的 7 個間接相依 color_quant、gif、image-webp、quick-error、weezl、zune-core、zune-jpeg。沒有 build.rs 或 proc-macro，都不是 72 小時內發布，repo 對得上，等待確認：否。
-   - encoding_rs 已移除。
-   - windows-sys 加了這些 feature（同一個 crate，沒有新相依）：UI_Input_KeyboardAndMouse、System_Com、System_Memory、System_Time、UI_Shell_Common、Graphics_Gdi。
-   - 審查發現與修正。
-   - 提交範圍：readmd-rs 共 50 個檔、約 850 KB。`target\` 已由 `readmd-rs\.gitignore` 排除。
-   - 要使用者決定的事：
-     1. 斜體行尾：要不要加 skrifa。
-     2. 原版絕對路徑圖片的 bug：要不要改回破圖。
-     3. 圖片路徑含空白、沒用 `<>`：要不要支援。
-     4. 行內圖片：要不要做。
-     5. 要不要加 `two-face` 補語法集（PowerShell、TOML、TypeScript、Dockerfile 等）。
-     6. 程式碼要不要改成先畫、背景上色：冷啟動可省 30–50ms，但和原版不同。
-     7. 轉交行程要不要用 `TerminateProcess`：行程活 70ms 降到 15ms，使用者看不到差別。
-     8. 要不要整份套用 `cargo fmt`：目前沒照 rustfmt，只是格式。
-   - 沒驗到的：拖曳檔案、`Ctrl+O` 對話框、滑鼠點連結、選取與複製。
-5. 等使用者同意才可以 commit。
+4. 用繁體中文回報，並請使用者決定：
+   - 要不要提交上面那幾個檔（**使用者同意前不要提交**）。
+   - PowerShell 要不要補：改用 Oniguruma（要再加 C 寫的套件、有建置腳本，需先做安全檢查），或自己寫一份簡單的語法。
+   - 別名（`shell`、`python3`、`docker`、`csharp`…）要不要加對照表：不用新套件，改動小。
 
 ## 關鍵檔案路徑
 
-- 原版：
+- 原版（不要改）：
   - 程式：`D:\software\Customize-Open-File\md\app\`
-  - 已建置：`D:\software\Customize-Open-File\md\dist\MarkdownReader-onedir\MarkdownReader.exe`，C++ 轉交器 `MarkdownOpen.exe`。
+  - 已建置：`D:\software\Customize-Open-File\md\dist\MarkdownReader-onedir\MarkdownReader.exe`、C++ 轉交器 `MarkdownOpen.exe`。
 - Rust：`D:\software\Customize-Open-File\md\readmd-rs\`
   - 文件：`DESIGN.md`、`PORTING.md`、`bench\RESULTS.md`
-  - 程式 `src\`：`app.rs`、`layout.rs`、`markdown.rs`、`wrap.rs`、`ipc.rs`、`watch.rs`、`search.rs`、`settings.rs`、`win32.rs`、`theme.rs`、`slug.rs`、`autolink.rs`、`html_entities.rs`（產生的）
-  - 測試：`tests\layout_qt.rs`、`tests\differential.rs`
-  - 速度比較：`bench\compare.py`、`bench\py_probe.py`、`examples\bench.rs`
-  - 工具 `tools\`：
-    - 量測：`qtblocks.py`、`cmp_layout.py`、`cmp_many.sh`
-    - 產生器：`gen_entities.py`、`gen_codepages.py`、`gen_differential.py`
-    - 操作：`shot.ps1`、`keys.ps1`
+  - 程式 `src\`：`app.rs`、`title_bar.rs`、`icons.rs`、`layout.rs`、`wrap.rs`、`fonts.rs`、`markdown.rs`、`spaced_paths.rs`、`highlight.rs`、`ipc.rs`、`watch.rs`、`search.rs`、`settings.rs`、`win32.rs`
+  - 測試：`tests\layout_qt.rs`、`tests\differential.rs`、`tests\data\`
+  - 速度比較：`bench\compare.py`、`bench\tables.py`、`examples\bench.rs`
+  - 工具 `tools\`：`mutate.py`、`accept_title_bar.py`、`accept_missing.py`、`accept_minimized.py`、`cmp_many.sh`、`gen_*.py`
+  - 截圖：`target\review\window.png`、`target\review\corner-hover.png`（`target\` 不進 git）
 - scratchpad：`C:\Users\samho\AppData\Local\Temp\claude\s\194001600486\scratchpad\`（可能被清掉）
-  - 突變：`mutate.py`（66 個突變，可用 `mutate.py <crate> <報告> V28 V29` 只跑指定的）
-  - 速度比較：`bench_final\`（`results.json`、`tables.md`、`data\`）
-  - 產生表格：`results_tables.py`
-  - 追查實驗：`cold_probe.py`、`mem_probe.py`、`handoff_probe.py`，以及同名的輸出資料夾
-  - 驗收：`accept\minimized.py`
-  - `main.rs.orig`：TerminateProcess 實驗前的 `main.rs` 備份，已還原，可刪。
+  - `bench_v4\`：RESULTS.md 用的原始資料（`results.json`、`tables.md`、`data\`）
+  - `tf\`：two-face 前後比較（`quiet.py`、`quiet.txt`、`readmd_before.exe`、`bench_before.exe`、`shot2.py`、`mut_run.py`）
+  - `sweep_par.sh`：28 組排版對照；`when_idle2.py`：等閒置再跑驗收或量測
 
 ## 注意事項
 
-- **絕對不要 commit 或 push**；使用者要先看過全部內容。
-- 不要動目前分支 `fix/search-center-on-jump` 上 3 個未提交的修改：`app\find_bar.py`、`docs\03-搜尋.md`、`tools\smoke_test.py`。不要切換分支。
-- 不要跑原版的 `tools\benchmark_startup.py`：它用 `taskkill /IM` 殺掉所有 MarkdownReader.exe。只用 PID 關自己開的行程。
-  - 21:18 確認過，目前沒有 readmd、MarkdownReader 的行程在跑。
-- 測試時一律設 `MDREADER_PIPE_NAME` 和 `MDREADER_PORTABLE_ROOT`。compare.py 和各 probe 已經自動設好。
-- Python 一律 `py -3.13 -X utf8`。
-- 突變跑的時候會暫時改壞 `src\`：這段期間不要建置或跑 cargo。
-- 跑速度比較時不要同時編譯。
-- 含 Windows 路徑或反斜線的檔案用 Write 或 Python 寫，不要用 bash heredoc。
-- `.ps1` 只用 ASCII。
-- 程式註解不要點名品牌。
-- 一律用繁體中文回覆（含 wrap_up）。
+- **沒有使用者同意不要 commit、push**；使用者會自己提交，動手前先看 `git log` 和 `git status`。不要切換分支。
+- 不要改原版的 `app\`、`docs\`、`tools\smoke_test.py`。
+- 不要跑原版的 `tools\benchmark_startup.py`：它用 `taskkill /IM` 殺掉所有 MarkdownReader.exe，而使用者平常就開著 MarkdownReader。只用 PID 關自己開的行程。
+- Cloud_Atlas 的 python 行程是使用者別的工作，不要動；它在跑時速度數字會慢一倍，不能用。
+- 測試一律設 `MDREADER_PIPE_NAME` 和 `MDREADER_PORTABLE_ROOT`；`accept_*.py` 要給 exe 的絕對路徑。
+- 會開視窗或動滑鼠的測試，等使用者閒置或同意才跑。量速度時不要同時編譯。
+- 突變驗證在 `target\mutants\` 的複本上跑，不動 `src\`；完整跑一次會占約 13GB，跑完可刪。
+- Python 一律 `py -3.13 -X utf8`。含反斜線的檔案用 Write 或 Python 寫，不要用 bash heredoc。`.ps1` 只用 ASCII。
+- 程式註解不要點名品牌（寫「瀏覽器」）。一律用繁體中文回覆，含下一步提示框。
 - 新斷言要做突變驗證。
-- workflow 只用於唯讀的設計與審查，程式由主控自己寫。
-- workflow 的模型分層：
-  - 這個帳號沒有 Fable 5.2 的額度，併發 lens 改用 claude-opus-5-5/high。
-  - schema 的檔案清單不要設 maxItems，用字串。
-  - 開跑前的時間預估註解格式要照 workflow-timer：`開始時間：HH:MM`、`| 合計 | N |`、`軟超時（1.5x）：HH:MM`、`硬超時（2x）：HH:MM`。
-- 加任何新 crate 前要依全域 CLAUDE.md §1 查 registry 並回報，等使用者同意。
+- 加任何新套件前，依全域 CLAUDE.md 第 1 節查 registry、用第 8 節格式回報，等使用者同意；版本用 `=` 釘死。
+- workflow 只在使用者要求時用，照模型分層規範：紅線 1.5M tokens／25 agents。
 
 ## 背景補充
 
-- 原版排版規則的整理在 `readmd-rs\PORTING.md` 第 4 節。
-- 方言差異在第 3.1 節。這次新增 3 列：
-  - 隔一個空行的兩段引言，原版併成一個。
-  - 鬆散任務清單，原版只把空行兩側的項目包成段落，`[x]` 當文字。
-  - 一般段落裡 HTML5 才有的實體。
-- 速度比較的方法、所有數字和解釋都在 `readmd-rs\bench\RESULTS.md`。
-- egui 0.38 / eframe 重點：
+- 使用者已同意並完成的 8 項：斜體行尾換行（skrifa 0.49.0）、絕對路徑圖片改回破圖、路徑含空白、行內圖片、two-face、程式碼先畫再背景上色、轉交後第二個行程用 `TerminateProcess` 結束、整份 `cargo fmt`。
+- 相依套件：eframe/egui 0.38.1、pulldown-cmark 0.13.6、syntect 5.3.0、two-face 0.5.1、image 0.25.10、skrifa 0.49.0、windows-sys 0.101.0，都用 `=` 釘版本。encoding_rs 已移除，改用 Python 產生的 cp950、gbk 對照表。
+- 原版排版規則整理在 `readmd-rs\PORTING.md` 第 4 節，方言差異在第 3.1 節，其他差異在第 3.2 節。
+- 沒驗到的：拖曳檔案進視窗、`Ctrl+O` 對話框、滑鼠點連結、選取與複製。
+- egui 0.38／eframe 重點：
   - 視窗最小化或被遮住時只呼叫 `App::logic`，不呼叫 `ui`。
   - `ctx.set_theme(Dark/Light)` 會讓視窗系統不再送主題變更事件；跟隨系統要用 `ThemePreference::System`。
 - 原版 Qt 的 HTML 解析：
-  - 會把連續空白（含全形空白、tab、U+2028，不含 NBSP）縮成一個空白。
-  - Python-Markdown 先對整份原文做 `expandtabs(4)`。
-  - Qt 只認得 258 個具名實體，而且 `&and;` 解成 ⊥、`&or;` 解成 ⊦、`&emsp;` 解成一般空白。
+  - 連續空白（含全形空白、tab、U+2028，不含 NBSP）縮成一個空白；Python-Markdown 先對整份原文做 `expandtabs(4)`。
+  - 只認得 258 個具名實體，而且 `&and;` 解成 ⊥、`&or;` 解成 ⊦、`&emsp;` 解成一般空白。
