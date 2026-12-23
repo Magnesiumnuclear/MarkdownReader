@@ -11,6 +11,7 @@ import ctypes.wintypes as wt
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -44,6 +45,7 @@ kernel32.GlobalLock.argtypes, kernel32.GlobalLock.restype = [ctypes.c_void_p], c
 kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
 
 WM_CLOSE = 0x0010
+GWL_STYLE, WS_CAPTION = -16, 0x00C00000
 GWL_EXSTYLE, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = -20, 0x8, 0x20, 0x80
 CF_UNICODETEXT = 13
 # 標題列高 36 點、分頁列高 34 點、每個分頁寬 92 點（檔名很短時的最小寬度）
@@ -244,8 +246,7 @@ def ghost_arrived():
 
 def on_screen(hwnd, points):
     """視窗裡幾個點（點）在螢幕上實際的顏色，分成藍（強調色）、暗、亮、其他。
-    縮影不能用 PrintWindow 取色：它會逼縮影重畫，有時候整個縮影就卡在一片淺色（實測 7 次有 3 次），
-    所以從螢幕上讀。縮影是半透明的，讀到的是疊在後面視窗上的顏色，只能分類，不能比對確切的值。"""
+    縮影從螢幕上讀，看到的才和使用者一樣。縮影是半透明的，讀到的是疊在後面視窗上的顏色，只能分類，不能比對確切的值。"""
     left, top, _, _ = rect(hwnd)
     screen = user32.GetDC(None)
     kinds = []
@@ -256,6 +257,38 @@ def on_screen(hwnd, points):
                      else "亮" if min(r, g, b) >= 0xb0 else f"其他#{r:02x}{g:02x}{b:02x}")
     user32.ReleaseDC(None, screen)
     return kinds
+
+
+class Watch(threading.Thread):
+    """拖曳期間不停地看：有沒有只閃一兩幀、不該讓使用者看到的東西。
+    - 新視窗或縮影還沒準備好就出現在螢幕上（框架建立視窗時先顯示、再設位置，會在預設位置閃一下）
+    - 縮影露出系統的標題列（左邊一條白、標題寫著 readmd-ghost）"""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.seen, self.rounds, self.stop = set(), 0, False
+
+    def run(self):
+        while not self.stop:
+            self.rounds += 1
+            for h in own_windows(proc.pid):
+                name, at = title(h), rect(h)
+                if not name.startswith("readmd-") or at[0] < -10000 or at[2] <= at[0]:
+                    continue
+                if name.startswith("readmd-window-"):
+                    self.seen.add(f"新視窗還沒準備好就出現 {at}")
+                    continue
+                box = wt.RECT()
+                shaped = user32.GetWindowRgnBox(h, ctypes.byref(box)) > 1
+                if not shaped:
+                    self.seen.add(f"縮影還沒套形狀就出現 {at}")
+                elif user32.GetWindowLongW(h, GWL_STYLE) & WS_CAPTION == WS_CAPTION:
+                    self.seen.add("縮影留著系統的標題列樣式")
+                left = on_screen(h, [(3, 20), (3, 28), (3, TAB_H + 12)])
+                # 取色中途縮影動了的話，讀到的是後面的東西，不算
+                if rect(h) == at and left.count("亮") >= 2:
+                    self.seen.add("縮影左邊一條白")
+            time.sleep(0.0005)
 
 
 def badge(hwnd):
@@ -318,6 +351,8 @@ try:
     scale = user32.GetDpiForWindow(first) / 96
     place(first, 60, 60)
     bring_up(first)
+    watch = Watch()
+    watch.start()
 
     # ---- 按下分頁就切過去
     click(first, tab(first, 1))
@@ -419,6 +454,11 @@ try:
     check("放開後合併", wait(lambda: readers() == [first], 5) and wait(lambda: "b.md" in title(first), 3), title(first))
     click(first, tab(first, 2))
     check("放在最後面", "b.md" in title(first), title(first))
+
+    # ---- 整段拖曳（拆了兩次、合併兩次、無動作一次）下來，有沒有閃過不該看到的東西
+    watch.stop = True
+    watch.join()
+    check("拖曳時沒有閃過未完成的視窗或白邊", not watch.seen and watch.rounds > 1000, f"看了 {watch.rounds} 次 {sorted(watch.seen)}")
 
     # ---- 關掉第一個視窗：別的視窗還在，程式不結束；轉交來的檔案開在剩下的視窗
     second, _, _ = tear_off(first, 2, "b.md")

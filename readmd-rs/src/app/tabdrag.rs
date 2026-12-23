@@ -75,7 +75,7 @@ struct Ghost {
 /// 縮影自己那一輪畫面寫、來源視窗讀的狀態。
 #[derive(Default)]
 struct GhostShared {
-    /// 縮影的視窗代碼（0＝還沒畫過，不知道）。
+    /// 縮影的視窗代碼（0＝還沒建好）。
     hwnd: AtomicU64,
     /// 已經套上形狀畫過一次（之前留在螢幕外，不讓使用者看到還沒畫好的樣子）。
     painted: AtomicBool,
@@ -90,10 +90,6 @@ struct GhostLook {
     tab_width: f32,
     theme: Theme,
     intent: Intent,
-    /// 縮影視窗的標題，用來找它的視窗代碼。
-    title: String,
-    /// 來源視窗不給錄影：縮影上有檔名，也不能露出來。
-    capture_hidden: bool,
     /// 來源視窗；縮影第一次畫好時叫它來把縮影搬到游標旁。
     source: ViewportId,
     shared: Arc<GhostShared>,
@@ -318,8 +314,6 @@ impl ReadmdApp {
             tab_width: drag.size.x,
             theme,
             intent,
-            title: ghost.title.clone(),
-            capture_hidden,
             source,
             shared: Arc::clone(&ghost.shared),
         };
@@ -327,17 +321,33 @@ impl ReadmdApp {
         ctx.show_viewport_deferred(ghost.viewport, ghost.builder.clone(), move |ui, _class| {
             paint_ghost(ui, &look);
         });
-        let hwnd = ghost.shared.hwnd.load(Ordering::Relaxed);
+        let mut hwnd = ghost.shared.hwnd.load(Ordering::Relaxed);
+        if hwnd == 0 {
+            // 這一幀結束時框架才真的建立它，下一幀找得到
+            let Some(found) = win32::find_own_window(&ghost.title) else {
+                ctx.request_repaint();
+                return;
+            };
+            // 還藏著的時候改成縮影該有的樣子，再顯示出來（在螢幕外）
+            win32::make_ghost(found);
+            win32::set_alpha(found, drag::ghost_alpha(intent));
+            if capture_hidden {
+                // 來源視窗不給錄影：縮影上有檔名，也不能露出來
+                win32::set_capture_hidden(found, true);
+            }
+            win32::show_inactive(found);
+            ghost.shared.hwnd.store(found, Ordering::Relaxed);
+            hwnd = found;
+            ctx.request_repaint_of(ghost.viewport);
+        }
         if ghost.intent != Some(intent) {
             ghost.intent = Some(intent);
             // 徽章要重畫。不收滑鼠的視窗要等這個程式底下的視窗都畫完才輪得到畫，
             // 而拖曳中來源視窗一直在重畫：先讓它恢復正常，畫完它自己會改回去（見 `paint_ghost`）
-            if hwnd != 0 {
-                win32::set_click_through(hwnd, false);
-            }
+            win32::set_click_through(hwnd, false);
             ctx.request_repaint_of(ghost.viewport);
         }
-        if hwnd == 0 || !ghost.shared.painted.load(Ordering::Relaxed) {
+        if !ghost.shared.painted.load(Ordering::Relaxed) {
             // 第一次還沒畫好：留在螢幕外，等它畫完再搬過來。它畫完會叫醒這個視窗；
             // 這裡不能一直要求重畫等它，萬一沒叫到，過一下再來看一次就好
             ctx.request_repaint_after(GHOST_POLL);
@@ -453,6 +463,8 @@ impl Ghost {
             .with_title(&title)
             .with_inner_size(GHOST_SIZE)
             .with_position(super::multi::OFFSCREEN)
+            // 框架建立視窗時是先顯示、再設大小和位置：不藏起來的話，會先在系統給的預設位置閃一下
+            .with_visible(false)
             .with_decorations(false)
             .with_resizable(false)
             .with_taskbar(false)
@@ -477,6 +489,8 @@ impl Ghost {
 fn paint_ghost(ui: &mut egui::Ui, look: &GhostLook) {
     let palette = look.theme.palette();
     let painter = ui.painter().clone();
+    // 露出來的範圍比畫面早一點變大（徽章變寬），先鋪滿底色才不會露出沒畫過的地方
+    painter.rect_filled(ui.max_rect(), 0.0, palette.window_bg);
     let tab = Rect::from_min_size(Pos2::ZERO, vec2(look.tab_width, TAB_HEIGHT));
     painter.rect_filled(tab, 0.0, palette.window_bg);
     painter.rect_stroke(
@@ -524,19 +538,9 @@ fn paint_ghost(ui: &mut egui::Ui, look: &GhostLook) {
     );
     painter.galley(badge.min + vec2(11.0, 4.0), caption, text);
 
-    // 這個視窗正在畫，所以一定已經建好了：第一次畫的時候找出它，改成縮影該有的樣子
-    let mut hwnd = look.shared.hwnd.load(Ordering::Relaxed);
+    let hwnd = look.shared.hwnd.load(Ordering::Relaxed);
     if hwnd == 0 {
-        let Some(found) = win32::find_own_window(&look.title) else {
-            return;
-        };
-        win32::make_ghost(found);
-        win32::set_alpha(found, drag::ghost_alpha(look.intent));
-        if look.capture_hidden {
-            win32::set_capture_hidden(found, true);
-        }
-        look.shared.hwnd.store(found, Ordering::Relaxed);
-        hwnd = found;
+        return; // 還藏著，來源視窗下一幀才會來改它的樣式
     }
     // 視窗只露出這兩塊；意圖或縮放比例變了才重設
     let scale = ui.ctx().pixels_per_point();
@@ -557,5 +561,16 @@ fn paint_ghost(ui: &mut egui::Ui, look: &GhostLook) {
     win32::set_click_through(hwnd, true);
     if !look.shared.painted.swap(true, Ordering::Relaxed) {
         ui.ctx().request_repaint_of(look.source);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 建立時就顯示的話，框架會先讓它在系統給的預設位置亮一下，才設大小和位置。
+    #[test]
+    fn a_ghost_is_created_hidden() {
+        assert_eq!(Ghost::new(1).builder.visible, Some(false));
     }
 }

@@ -158,9 +158,18 @@ pub fn move_window(hwnd: u64, x: i32, y: i32) {
     imp::move_window(hwnd as isize, x, y);
 }
 
-/// 把視窗變成拖曳縮影：可以調不透明度、不搶焦點、不上工作列。
+/// 把視窗變成拖曳縮影：可以調不透明度、不搶焦點、不上工作列，也沒有系統的標題列和開關動畫。
+/// 要在視窗還藏著的時候做。
+///
+/// 框架的「無邊框」視窗其實留著標題列的樣式，只是讓內容蓋過去；一旦套上形狀（`set_shape`），
+/// 系統就會自己把標題列畫在內容上面，縮影就會冒出一塊白邊和視窗標題。所以要把樣式真的拿掉。
 pub fn make_ghost(hwnd: u64) {
     imp::make_ghost(hwnd as isize);
+}
+
+/// 顯示視窗，不搶輸入焦點。
+pub fn show_inactive(hwnd: u64) {
+    imp::show_inactive(hwnd as isize);
 }
 
 /// 視窗要不要收滑鼠。不收的時候，游標下的視窗查詢會穿過它；
@@ -241,7 +250,8 @@ mod imp {
     };
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
+        DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmGetWindowAttribute, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW,
@@ -273,18 +283,20 @@ mod imp {
         SHOpenFolderAndSelectItems, SHParseDisplayName, SetWindowSubclass, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetWindow,
-        GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, HTCAPTION, HWND_NOTOPMOST, HWND_TOP,
-        HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, LWA_ALPHA, MB_ICONERROR, MB_OK,
-        MB_SETFOREGROUND, MessageBoxW, PostMessageW, SC_MOVE, SC_SIZE, SW_SHOWNORMAL,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        EnumWindows, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos,
+        GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTCAPTION, HWND_NOTOPMOST,
+        HWND_TOP, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, LWA_ALPHA, MB_ICONERROR,
+        MB_OK, MB_SETFOREGROUND, MessageBoxW, PostMessageW, SC_MOVE, SC_SIZE, SW_SHOWNOACTIVATE,
+        SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-        WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WM_LBUTTONUP, WM_NCCALCSIZE, WM_SYSCOMMAND,
-        WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
-        WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
+        ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WM_LBUTTONUP, WM_NCCALCSIZE,
+        WM_SYSCOMMAND, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+        WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
     };
+    use windows_sys::core::BOOL;
 
     use super::{Capture, Grip};
 
@@ -612,26 +624,36 @@ mod imp {
     }
 
     pub fn find_own_window(title: &str) -> Option<isize> {
-        let wanted: Vec<u16> = title.encode_utf16().collect();
-        let mut hwnd: HWND = null_mut();
-        // 別的行程也可能有同名的視窗，所以一個一個看，不用 FindWindowW 直接問
-        loop {
-            // SAFETY：兩個名稱都給空指標表示不篩選；從上一個找到的視窗往下找。
-            hwnd = unsafe { FindWindowExW(null_mut(), hwnd, null(), null()) };
-            if hwnd.is_null() {
-                return None;
-            }
-            // SAFETY：只查詢；緩衝區比宣告的長度多一格放結尾的 NUL。
-            let same =
-                is_ours(hwnd) && unsafe { GetWindowTextLengthW(hwnd) } == wanted.len() as i32 && {
-                    let mut text = vec![0u16; wanted.len() + 1];
-                    let len = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
-                    text[..len.max(0) as usize] == wanted[..]
-                };
-            if same {
-                return Some(hwnd as isize);
-            }
+        struct Search {
+            wanted: Vec<u16>,
+            found: Option<isize>,
         }
+
+        unsafe extern "system" fn visit(hwnd: HWND, search: LPARAM) -> BOOL {
+            // SAFETY：`search` 就是下面傳進來的那一個，列舉期間只有這裡在用。
+            let search = unsafe { &mut *(search as *mut Search) };
+            let len = search.wanted.len();
+            // SAFETY：只查詢；緩衝區比宣告的長度多一格放結尾的 NUL。
+            let same = is_ours(hwnd) && unsafe { GetWindowTextLengthW(hwnd) } == len as i32 && {
+                let mut text = vec![0u16; len + 1];
+                let copied = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
+                text[..copied.max(0) as usize] == search.wanted[..]
+            };
+            if same {
+                search.found = Some(hwnd as isize);
+            }
+            i32::from(!same)
+        }
+
+        let mut search = Search {
+            wanted: title.encode_utf16().collect(),
+            found: None,
+        };
+        // 別的行程也可能有同名的視窗，所以要一個一個看。不用 FindWindowExW 從上一個往下找：
+        // 走到一半剛好有視窗關掉就會斷，明明在的視窗也會說找不到
+        // SAFETY：`search` 活得比這次呼叫久；提早停下來時回傳值是失敗，不用管。
+        unsafe { EnumWindows(Some(visit), (&raw mut search) as LPARAM) };
+        search.found
     }
 
     fn ex_style(hwnd: HWND) -> u32 {
@@ -741,10 +763,30 @@ mod imp {
     }
 
     pub fn make_ghost(hwnd: isize) {
+        let hwnd = hwnd as HWND;
+        let frame = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         let wanted = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-        let style = ex_style(hwnd as HWND) | wanted;
+        let ex = ex_style(hwnd) & !WS_EX_WINDOWEDGE | wanted;
+        let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let no_animation: i32 = 1;
+        // SAFETY：指標只有 `no_animation`，大小照實給；視窗代碼無效時都只會失敗。
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & !frame | WS_POPUP;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+            SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, flags);
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&raw const no_animation).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    pub fn show_inactive(hwnd: isize) {
         // SAFETY：不帶指標；視窗代碼無效時只會失敗。
-        unsafe { SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, style as isize) };
+        unsafe { ShowWindow(hwnd as HWND, SW_SHOWNOACTIVATE) };
     }
 
     pub fn set_click_through(hwnd: isize, on: bool) {
@@ -913,6 +955,7 @@ mod imp {
     }
     pub fn move_window(_hwnd: isize, _x: i32, _y: i32) {}
     pub fn make_ghost(_hwnd: isize) {}
+    pub fn show_inactive(_hwnd: isize) {}
     pub fn set_click_through(_hwnd: isize, _on: bool) {}
     pub fn set_alpha(_hwnd: isize, _alpha: u8) {}
     pub fn set_shape(_hwnd: isize, _rects: &[[i32; 4]]) {}
@@ -929,20 +972,26 @@ pub(crate) struct TestWindow(pub u64);
 #[cfg(all(test, windows))]
 impl TestWindow {
     pub(crate) fn new() -> Self {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WS_POPUP;
+        Self::with("", WS_POPUP)
+    }
+
+    pub(crate) fn with(title: &str, style: u32) -> Self {
         use std::ptr::{null, null_mut};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
+        use windows_sys::Win32::UI::WindowsAndMessaging::CreateWindowExW;
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        // SAFETY：類別名稱以 NUL 結尾；其餘參數都是空的。
+        let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        // SAFETY：類別名稱和標題以 NUL 結尾；其餘參數都是空的。
         let window = unsafe {
             CreateWindowExW(
                 0,
                 class.as_ptr(),
-                null(),
-                WS_POPUP,
+                title.as_ptr(),
+                style,
                 0,
                 0,
-                10,
-                10,
+                300,
+                200,
                 null_mut(),
                 null_mut(),
                 null_mut(),
@@ -989,6 +1038,35 @@ mod tests {
         );
         assert_eq!(states[1], Some(Capture::Visible));
         assert_eq!(set_capture_hidden(hwnd, true), None, "視窗已經不在了");
+    }
+
+    /// 留著標題列樣式的話，套上形狀之後系統會把標題列畫在縮影上（白邊和「readmd-ghost」字樣）。
+    #[cfg(windows)]
+    #[test]
+    fn a_ghost_has_no_native_frame_left_to_draw() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, IsWindowVisible, WS_CAPTION,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+        };
+        let window = TestWindow::with("ghost", WS_OVERLAPPEDWINDOW);
+        let hwnd = window.0;
+        let client = || {
+            let mut rect = RECT::default();
+            // SAFETY：`rect` 是有效的可寫位置。
+            unsafe { GetClientRect(hwnd as _, &mut rect) };
+            (rect.right, rect.bottom)
+        };
+        assert_ne!(client(), (300, 200), "一開始有標題列和邊框");
+        make_ghost(hwnd);
+        assert_eq!(client(), (300, 200), "內容就是整個視窗");
+        // SAFETY：只查詢。
+        let style = |index| unsafe { GetWindowLongPtrW(hwnd as _, index) as u32 };
+        assert_eq!(style(GWL_STYLE) & (WS_CAPTION | WS_THICKFRAME), 0);
+        let wanted = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        assert_eq!(style(GWL_EXSTYLE) & wanted, wanted);
+        // SAFETY：只查詢。
+        assert_eq!(unsafe { IsWindowVisible(hwnd as _) }, 0, "還沒叫它顯示");
     }
 
     #[test]

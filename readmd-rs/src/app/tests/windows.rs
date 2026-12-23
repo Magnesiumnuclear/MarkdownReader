@@ -790,3 +790,45 @@ fn the_shell_hands_every_window_to_the_framework_each_frame() {
     assert!(drawn(FIRST_WINDOW));
     assert!(drawn(second));
 }
+
+/// 建立時就顯示的話，框架會先讓它在系統給的預設位置亮一下，才設大小和位置。
+#[test]
+fn a_new_window_stays_hidden_until_it_has_been_found() {
+    let mut window = three("hidden", &Prefs::default());
+    let id = tear_off(&mut window, "b.md");
+    let ctx = window.ctx.clone();
+    let win = window.app.windows_mut().find(|w| w.id == id).unwrap();
+    assert_eq!(win.builder.as_ref().unwrap().visible, Some(false));
+    // 同時在跑的其他測試也有編號一樣的視窗，換一個不會撞的標題
+    let probe = format!("readmd-hidden-test-{}", std::process::id());
+    win.probe_title = Some(probe.clone());
+
+    window.app.adopt_new_windows(&ctx);
+    assert_eq!(window.app.window(id).unwrap().hwnd, None, "還沒建好");
+
+    #[cfg(windows)]
+    {
+        let real = win32::TestWindow::with(&probe, 0);
+        // 照 `Shell` 的順序：第一個視窗那一輪先來找，再登記其他視窗。
+        // 不能等新視窗自己那一輪：藏著的視窗很久才輪到一次
+        ctx.set_embed_viewports(false);
+        let app = &mut window.app;
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.adopt_new_windows(ui.ctx());
+            for (_, viewport, builder) in app.child_windows() {
+                ui.ctx()
+                    .show_viewport_deferred(viewport, builder, |_, _| {});
+            }
+        });
+        ctx.set_embed_viewports(true);
+        let win = window.app.window(id).unwrap();
+        assert_eq!(win.hwnd, Some(real.0));
+        let sent = &output.viewport_output[&win.viewport].commands;
+        assert_eq!(sent.as_slice(), [ViewportCommand::Visible(true)]);
+        for win in window.app.windows_mut() {
+            win.hwnd = None;
+        }
+    }
+    #[cfg(not(windows))]
+    drop(probe);
+}

@@ -44,6 +44,7 @@ impl eframe::App for Shell {
         // 鎖只握到第一個視窗畫完：登記其他視窗時不能握著（測試用的環境會當場回呼）
         let children = {
             let mut app = lock(&self.0);
+            app.adopt_new_windows(ui.ctx());
             eframe::App::ui(&mut *app, ui, frame);
             app.child_windows()
         };
@@ -139,6 +140,9 @@ impl ReadmdApp {
             .with_title(&probe)
             .with_min_inner_size([min_w, min_h])
             .with_inner_size([config::DEFAULT_WINDOW.0, config::DEFAULT_WINDOW.1])
+            // 框架建立視窗時是先顯示、再設大小和位置：不藏起來的話，會先在系統給的預設位置閃一下。
+            // 找到它之後才顯示（見 `adopt_new_windows`）
+            .with_visible(false)
             .with_decorations(false)
             .with_icon(icons::window_icon())
             .with_drag_and_drop(true);
@@ -164,11 +168,12 @@ impl ReadmdApp {
 
     /// 框架要畫編號 `id` 的視窗。
     pub(super) fn child_ui(&mut self, id: u64, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.adopt_new_windows(&ctx);
         if !self.switch_to(id) {
             return; // 已經關了，只是框架還沒收到
         }
-        let ctx = ui.ctx().clone();
-        self.adopt_native_window(&ctx);
+        self.place_window(&ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             self.window_close_requested(&ctx);
             if self.win.id != id {
@@ -178,20 +183,37 @@ impl ReadmdApp {
         self.window_ui(ui);
     }
 
-    /// 新視窗的頭幾幀：找到它的視窗代碼、套上圓角和錄影排除，再把它從螢幕外搬到該出現的地方。
-    fn adopt_native_window(&mut self, ctx: &egui::Context) {
-        if self.win.hwnd.is_none()
-            && let Some(probe) = &self.win.probe_title
-        {
-            let Some(hwnd) = win32::find_own_window(probe) else {
-                ctx.request_repaint();
-                return;
+    /// 剛建好、還藏著的新視窗：找到視窗代碼、套上圓角和錄影排除，然後才顯示。
+    /// 藏著的視窗自己很久才輪到畫一次，所以不等它，由任何一個視窗的那一輪來做。
+    pub(super) fn adopt_new_windows(&mut self, ctx: &egui::Context) {
+        let exclude = self.prefs.exclude_from_capture;
+        let mut waiting = false;
+        for win in self.windows_mut() {
+            let Some(probe) = win.probe_title.as_ref().filter(|_| win.hwnd.is_none()) else {
+                continue;
             };
-            self.win.hwnd = Some(hwnd);
+            let Some(hwnd) = win32::find_own_window(probe) else {
+                waiting = true;
+                continue;
+            };
+            win.hwnd = Some(hwnd);
             win32::round_window(hwnd);
-            if self.prefs.exclude_from_capture {
-                self.win.capture_hidden = self.apply_capture(true).0;
+            if exclude {
+                win.capture_hidden = super::capture_of(win, true).0;
             }
+            // 用框架的指令顯示：直接叫系統顯示的話，框架以為它還藏著，之後改別的屬性會又把它藏起來
+            ctx.send_viewport_cmd_to(win.viewport, ViewportCommand::Visible(true));
+            ctx.request_repaint_of(win.viewport);
+        }
+        if waiting && !ctx.embed_viewports() {
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
+
+    /// 新視窗的頭幾幀：畫好了再把它從螢幕外搬到該出現的地方。
+    fn place_window(&mut self, ctx: &egui::Context) {
+        if self.awaiting_native_window() {
+            return;
         }
         self.win.frames = self.win.frames.saturating_add(1);
         // 第一幀已經畫在螢幕外的視窗上了，現在搬過來不會露出還沒畫的空白

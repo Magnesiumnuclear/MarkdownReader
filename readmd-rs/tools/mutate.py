@@ -641,6 +641,17 @@ MUTATIONS += [
      ['hiding_from_capture_covers_every_window_at_once']),
     ('E2 其他視窗的錄影排除推反了', 'src/app.rs', 'other.capture_hidden = capture_of(other, wanted).0;', 'other.capture_hidden = capture_of(other, !wanted).0;', APP,
      ['hiding_from_capture_covers_every_window_at_once']),
+    ('U1 新視窗建立時就顯示', 'src/app/multi.rs', '.with_visible(false)', '.with_visible(true)', APP,
+     ['a_new_window_stays_hidden_until_it_has_been_found']),
+    ('U2 找到新視窗後沒有顯示', 'src/app/multi.rs', 'ViewportCommand::Visible(true)', 'ViewportCommand::Visible(false)', APP,
+     ['a_new_window_stays_hidden_until_it_has_been_found']),
+    ('U3 縮影建立時就顯示', 'src/app/tabdrag.rs', '.with_visible(false)', '.with_visible(true)', ['--lib', 'app::tabdrag::'],
+     ['a_ghost_is_created_hidden']),
+    ('U4 縮影留著標題列樣式', 'src/win32.rs', '& !frame | WS_POPUP', '| WS_POPUP', ['--lib', 'win32::'],
+     ['a_ghost_has_no_native_frame_left_to_draw']),
+    ('U5 拿掉標題列樣式後沒叫系統重算', 'src/win32.rs',
+     'SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, flags);\n DwmSetWindowAttribute', 'DwmSetWindowAttribute', ['--lib', 'win32::'],
+     ['a_ghost_has_no_native_frame_left_to_draw']),
 ]
 
 
