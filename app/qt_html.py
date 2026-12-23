@@ -26,15 +26,12 @@ import re
 import xml.etree.ElementTree as ET
 
 from markdown.extensions import Extension
-from markdown.inlinepatterns import (
-    BACKTICK_RE,
-    BacktickInlineProcessor,
-    SimpleTagInlineProcessor,
-)
+from markdown.inlinepatterns import SimpleTagInlineProcessor
 from markdown.postprocessors import Postprocessor
 from markdown.preprocessors import Preprocessor
 from markdown.treeprocessors import Treeprocessor
 from markdown.util import AtomicString, code_escape
+from markdown.inlinepatterns import BACKTICK_RE, BacktickInlineProcessor
 
 from . import mermaid
 from .language import t
@@ -656,15 +653,15 @@ class QtRichTextExtension(Extension):
         md.treeprocessors.register(BareUrlTreeprocessor(md), "bare_url", 15)
         # 要在 fenced_code(25) 之前看到圍欄，見 MermaidPreprocessor 的說明
         md.preprocessors.register(MermaidPreprocessor(md), "mermaid_fence", 27)
+        md.treeprocessors.register(
+            QtRichTextTreeprocessor(md), "qt_rich_text", 1
+        )
         # 固定寬度的空白：圍欄程式碼(25)已經收走之後、原始 HTML(20)之前標記；
         # 註腳(50)組好之後、縮排程式碼上色(30)與 inline(20)之前拿掉
         md.preprocessors.register(_WideSpaceMarkPreprocessor(md), "wide_space_mark", 22)
         md.treeprocessors.register(_WideSpaceTreeprocessor(md), "wide_space_restore", 35)
         md.postprocessors.register(_WideSpacePostprocessor(md), "wide_space_rest", 5)
         md.inlinePatterns.register(_CodeSpanProcessor(BACKTICK_RE), "backtick", 190)
-        md.treeprocessors.register(
-            QtRichTextTreeprocessor(md), "qt_rich_text", 1
-        )
         md.registerExtension(self)
 
 
