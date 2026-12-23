@@ -7,8 +7,8 @@ use crate::config;
 use crate::document::DocumentError;
 use crate::markdown::{Align, Block, Document, Inline, NoticeKind, Style, parse_fragment};
 
-/// 歡迎頁的快速鍵表（原版 16 列，刪掉不移植的貼上、設定、釘選、返回 4 列）。
-const SHORTCUTS: [(&str, &str); 12] = [
+/// 歡迎頁的快速鍵表（原版 16 列，刪掉不移植的「貼上」；「返回」照這一版的行為寫）。
+const SHORTCUTS: [(&str, &str); 15] = [
     ("Ctrl + O", "開啟 Markdown 檔案（開在新分頁）"),
     ("Ctrl + T", "開一個空白分頁"),
     ("Ctrl + W", "關閉目前分頁；只剩一個時關閉視窗"),
@@ -20,10 +20,13 @@ const SHORTCUTS: [(&str, &str); 12] = [
     ("Ctrl + 1 … 9", "跳到第 1…8 個分頁，Ctrl + 9 跳到最後一個"),
     ("F5 / Ctrl + R", "重新載入目前檔案"),
     ("Ctrl + F", "在文件中搜尋"),
+    ("Ctrl + ,", "開啟設定"),
     ("Ctrl + D", "切換深色／淺色主題（會鎖定，不再跟隨系統）"),
+    ("Ctrl + P", "切換視窗釘選最上層"),
     ("Ctrl + + / - / 0", "放大／縮小／重設字級"),
+    ("Alt + 左方向鍵", "回到點連結之前的位置"),
     ("F11", "切換最大化"),
-    ("Esc", "先關搜尋列；沒開時同 Ctrl + W"),
+    ("Esc", "先關搜尋列或設定面板；都沒開時同 Ctrl + W"),
 ];
 
 fn notice(kind: NoticeKind, markdown: &str) -> Block {
@@ -119,7 +122,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn welcome_has_title_hint_and_twelve_shortcuts() {
+    fn welcome_has_title_hint_and_fifteen_shortcuts() {
         let doc = welcome();
         assert!(
             matches!(&doc.blocks[0], Block::PageTitle { level: 1, content } if content.text == "Markdown 閱讀器")
@@ -138,7 +141,7 @@ mod tests {
         let Block::Table { rows, .. } = &doc.blocks[3] else {
             panic!()
         };
-        assert_eq!(rows.len(), 12);
+        assert_eq!(rows.len(), 15);
         assert!(!format!("{doc:?}").contains("Ctrl + V"), "貼上不移植");
     }
 

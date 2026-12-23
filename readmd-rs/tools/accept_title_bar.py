@@ -1,11 +1,11 @@
-"""實機驗收：自己畫的標題列。
+"""實機驗收：自己畫的標題列，以及上面的返回、設定、釘選、錄影排除。
 
 用法：py -3.13 -X utf8 tools/accept_title_bar.py <readmd.exe> <文件> <資料夾> [--real-mouse]
 - 按鈕、雙擊：看視窗狀態（IsZoomed、IsIconic）、畫面顏色、行程結束。
 - 拖曳、拉邊緣（--real-mouse 才做，系統的移動迴圈看的是真正的滑鼠鍵）：看系統有沒有發出
   「開始移動或縮放視窗」的事件，以及視窗四邊各移了多少。
 不加 --real-mouse 時滑鼠動作用 PostMessage 送給視窗，不動使用者的滑鼠，但偶爾會被系統補的「滑鼠離開」打斷。
-加了就真的移動滑鼠約 10 秒：每次按下前確認游標底下是測試的視窗，發現使用者在動滑鼠就停手。
+加了就真的移動滑鼠約 20 秒：每次按下前確認游標底下是測試的視窗，發現使用者在動滑鼠就停手。
 只結束自己開的行程。
 """
 import ctypes
@@ -35,10 +35,13 @@ gdi32.GetPixel.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 gdi32.GetPixel.restype = wt.DWORD
 gdi32.DeleteDC.argtypes = gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
 user32.ReleaseDC.argtypes = [wt.HWND, ctypes.c_void_p]
+user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+user32.GetWindowDisplayAffinity.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x200, 0x201, 0x202
 MOVESIZESTART, MOVESIZEEND = 0x000A, 0x000B
-CLOSE, MAXIMIZE, MINIMIZE, THEME, FIND = (22, 66, 110, 154, 186)  # 各按鈕中心離視窗右緣幾點
+# 各按鈕中心離視窗右緣幾點
+CLOSE, MAXIMIZE, MINIMIZE, CAPTURE, PIN, THEME, SETTINGS, FIND, BACK = (22, 66, 110, 154, 186, 218, 250, 282, 346)
 
 root = Path(folder) / "title_root"
 (root / "data").mkdir(parents=True, exist_ok=True)
@@ -146,6 +149,9 @@ try:
 
     def pixel(x, y):
         """視窗畫面上一點的顏色（座標同 mouse）。"""
+        return pixels([(x, y)])[0]
+
+    def pixels(points):
         left, top, right, bottom = window_rect()
         width, height = right - left, bottom - top
         screen = user32.GetDC(None)
@@ -153,13 +159,116 @@ try:
         bitmap = gdi32.CreateCompatibleBitmap(screen, width, height)
         gdi32.SelectObject(memory, bitmap)
         user32.PrintWindow(hwnd, memory, 2)
-        px = round(x * scale) + (width if x < 0 else 0)
-        py = round(y * scale) + (height if y < 0 else 0)
-        color = gdi32.GetPixel(memory, px, py)
+        colors = [gdi32.GetPixel(memory, round(x * scale) + (width if x < 0 else 0),
+                                 round(y * scale) + (height if y < 0 else 0)) for x, y in points]
         gdi32.DeleteDC(memory)
         gdi32.DeleteObject(bitmap)
         user32.ReleaseDC(None, screen)
-        return "#%02x%02x%02x" % (color & 255, color >> 8 & 255, color >> 16 & 255)
+        return ["#%02x%02x%02x" % (c & 255, c >> 8 & 255, c >> 16 & 255) for c in colors]
+
+    def page():
+        """標題列以下的畫面：橫向每 4 點、縱向每 9 點取一個顏色，拿來比有沒有變。"""
+        width, height = (round(v / scale) for v in client())
+        return pixels([(x, y) for y in range(40, height - 40, 9) for x in range(4, width - 20, 4)])
+
+    def button(x):
+        """按鈕左上角附近的底色（避開圖示）。"""
+        return pixel(-x - 11, 10)
+
+    def topmost():
+        return bool(user32.GetWindowLongW(hwnd, -20) & 0x8)
+
+    def affinity():
+        """0 = 看得到、0x11 = 錄影和截圖裡完全沒有、1 = 一塊黑。"""
+        value = wt.DWORD()
+        user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(value))
+        return value.value
+
+    def saved(key):
+        for line in (root / "data" / "settings.ini").read_text(encoding="utf-8").splitlines():
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1]
+        return None
+
+    def switches():
+        """釘選、錄影排除、設定。開始前視窗已經被這支腳本放到最上層，所以「取消釘選」也看得出來。"""
+        off = button(PIN)
+        click(-PIN)
+        park()
+        lit = button(PIN)
+        click(-PIN)
+        check("取消釘選就不在最上層", wait(lambda: not topmost()), f"存檔 {saved('alwaysOnTop')}")
+        click(-PIN)
+        check("按釘選放到最上層", wait(topmost) and saved("alwaysOnTop") == "true", f"存檔 {saved('alwaysOnTop')}")
+        check("釘選鈕亮起來", lit != off, f"{off} → {lit}")
+
+        park()
+        spot = [(200, round(18 * scale))]
+        shown = on_screen(spot)
+        click(-CAPTURE)
+        hidden = wait(lambda: affinity() == 0x11)
+        park()
+        check("錄影與截圖擷取不到視窗", hidden and saved("excludeFromCapture") == "true",
+              f"{affinity():#x}，截圖同一點 {shown} → {on_screen(spot)}")
+        check("連這支腳本也拍不到視窗", set(pixels([(200, 18), (-300, 18), (300, 300)])) == {"#000000"})
+        click(-CAPTURE)
+        restored = wait(lambda: affinity() == 0)
+        park()
+        check("再按一次恢復", restored and on_screen(spot) == shown and saved("excludeFromCapture") == "false",
+              f"{affinity():#x} {on_screen(spot)}")
+
+        before = page()
+        click(-SETTINGS)
+        park()
+        panel = page()
+        click(-SETTINGS)
+        park()
+        check("齒輪打開設定面板", sum(a != b for a, b in zip(before, panel)) > len(before) // 50)
+        check("再按一次收起來", page() == before)
+
+    def park():
+        """滑鼠移到不會改變畫面的地方，並等動畫跑完。"""
+        if real_mouse:
+            real_move(600, 18)
+        else:
+            mouse(WM_MOUSEMOVE, 600, 18)
+        pump(0.4)
+
+    def start(path):
+        """再開一個，沿用目前存好的設定。"""
+        global proc, hwnd
+        proc = subprocess.Popen([exe, str(path)], env=env)
+        wait(lambda: window() is not None, 15)
+        hwnd = window()
+
+    def restart():
+        """設定是開著的，重新啟動就要生效；另外點連結再按返回。"""
+        settings = root / "data" / "settings.ini"
+        settings.write_text("[view]\nthemeMode=dark\n[window]\nalwaysOnTop=true\nexcludeFromCapture=true\n",
+                            encoding="utf-8")
+        text = root / "back.md"
+        text.write_text("# 甲\n\n[到底部](#底部)\n\n" + "內文。\n\n" * 120 + "## 底部\n\n到了。\n", encoding="utf-8")
+        start(text)
+        first = affinity()
+        check("啟動時就已經排除錄影", first == 0x11, f"{first:#x}")
+        check("啟動時就已經在最上層", topmost())
+        pump(1.0)
+        click(-CAPTURE)  # 恢復才拍得到，下面要比對畫面
+        check("恢復之後拍得到", wait(lambda: affinity() == 0) and pixel(200, 18) == "#0d1117", pixel(200, 18))
+        park()
+        top = page()
+        dimmed = pixels([(-BACK + dx, 18 + dy) for dy in range(-8, 9) for dx in range(-8, 9)])
+        click(57, 203)
+        park()
+        bottom = page()
+        usable = pixels([(-BACK + dx, 18 + dy) for dy in range(-8, 9) for dx in range(-8, 9)])
+        check("點連結跳到底部", bottom != top)
+        check("返回鈕變成可以按", dimmed != usable)
+        click(-BACK)
+        park()
+        check("按返回回到原來的地方", page() == top)
+        click(-CLOSE)
+        check("關閉", wait(lambda: proc.poll() is not None, 5), f"結束碼 {proc.poll()}")
 
     class INPUT(ctypes.Structure):
         class MOUSE(ctypes.Structure):
@@ -304,6 +413,10 @@ try:
     pump(0.3)
     check("按搜尋鈕開搜尋列", pixel(-300, 85) != plain, f"{plain} → {pixel(-300, 85)}")
 
+    for _ in range(2):  # 開設定面板會收起搜尋列，再按一次把面板也收起來
+        click(-SETTINGS)
+    switches()
+
     if real_mouse:
         drags()
 
@@ -316,6 +429,7 @@ try:
         pump(0.1)
     press_release(-1 / scale, 0)
     check("按最右上角的像素關閉程式", wait(lambda: proc.poll() is not None, 5), f"結束碼 {proc.poll()}")
+    restart()
 finally:
     if real_mouse:
         user32.SetCursorPos(*home)

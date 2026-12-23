@@ -30,7 +30,7 @@ pub const MIN_FONT_PT: f32 = 7.0;
 pub const MAX_FONT_PT: f32 = 30.0;
 pub const FONT_STEP_PT: f32 = 1.0;
 
-/// 行高（百分比）。
+/// 行高（名稱、百分比）。名稱是設定檔裡存的值。
 pub const LINE_HEIGHTS: [(&str, u32); 3] = [("compact", 142), ("normal", 160), ("relaxed", 188)];
 pub const DEFAULT_LINE_HEIGHT: &str = "normal";
 
@@ -50,6 +50,10 @@ pub const MIN_WINDOW: (f32, f32) = (420.0, 320.0);
 
 /// 最近關閉分頁最多記幾筆。
 pub const MAX_CLOSED_TABS: usize = 10;
+/// 「返回」最多記幾次連結跳轉。
+pub const MAX_VISITS: usize = 50;
+/// 詢問要不要開外部連結時，網址最多顯示幾個字。
+pub const MAX_SHOWN_URL: usize = 90;
 
 /// 搜尋：輸入後等多久才比對；搜尋列距內文區右緣、上緣的距離。
 pub const FIND_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -86,6 +90,14 @@ pub fn line_height_percent(name: &str) -> u32 {
         .find(|(n, _)| *n == name)
         .or_else(|| LINE_HEIGHTS.iter().find(|(n, _)| *n == DEFAULT_LINE_HEIGHT))
         .map_or(160, |(_, p)| *p)
+}
+
+/// 百分比 → 行高名稱（存設定用）。
+pub fn line_height_name(percent: u32) -> &'static str {
+    LINE_HEIGHTS
+        .iter()
+        .find(|(_, p)| *p == percent)
+        .map_or(DEFAULT_LINE_HEIGHT, |(n, _)| *n)
 }
 
 /// 設定檔讀到的字級：不是數字就用預設，超出範圍就夾回 7–30（原版會照用或閃退）。

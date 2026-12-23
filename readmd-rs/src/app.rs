@@ -19,16 +19,18 @@ use crate::document::{self, DocumentError, DocumentMeta};
 use crate::icons;
 use crate::ipc::{BurstRouter, Route};
 use crate::layout::{self, Env, Flat, Layout, Paint};
+use crate::link_dialog;
 use crate::links::{self, LinkAction, RealFs};
 use crate::markdown;
 use crate::pages;
 use crate::search::{self, FindState, Position};
 use crate::settings::{self, Prefs, Settings, ThemeMode};
-use crate::tabs::{self, ClosedTab, ClosedTabs, OpenStep};
+use crate::settings_panel::{self, Change, Switch};
+use crate::tabs::{self, ClosedTab, ClosedTabs, OpenStep, Spot, Visit, Visits};
 use crate::theme::{self, Palette, Theme};
-use crate::title_bar::{self, TitleAction, TitleBar};
+use crate::title_bar::{self, TitleAction, TitleBar, TitleState};
 use crate::watch::{self, Stamp, Watcher};
-use crate::win32::{self, Grip};
+use crate::win32::{self, Capture, Grip};
 
 /// 背景執行緒送進主執行緒的事件。
 pub enum Incoming {
@@ -115,7 +117,8 @@ struct Tab {
     layout_cost: Duration,
     scroll: f32,
     set_scroll: Option<f32>,
-    pending_ratio: Option<f32>,
+    /// 排完之後要捲到的地方。
+    pending_spot: Option<Spot>,
     pending_anchor: Option<String>,
     /// 閱讀區的「游標」：搜尋從這裡往後找第一筆。
     cursor: Position,
@@ -139,7 +142,7 @@ impl Tab {
             layout_cost: Duration::ZERO,
             scroll: 0.0,
             set_scroll: None,
-            pending_ratio: None,
+            pending_spot: None,
             pending_anchor: None,
             cursor: Position::default(),
         }
@@ -233,7 +236,15 @@ pub struct ReadmdApp {
     active: usize,
     next_id: u64,
     closed: ClosedTabs,
+    /// 點連結之前在哪裡（「返回」用）。
+    visits: Visits,
     find: FindUi,
+    /// 設定面板開著：蓋住標題列以下的全部。
+    settings_open: bool,
+    /// 正在問要不要開的外部連結。
+    confirm_link: Option<String>,
+    /// 視窗真的已經從錄影、截圖裡消失（不是只有設定開著）。
+    capture_hidden: bool,
     /// 一次性的狀態列訊息（直到下一次切換、開檔、重載）。
     status_message: Option<String>,
     hover_link: Option<String>,
@@ -285,14 +296,7 @@ impl ReadmdApp {
         let theme = theme::resolve(prefs.theme_mode, theme::system_theme());
         apply_style(ctx, theme, prefs.theme_mode == ThemeMode::System);
 
-        let watcher = prefs.auto_reload.then(|| {
-            let sender = sender.clone();
-            let ctx = ctx.clone();
-            Watcher::spawn(move || {
-                let _ = sender.send(Incoming::FilesChanged);
-                ctx.request_repaint();
-            })
-        });
+        let watcher = prefs.auto_reload.then(|| start_watcher(ctx, &sender));
 
         // Windows 上視窗的識別碼就是 HWND
         let hwnd = cc.winit_window().map(|window| u64::from(window.id()));
@@ -312,6 +316,10 @@ impl ReadmdApp {
             active: 0,
             next_id: 0,
             closed: ClosedTabs::default(),
+            visits: Visits::default(),
+            settings_open: false,
+            confirm_link: None,
+            capture_hidden: false,
             status_message: None,
             hover_link: None,
             inbox,
@@ -340,6 +348,14 @@ impl ReadmdApp {
             win32::round_window(hwnd);
         }
         app.open_initial_tabs(paths);
+        // 視窗這時還沒顯示，錄影不會錄到一瞬間
+        if app.prefs.exclude_from_capture {
+            let (hidden, message) = app.apply_capture(true);
+            app.capture_hidden = hidden;
+            if !hidden {
+                app.status_message = Some(message.to_owned());
+            }
+        }
         app
     }
 
@@ -401,7 +417,9 @@ impl ReadmdApp {
     }
 
     /// 切到某個分頁（`activate_tab`）：搜尋列開著就關掉（命中是針對舊文件算的）。
+    /// 設定面板也收起來，不然蓋住了，看起來像什麼都沒發生。
     fn activate(&mut self, index: usize) {
+        self.settings_open = false;
         if index >= self.tabs.len() || index == self.active {
             return;
         }
@@ -415,6 +433,7 @@ impl ReadmdApp {
 
     /// 新增並切到這個分頁（`_add_tab(activate=True)`）：不關搜尋列，但命中改對新文件重算。
     fn add_and_activate(&mut self, tab: Tab) {
+        self.settings_open = false;
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         self.status_message = None;
@@ -496,7 +515,7 @@ impl ReadmdApp {
         };
         let mut tab = self.deferred_tab(entry.path);
         if entry.scroll > 0.0 {
-            tab.pending_ratio = Some(entry.scroll);
+            tab.pending_spot = Some(Spot::Ratio(entry.scroll));
         }
         self.tabs.insert(index, tab);
         if index <= self.active && self.tabs.len() > 1 {
@@ -504,6 +523,36 @@ impl ReadmdApp {
         }
         self.activate(index);
         self.sync_watch();
+    }
+
+    /// 點連結要離開這裡之前：記下目前的文件和捲動位置。
+    fn remember_place(&mut self) {
+        let tab = &self.tabs[self.active];
+        let Some(path) = tab.path.clone() else {
+            return;
+        };
+        let settled = tab.layout.as_ref().is_some_and(Layout::is_done);
+        let max = tab.max_scroll(self.view_rect.height());
+        let spot = Spot::new(tab.scroll, max, settled);
+        self.visits.push(Visit { path, spot });
+    }
+
+    /// 回到點連結之前的地方（`go_back`）；那個分頁已經關掉就重開。
+    fn go_back(&mut self) {
+        let tab = &self.tabs[self.active];
+        let max = tab.max_scroll(self.view_rect.height());
+        let here = tab.layout.as_ref().and(tab.path.as_deref());
+        let here = here.map(tabs::normcase);
+        let Some(visit) = self.visits.back(|visit| {
+            here.as_deref() == Some(tabs::normcase(&visit.path).as_str())
+                && (visit.spot.resolve(max) - tab.scroll).abs() < 1.0
+        }) else {
+            return;
+        };
+        self.open_path(&visit.path, None);
+        let tab = &mut self.tabs[self.active];
+        tab.pending_anchor = None;
+        tab.pending_spot = Some(visit.spot);
     }
 
     fn sync_watch(&mut self) {
@@ -581,15 +630,14 @@ impl ReadmdApp {
         let was_stale = tab.stale;
         let ratio = was_stale.then(|| tab.scroll_ratio(self.view_rect.height()));
         self.load_tab(index);
-        let ratio = ratio.filter(|r| *r > 0.0);
-        if let Some(ratio) = ratio {
-            self.tabs[index].pending_ratio = Some(ratio);
+        let tab = &mut self.tabs[index];
+        if let Some(ratio) = ratio.filter(|r| *r > 0.0) {
+            tab.pending_spot.get_or_insert(Spot::Ratio(ratio));
         }
-        // 原版渲染完會重算搜尋並跳到第一筆；要還原捲動比例或跳到錨點的，那兩個後做、會蓋過跳轉
+        // 原版渲染完會重算搜尋並跳到第一筆；要還原捲動位置或跳到錨點的，那兩個後做、會蓋過跳轉
         if self.find.visible {
-            let tab = &mut self.tabs[index];
             tab.cursor = Position::default();
-            let jump = ratio.is_none() && tab.pending_anchor.is_none();
+            let jump = tab.pending_spot.is_none() && tab.pending_anchor.is_none();
             self.recompute_find(jump);
         }
     }
@@ -604,7 +652,7 @@ impl ReadmdApp {
         self.status_message = None;
         self.load_tab(index);
         if ratio > 0.0 {
-            self.tabs[index].pending_ratio = Some(ratio);
+            self.tabs[index].pending_spot = Some(Spot::Ratio(ratio));
         }
         self.after_rerender();
         self.clear_images();
@@ -656,7 +704,7 @@ impl ReadmdApp {
                             // 讀失敗就保留舊內容（下面），所以這裡用已經讀到的這份，不再讀第二次
                             self.apply_loaded(index, &path, current, Ok(loaded));
                             if ratio > 0.0 {
-                                self.tabs[index].pending_ratio = Some(ratio);
+                                self.tabs[index].pending_spot = Some(Spot::Ratio(ratio));
                             }
                             reloaded_active = true;
                         }
@@ -749,10 +797,22 @@ impl ReadmdApp {
             egui::Theme::Dark => Theme::Dark,
             egui::Theme::Light => Theme::Light,
         });
-        let wanted = theme::resolve(ThemeMode::System, reported.or_else(theme::system_theme));
+        // 登錄檔優先：鎖定過深淺色再改回跟隨系統時，視窗系統回報的還是鎖定時的顏色
+        let wanted = theme::resolve(ThemeMode::System, theme::system_theme().or(reported));
         if wanted != self.theme {
             self.set_theme(ctx, wanted);
         }
+    }
+
+    fn save_prefs(&mut self) {
+        self.prefs.write(&mut self.settings);
+        let _ = self.settings.save();
+    }
+
+    fn set_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        self.prefs.theme_mode = mode;
+        self.save_prefs();
+        self.set_theme(ctx, theme::resolve(mode, theme::system_theme()));
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, theme: Theme) {
@@ -767,9 +827,114 @@ impl ReadmdApp {
             return;
         }
         self.prefs.font_pt = pt;
-        self.settings.set(settings::KEY_FONT_SIZE, pt as u32);
-        let _ = self.settings.save();
+        self.save_prefs();
         self.after_rerender();
+    }
+
+    fn set_auto_reload(&mut self, ctx: &egui::Context, on: bool) {
+        self.prefs.auto_reload = on;
+        self.watcher = on.then(|| start_watcher(ctx, &self.sender));
+        self.watch_retry_at = None;
+        self.sync_watch();
+    }
+
+    fn set_restore_tabs(&mut self, on: bool) {
+        self.prefs.restore_tabs = on;
+        if !on {
+            self.settings.remove(settings::KEY_OPEN_TABS);
+            self.settings.remove(settings::KEY_ACTIVE_TAB);
+        }
+    }
+
+    fn set_always_on_top(&mut self, ctx: &egui::Context, on: bool) {
+        self.prefs.always_on_top = on;
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if on {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        }));
+    }
+
+    /// 讓錄影、截圖擷取不到視窗（或恢復），回傳（真的藏起來了嗎、要告訴使用者的話）。
+    fn apply_capture(&self, hidden: bool) -> (bool, &'static str) {
+        let actual = self
+            .hwnd
+            .and_then(|hwnd| win32::set_capture_hidden(hwnd, hidden));
+        capture_outcome(hidden, actual)
+    }
+
+    /// 標題列的攝影機鈕。開了卻沒生效時按鈕不亮、設定也不寫：使用者正要開始錄影，
+    /// 以為藏起來了其實沒有，比按了沒反應更糟。
+    fn toggle_capture(&mut self) {
+        let wanted = !self.capture_hidden;
+        let (hidden, message) = self.apply_capture(wanted);
+        self.capture_hidden = hidden;
+        self.status_message = Some(message.to_owned());
+        if hidden == wanted {
+            self.prefs.exclude_from_capture = hidden;
+            self.save_prefs();
+        }
+    }
+
+    // ------------------------------------------------------------ 設定面板
+
+    fn toggle_settings(&mut self) {
+        if !self.settings_open && self.find.visible {
+            self.close_find();
+        }
+        self.settings_open = !self.settings_open;
+        self.hover_link = None;
+    }
+
+    fn settings_panel(&mut self, ui: &mut egui::Ui) {
+        let shown = settings_panel::show(ui, self.theme.palette(), &self.prefs);
+        self.scrollbar = shown.scrollbar;
+        if let Some(change) = shown.change {
+            self.apply_change(ui.ctx(), change);
+        }
+    }
+
+    fn apply_change(&mut self, ctx: &egui::Context, change: Change) {
+        match change {
+            Change::Close => self.settings_open = false,
+            Change::Theme(mode) => self.set_theme_mode(ctx, mode),
+            Change::FontStep(step) => self.set_font(self.prefs.font_pt + step),
+            Change::LineHeight(percent) => {
+                self.prefs.line_height_percent = percent;
+                self.save_prefs();
+                self.after_rerender();
+            }
+            Change::ContentWidth(width) => {
+                self.prefs.content_width = width;
+                self.save_prefs();
+            }
+            Change::Switch(switch, on) => {
+                match switch {
+                    Switch::AutoReload => self.set_auto_reload(ctx, on),
+                    Switch::AlwaysOnTop => self.set_always_on_top(ctx, on),
+                    Switch::StatusBar => self.prefs.status_visible = on,
+                    Switch::ConfirmLinks => self.prefs.confirm_links = on,
+                    Switch::RestoreTabs => self.set_restore_tabs(on),
+                }
+                self.save_prefs();
+            }
+            Change::Reset => self.reset_settings(ctx),
+        }
+    }
+
+    /// 恢復預設值（`reset_settings`）。錄影排除不在面板上，照原版不動它，免得正在錄影時突然現形。
+    fn reset_settings(&mut self, ctx: &egui::Context) {
+        self.prefs = Prefs {
+            exclude_from_capture: self.prefs.exclude_from_capture,
+            ..Prefs::default()
+        };
+        self.set_auto_reload(ctx, self.prefs.auto_reload);
+        self.set_always_on_top(ctx, self.prefs.always_on_top);
+        self.set_restore_tabs(self.prefs.restore_tabs);
+        self.set_find_options(self.prefs.find);
+        // 這裡面會存檔並重新渲染
+        self.set_theme_mode(ctx, self.prefs.theme_mode);
+        self.status_message = Some("已恢復預設設定".to_owned());
     }
 
     // ------------------------------------------------------------ 搜尋
@@ -779,6 +944,7 @@ impl ReadmdApp {
     }
 
     fn show_find(&mut self, ctx: &egui::Context) {
+        self.settings_open = false;
         let selected = self
             .selection
             .lock()
@@ -833,17 +999,44 @@ impl ReadmdApp {
         } else {
             options.whole_words = !options.whole_words;
         }
+        self.set_find_options(options);
+        self.goto_current = true;
+        self.save_prefs();
+    }
+
+    fn set_find_options(&mut self, options: search::SearchOptions) {
+        self.prefs.find = options;
         let flat = self.units();
         let anchor = self.tabs[self.active].cursor;
         self.find
             .state
             .set_options(options, flat.units.iter().map(String::as_str), anchor);
-        self.goto_current = true;
-        self.settings
-            .set(settings::KEY_FIND_CASE, options.case_sensitive);
-        self.settings
-            .set(settings::KEY_FIND_WHOLE, options.whole_words);
-        let _ = self.settings.save();
+    }
+}
+
+/// 檔案有變動時通知主執行緒。
+fn start_watcher(ctx: &egui::Context, sender: &Sender<Incoming>) -> Watcher {
+    let sender = sender.clone();
+    let ctx = ctx.clone();
+    Watcher::spawn(move || {
+        let _ = sender.send(Incoming::FilesChanged);
+        ctx.request_repaint();
+    })
+}
+
+/// 切換錄影排除的結果：（真的藏起來了嗎、狀態列要怎麼說）。`actual` 是設定之後讀回來的狀態。
+fn capture_outcome(wanted: bool, actual: Option<Capture>) -> (bool, &'static str) {
+    match (wanted, actual) {
+        (false, _) => (false, "已恢復：錄影與截圖可以擷取本程式的視窗"),
+        (true, Some(Capture::Hidden)) => (
+            true,
+            "已排除於錄影擷取：錄影、截圖與螢幕分享都看不到本程式的視窗",
+        ),
+        (true, Some(Capture::Black)) => (
+            true,
+            "已排除於錄影擷取：這版 Windows 只能讓錄到的視窗變成一塊黑（Windows 10 2004 以上才能完全隱藏）",
+        ),
+        (true, Some(Capture::Visible) | None) => (false, "無法排除於錄影擷取：這個系統不支援"),
     }
 }
 
@@ -853,9 +1046,12 @@ impl ReadmdApp {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Action {
     Open,
+    Back,
     Reload,
     Find,
+    Settings,
     Theme,
+    Pin,
     FontUp,
     FontDown,
     FontReset,
@@ -884,7 +1080,13 @@ enum ScrollKey {
 
 const FIND_INPUT: &str = "readmd-find-input";
 
-fn collect_actions(ctx: &egui::Context, find_visible: bool, find_focused: bool) -> Vec<Action> {
+/// `reading`：看得到文件（設定面板沒開著），方向鍵、空白鍵才拿來捲動。
+fn collect_actions(
+    ctx: &egui::Context,
+    find_visible: bool,
+    find_focused: bool,
+    reading: bool,
+) -> Vec<Action> {
     let ctrl = Modifiers::COMMAND;
     let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
     let mut actions = Vec::new();
@@ -904,7 +1106,10 @@ fn collect_actions(ctx: &egui::Context, find_visible: bool, find_focused: bool) 
         take(ctrl, Key::R, Action::Reload);
         take(Modifiers::NONE, Key::F5, Action::Reload);
         take(ctrl, Key::F, Action::Find);
+        take(ctrl, Key::Comma, Action::Settings);
         take(ctrl, Key::D, Action::Theme);
+        take(ctrl, Key::P, Action::Pin);
+        take(Modifiers::ALT, Key::ArrowLeft, Action::Back);
         take(ctrl, Key::Plus, Action::FontUp);
         take(ctrl, Key::Equals, Action::FontUp);
         take(ctrl, Key::Minus, Action::FontDown);
@@ -936,7 +1141,7 @@ fn collect_actions(ctx: &egui::Context, find_visible: bool, find_focused: bool) 
             take(Modifiers::NONE, Key::Enter, Action::FindStep(true));
         }
         take(Modifiers::NONE, Key::Escape, Action::Escape);
-        if !find_focused {
+        if reading && !find_focused {
             take(
                 Modifiers::NONE,
                 Key::ArrowUp,
@@ -986,24 +1191,21 @@ impl ReadmdApp {
                     ctx.request_repaint();
                 });
             }
+            Action::Back => self.go_back(),
             Action::Reload => self.reload(),
             Action::Find => self.show_find(ctx),
-            Action::Theme => {
-                let theme = self.theme.other();
-                self.prefs.theme_mode = theme.mode();
-                self.settings
-                    .set(settings::KEY_THEME_MODE, theme.mode().as_str());
-                let _ = self.settings.save();
-                self.set_theme(ctx, theme);
+            Action::Settings => self.toggle_settings(),
+            Action::Theme => self.set_theme_mode(ctx, self.theme.other().mode()),
+            Action::Pin => {
+                self.set_always_on_top(ctx, !self.prefs.always_on_top);
+                self.save_prefs();
             }
             Action::FontUp => self.set_font(self.prefs.font_pt + config::FONT_STEP_PT),
             Action::FontDown => self.set_font(self.prefs.font_pt - config::FONT_STEP_PT),
             Action::FontReset => self.set_font(config::DEFAULT_FONT_PT),
             Action::ToggleStatus => {
                 self.prefs.status_visible = !self.prefs.status_visible;
-                self.settings
-                    .set(settings::KEY_STATUS_VISIBLE, self.prefs.status_visible);
-                let _ = self.settings.save();
+                self.save_prefs();
             }
             Action::Maximize => ctx.send_viewport_cmd(ViewportCommand::Maximized(!self.maximized)),
             Action::NewTab => self.new_tab(),
@@ -1014,7 +1216,9 @@ impl ReadmdApp {
                 }
             }
             Action::Escape => {
-                if self.find.visible {
+                if self.settings_open {
+                    self.settings_open = false;
+                } else if self.find.visible {
                     self.close_find();
                 } else {
                     self.close_tab(ctx, self.active);
@@ -1084,14 +1288,25 @@ impl ReadmdApp {
             (Content::Welcome, _) | (_, None) => config::APP_DISPLAY_NAME.to_owned(),
             (_, Some(path)) => tabs::display_name(path),
         };
-        let Some(action) = self.title_bar.show(ui, self.theme, &title, self.maximized) else {
+        let state = TitleState {
+            title: &title,
+            maximized: self.maximized,
+            can_go_back: !self.visits.is_empty(),
+            pinned: self.prefs.always_on_top,
+            capture_hidden: self.capture_hidden,
+        };
+        let Some(action) = self.title_bar.show(ui, self.theme, state) else {
             return;
         };
         let ctx = ui.ctx().clone();
         match action {
+            TitleAction::Back => self.run_action(&ctx, Action::Back),
             TitleAction::Open => self.run_action(&ctx, Action::Open),
             TitleAction::Find => self.run_action(&ctx, Action::Find),
+            TitleAction::Settings => self.run_action(&ctx, Action::Settings),
             TitleAction::ToggleTheme => self.run_action(&ctx, Action::Theme),
+            TitleAction::TogglePin => self.run_action(&ctx, Action::Pin),
+            TitleAction::ToggleCapture => self.toggle_capture(),
             TitleAction::ToggleMaximize => self.run_action(&ctx, Action::Maximize),
             TitleAction::Minimize => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
             // 關整個視窗；關分頁是 Ctrl+W 和分頁上的叉
@@ -1416,10 +1631,10 @@ impl ReadmdApp {
             _ => true,
         };
         if rebuild {
-            if tab.layout.is_some() && tab.pending_ratio.is_none() {
+            if tab.layout.is_some() && tab.pending_spot.is_none() {
                 let ratio = tab.scroll_ratio(view_h);
                 if ratio > 0.0 {
-                    tab.pending_ratio = Some(ratio);
+                    tab.pending_spot = Some(Spot::Ratio(ratio));
                 }
             }
             tab.color_later = tab.color_later
@@ -1448,8 +1663,8 @@ impl ReadmdApp {
         };
         if !layout.is_done() {
             let first = layout.items.is_empty();
-            // 要還原捲動比例時一次排完（否則捲軸長度不對）；要跳錨點時排到錨點出現為止
-            let budget = if tab.pending_ratio.is_some() {
+            // 要還原捲動位置時一次排完（否則捲軸長度不對）；要跳錨點時排到錨點出現為止
+            let budget = if tab.pending_spot.is_some() {
                 Duration::from_secs(60)
             } else if first {
                 FIRST_BUDGET
@@ -1472,7 +1687,7 @@ impl ReadmdApp {
             ctx.fonts_mut(|fonts| {
                 layout.advance(fonts, &flat, &mut env, budget);
                 if let Some(anchor) = tab.pending_anchor.as_deref() {
-                    while !layout.is_done() && !layout.anchors.contains_key(anchor) {
+                    while anchor_offset(layout, anchor, view_h).is_none() && !layout.is_done() {
                         layout.advance(fonts, &flat, &mut env, Duration::from_millis(50));
                     }
                 }
@@ -1489,15 +1704,16 @@ impl ReadmdApp {
             ctx.request_repaint();
         }
         if layout.is_done()
-            && let Some(ratio) = tab.pending_ratio.take()
+            && let Some(spot) = tab.pending_spot.take()
         {
-            tab.set_scroll = Some(ratio * (layout.height() - view_h).max(0.0));
+            tab.set_scroll = Some(spot.resolve((layout.height() - view_h).max(0.0)));
         }
-        if let Some(anchor) = tab.pending_anchor.clone() {
-            if let Some(&y) = layout.anchors.get(&anchor) {
-                tab.set_scroll = Some(y);
-                tab.pending_anchor = None;
-            } else if layout.is_done() {
+        if let Some(anchor) = tab.pending_anchor.as_deref() {
+            let offset = anchor_offset(layout, anchor, view_h);
+            if offset.is_some() {
+                tab.set_scroll = offset;
+            }
+            if offset.is_some() || layout.is_done() {
                 tab.pending_anchor = None;
             }
         }
@@ -1668,11 +1884,18 @@ impl ReadmdApp {
             return;
         };
         match links::classify(&href, base_dir.as_deref(), &RealFs) {
+            LinkAction::External(url) if self.prefs.confirm_links => self.confirm_link = Some(url),
             LinkAction::External(url) => {
                 win32::shell_open(&url);
             }
-            LinkAction::Anchor(anchor) => self.tabs[self.active].pending_anchor = Some(anchor),
-            LinkAction::OpenDocument { path, anchor } => self.open_path(&path, Some(anchor)),
+            LinkAction::Anchor(anchor) => {
+                self.remember_place();
+                self.tabs[self.active].pending_anchor = Some(anchor);
+            }
+            LinkAction::OpenDocument { path, anchor } => {
+                self.remember_place();
+                self.open_path(&path, Some(anchor));
+            }
             LinkAction::OpenWithSystem(path) => {
                 win32::shell_open(&path.to_string_lossy());
             }
@@ -1680,6 +1903,22 @@ impl ReadmdApp {
                 self.status_message = Some(format!("找不到連結目標：{path}"))
             }
         }
+    }
+
+    /// 問要不要開外部連結（設定裡的「開啟前詢問」）。
+    fn link_dialog(&mut self, ctx: &egui::Context) {
+        let Some(url) = &self.confirm_link else {
+            return;
+        };
+        let Some(open) = link_dialog::show(ctx, self.theme.palette(), url) else {
+            return;
+        };
+        if open {
+            win32::shell_open(url);
+        } else {
+            self.status_message = Some(format!("已取消開啟連結：{url}"));
+        }
+        self.confirm_link = None;
     }
 
     // ------------------------------------------------------------ 搜尋列
@@ -1821,7 +2060,15 @@ impl ReadmdApp {
     }
 }
 
-const SCROLLBAR_SPACE: f32 = 10.0;
+/// 錨點要捲到哪裡，最遠到文件底部。後面還沒排到夠捲到那裡時是 `None`（排完還是 `None` 就是沒有這個錨點）。
+fn anchor_offset(layout: &Layout, anchor: &str, view_h: f32) -> Option<f32> {
+    let y = *layout.anchors.get(anchor)?;
+    let max = (layout.height() - view_h).max(0.0);
+    (y <= max || layout.is_done()).then_some(y.min(max))
+}
+
+/// 捲軸占的寬度。
+pub(crate) const SCROLLBAR_SPACE: f32 = 10.0;
 
 enum FindAction {
     Input,
@@ -1861,9 +2108,13 @@ impl eframe::App for ReadmdApp {
                 tab.key = None;
             }
         }
-        let find_focused = ctx.memory(|m| m.has_focus(Id::unique(FIND_INPUT)));
-        for action in collect_actions(&ctx, self.find.visible, find_focused) {
-            self.run_action(&ctx, action);
+        // 正在問要不要開連結時，按鍵都留給對話框
+        if self.confirm_link.is_none() {
+            let find_focused = ctx.memory(|m| m.has_focus(Id::unique(FIND_INPUT)));
+            let reading = !self.settings_open;
+            for action in collect_actions(&ctx, self.find.visible, find_focused, reading) {
+                self.run_action(&ctx, action);
+            }
         }
         self.handle_drops(&ctx);
         self.ensure_active_loaded(&ctx);
@@ -1872,11 +2123,15 @@ impl eframe::App for ReadmdApp {
         ui.painter()
             .rect_filled(window, 0.0, self.theme.palette().window_bg);
         self.title_bar(ui);
-        self.tab_bar(ui);
-        if self.prefs.status_visible {
-            self.status_bar(ui);
+        if self.settings_open {
+            self.settings_panel(ui);
+        } else {
+            self.tab_bar(ui);
+            if self.prefs.status_visible {
+                self.status_bar(ui);
+            }
+            self.reading_area(ui, now);
         }
-        self.reading_area(ui, now);
         if !self.maximized
             && let Some(grip) = title_bar::resize_edges(ui, window, self.scrollbar)
         {
@@ -1886,6 +2141,7 @@ impl eframe::App for ReadmdApp {
             self.burst.start_batch(Instant::now());
         }
         self.find_bar(&ctx, now);
+        self.link_dialog(&ctx);
         self.remember_geometry(&ctx);
         self.atlas_fill = ctx.fonts(|f| f.font_atlas_fill_ratio());
     }
@@ -2370,6 +2626,11 @@ fn apply_style(ctx: &egui::Context, theme: Theme, follow_system: bool) {
             bar_inner_margin: 2.0,
             bar_outer_margin: 2.0,
             foreground_color: false,
+            // 捲到底就停，不要衝過頭再彈回來（原版也不會）
+            kinetic: egui::style::KineticScrollStyle {
+                rubber_band: false,
+                ..Default::default()
+            },
             ..egui::style::ScrollStyle::solid()
         };
         style.interaction.selectable_labels = true;
@@ -2388,6 +2649,499 @@ fn apply_style(ctx: &egui::Context, theme: Theme, follow_system: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 不開視窗、照著真的流程跑主程式：送按鍵和滑鼠，看畫出來的字和程式的狀態。
+    struct Window {
+        ctx: egui::Context,
+        app: ReadmdApp,
+        frame: eframe::Frame,
+        time: f64,
+        shapes: Vec<egui::Shape>,
+        commands: Vec<ViewportCommand>,
+        folder: PathBuf,
+        height: f32,
+        /// 視窗系統回報的深淺色。
+        system_theme: Option<egui::Theme>,
+    }
+
+    impl Window {
+        /// `files` 是（檔名、內容），開第一個。`name` 是測試專用的資料夾名稱。
+        fn open(name: &str, files: &[(&str, &str)], prefs: &Prefs) -> Self {
+            let folder =
+                std::env::temp_dir().join(format!("readmd-app-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            for (file, text) in files {
+                std::fs::write(folder.join(file), text).unwrap();
+            }
+            let mut settings = Settings::in_memory();
+            prefs.write(&mut settings);
+            let (sender, inbox) = std::sync::mpsc::channel();
+            let ctx = egui::Context::default();
+            let startup = Startup {
+                paths: vec![folder.join(files[0].0)],
+                settings,
+                inbox,
+                sender,
+                server: None,
+            };
+            let app = ReadmdApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), startup);
+            let mut window = Self {
+                ctx,
+                app,
+                frame: eframe::Frame::_new_kittest(),
+                time: 0.0,
+                shapes: Vec::new(),
+                commands: Vec::new(),
+                folder,
+                height: 760.0,
+                system_theme: None,
+            };
+            window.settle();
+            window
+        }
+
+        fn step(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(980.0, self.height))),
+                time: Some(self.time),
+                system_theme: self.system_theme,
+                events,
+                ..Default::default()
+            };
+            let Self {
+                ctx, app, frame, ..
+            } = self;
+            let mut output = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                eframe::App::logic(app, &ctx, frame);
+                eframe::App::ui(app, ui, frame);
+            });
+            output.textures_delta.clear();
+            self.shapes = output.shapes.into_iter().map(|s| s.shape).collect();
+            self.commands = output
+                .viewport_output
+                .into_values()
+                .flat_map(|viewport| viewport.commands)
+                .collect();
+        }
+
+        /// 跑幾幀，讓讀檔、排版、捲動都到位。
+        fn settle(&mut self) {
+            for _ in 0..4 {
+                self.step(vec![]);
+            }
+        }
+
+        fn key(&mut self, modifiers: Modifiers, key: Key) {
+            self.step(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+            let commands = std::mem::take(&mut self.commands);
+            self.settle();
+            self.commands = commands;
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.press_and_release(pos);
+            let commands = std::mem::take(&mut self.commands);
+            self.settle();
+            self.commands = commands;
+        }
+
+        /// 按一下，不等捲動、排版到位。
+        fn press_and_release(&mut self, pos: Pos2) {
+            self.time += 1.0; // 和上一次點擊隔開
+            self.step(vec![egui::Event::PointerMoved(pos)]);
+            let mut commands = Vec::new();
+            for pressed in [true, false] {
+                self.step(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+                commands.append(&mut self.commands);
+            }
+            self.commands = commands;
+        }
+
+        /// 畫面上剛好寫著這段字的地方。
+        fn find(&self, text: &str) -> Option<Rect> {
+            self.shapes.iter().find_map(|shape| match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+        }
+
+        fn click_text(&mut self, text: &str) {
+            let rect = self.find(text);
+            let rect = rect.unwrap_or_else(|| panic!("畫面上沒有「{text}」"));
+            self.click(rect.center());
+        }
+
+        /// 點標題列的按鈕（`from_right`：中心離視窗右緣幾點）。
+        fn click_title(&mut self, from_right: f32) {
+            self.click(pos2(980.0 - from_right, 18.0));
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.app.tabs.iter().map(Tab::display_name).collect()
+        }
+
+        fn current(&self) -> (String, f32) {
+            let tab = &self.app.tabs[self.app.active];
+            (tab.display_name(), tab.scroll)
+        }
+
+        fn saved(&self) -> Prefs {
+            Prefs::read(&self.app.settings)
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    const PIN: f32 = 186.0;
+    const CAPTURE: f32 = 154.0;
+    const SETTINGS: f32 = 250.0;
+    const BACK: f32 = 346.0;
+
+    /// 頁首有三個連結、底部有一個，中間很長。
+    fn long_document() -> String {
+        let filler = "內文。\n\n".repeat(120);
+        format!(
+            "# 甲\n\n[到底部](#底部)\n\n[不存在的標題](#沒有)\n\n[開乙](b.md)\n\n{filler}\
+             ## 底部\n\n[從底部開乙](b.md)\n"
+        )
+    }
+
+    fn two_documents(name: &str) -> Window {
+        let long = long_document();
+        let files = [("a.md", long.as_str()), ("b.md", "# 乙\n\n短短的一篇。\n")];
+        Window::open(name, &files, &Prefs::default())
+    }
+
+    #[test]
+    fn back_returns_to_where_the_link_was_clicked() {
+        let mut window = two_documents("back");
+        window.click_title(BACK);
+        window.key(Modifiers::ALT, Key::ArrowLeft);
+        assert_eq!(window.current(), ("a.md".to_owned(), 0.0), "還沒點過連結");
+
+        // 同一份文件裡的錨點
+        window.click_text("到底部");
+        let bottom = window.current().1;
+        assert!(bottom > 2000.0, "{bottom}");
+        window.click_title(BACK);
+        assert_eq!(window.current(), ("a.md".to_owned(), 0.0));
+        assert!(window.app.visits.is_empty());
+
+        // 開到另一個分頁；原本的分頁關掉了也回得去
+        window.click_text("到底部");
+        window.click_text("從底部開乙");
+        assert_eq!(window.current(), ("b.md".to_owned(), 0.0));
+        window.app.close_tab(&window.ctx.clone(), 0);
+        window.settle();
+        assert_eq!(window.names(), ["b.md"]);
+        window.key(Modifiers::ALT, Key::ArrowLeft);
+        let (name, scroll) = window.current();
+        assert_eq!(name, "a.md");
+        assert!((scroll - bottom).abs() < 1.0, "{scroll}，離開時在 {bottom}");
+        assert_eq!(window.names(), ["b.md", "a.md"]);
+        window.key(Modifiers::ALT, Key::ArrowLeft);
+        assert_eq!(window.current(), ("a.md".to_owned(), 0.0), "再往前一個");
+    }
+
+    #[test]
+    fn jumping_near_the_end_stops_at_the_bottom_at_once() {
+        let mut window = two_documents("bottom");
+        window.press_and_release(window.find("到底部").unwrap().center());
+        // 從看得到底部的第一幀起就不再動
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            window.step(vec![]);
+            seen.extend(window.find("從底部開乙"));
+        }
+        assert!(seen.len() >= 6, "{seen:?}");
+        let after = seen[0];
+        assert!(seen.iter().all(|rect| *rect == after), "{seen:?}");
+        let tab = &window.app.tabs[0];
+        let max = tab.max_scroll(window.app.view_rect.height());
+        assert!((tab.scroll - max).abs() < 1.0, "{} / {max}", tab.scroll);
+        // 最後一段離視窗底部只有文件的下邊距：沒有捲過頭
+        assert!(
+            window.app.view_rect.bottom() - after.bottom() < 60.0,
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn trackpads_do_not_pull_the_page_past_its_edge() {
+        let mut window = two_documents("trackpad");
+        let before = window.find("到底部").unwrap();
+        window.step(vec![egui::Event::PointerMoved(before.center())]);
+        for phase in [egui::TouchPhase::Start, egui::TouchPhase::Move] {
+            window.step(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 60.0),
+                phase,
+                source: egui::MouseWheelSource::Trackpad,
+                modifiers: Modifiers::NONE,
+            }]);
+            window.step(vec![]);
+            assert_eq!(window.find("到底部"), Some(before));
+        }
+    }
+
+    #[test]
+    fn back_ignores_links_that_went_nowhere() {
+        let mut window = two_documents("back-nowhere");
+        window.click_text("開乙");
+        window.app.activate(0);
+        window.settle();
+        window.click_text("不存在的標題");
+        assert_eq!(
+            window
+                .app
+                .visits
+                .back(|_| false)
+                .map(|v| v.path.ends_with("a.md")),
+            Some(true)
+        );
+        // 捲到別處後點不存在的標題，再返回：那一筆就是現在這裡，直接回到更早的地方
+        window.key(Modifiers::NONE, Key::End);
+        window.app.remember_place();
+        window.click_title(BACK);
+        assert_eq!(window.current(), ("a.md".to_owned(), 0.0));
+    }
+
+    #[test]
+    fn pinning_tells_the_window_and_is_saved() {
+        let mut window = two_documents("pin");
+        window.click_title(PIN);
+        let level = |on| ViewportCommand::WindowLevel(on);
+        let commands = &window.commands;
+        assert!(
+            commands.contains(&level(egui::WindowLevel::AlwaysOnTop)),
+            "{commands:?}"
+        );
+        assert!(window.saved().always_on_top);
+        window.key(Modifiers::COMMAND, Key::P);
+        let commands = &window.commands;
+        assert!(
+            commands.contains(&level(egui::WindowLevel::Normal)),
+            "{commands:?}"
+        );
+        assert!(!window.saved().always_on_top);
+    }
+
+    #[test]
+    fn capture_switch_never_claims_more_than_the_system_did() {
+        assert!(capture_outcome(true, Some(Capture::Hidden)).0);
+        let black = capture_outcome(true, Some(Capture::Black));
+        assert!(black.0 && black.1.contains("一塊黑"));
+        for failed in [Some(Capture::Visible), None] {
+            let (hidden, message) = capture_outcome(true, failed);
+            assert!(!hidden && message.starts_with("無法排除"), "{message}");
+        }
+        assert!(!capture_outcome(false, Some(Capture::Visible)).0);
+        // 沒有真的視窗，一定失敗：按鈕不亮、不寫設定、狀態列說明
+        let mut window = two_documents("capture");
+        window.click_title(CAPTURE);
+        assert!(!window.app.capture_hidden && !window.saved().exclude_from_capture);
+        assert!(window.find("無法排除於錄影擷取：這個系統不支援").is_some());
+        // 上次存的是開著、這次沒生效：按鈕不亮，但不把存好的設定改掉
+        window.app.prefs.exclude_from_capture = true;
+        window.app.save_prefs();
+        window.click_title(CAPTURE);
+        assert!(!window.app.capture_hidden && window.saved().exclude_from_capture);
+        // 已經藏起來的，按一下恢復
+        window.app.capture_hidden = true;
+        window.app.prefs.exclude_from_capture = true;
+        window.click_title(CAPTURE);
+        assert!(!window.app.capture_hidden && !window.saved().exclude_from_capture);
+        assert!(
+            window
+                .find("已恢復：錄影與截圖可以擷取本程式的視窗")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn settings_panel_covers_the_page_and_closes_again() {
+        let mut window = two_documents("panel");
+        let link = "到底部";
+        assert!(window.find(link).is_some() && window.find("恢復預設值").is_none());
+        window.key(Modifiers::COMMAND, Key::Comma);
+        assert!(window.find(link).is_none() && window.find("外觀").is_some());
+        // 方向鍵不會捲動被蓋住的文件
+        window.key(Modifiers::NONE, Key::End);
+        window.key(Modifiers::NONE, Key::Escape);
+        assert!(!window.app.settings_open);
+        assert_eq!(window.current(), ("a.md".to_owned(), 0.0), "Esc 只關面板");
+        // 齒輪和關閉鈕
+        window.click_title(SETTINGS);
+        assert!(window.app.settings_open);
+        window.click(pos2(980.0 - 25.0, 36.0 + 21.0));
+        assert!(!window.app.settings_open);
+        // 搜尋列和面板不會同時開著
+        window.key(Modifiers::COMMAND, Key::F);
+        window.key(Modifiers::COMMAND, Key::Comma);
+        assert!(window.app.settings_open && !window.app.find.visible);
+        window.key(Modifiers::COMMAND, Key::F);
+        assert!(!window.app.settings_open && window.app.find.visible);
+        // 從外面開檔案時收起來，才看得到開了什麼
+        window.key(Modifiers::COMMAND, Key::Comma);
+        let path = window.folder.join("a.md");
+        window.app.open_path(&path, None);
+        assert!(!window.app.settings_open, "已經開著的檔案");
+        window.key(Modifiers::COMMAND, Key::Comma);
+        let path = window.folder.join("b.md");
+        window.app.open_path(&path, None);
+        assert!(!window.app.settings_open, "新的分頁");
+    }
+
+    #[test]
+    fn every_setting_applies_and_is_saved() {
+        let mut window = two_documents("settings");
+        window
+            .app
+            .set_theme_mode(&window.ctx.clone(), ThemeMode::Light);
+        window.height = 1000.0; // 每一列都看得到
+        window.key(Modifiers::COMMAND, Key::Comma);
+        window.click_text("深色");
+        assert_eq!(
+            (window.app.theme, window.saved().theme_mode),
+            (Theme::Dark, ThemeMode::Dark)
+        );
+        // 字級的加減鈕在數字兩邊
+        let value = window.find("11 pt").unwrap().center();
+        window.click(value + vec2(41.0, 0.0));
+        assert_eq!(window.saved().font_pt, 12.0);
+        window.click(value - vec2(41.0, 0.0));
+        window.click(value - vec2(41.0, 0.0));
+        assert_eq!(window.saved().font_pt, 10.0);
+        window.click_text("寬鬆 188%");
+        window.click_text("不限");
+        for text in [
+            "自動重載",
+            "釘選最上層",
+            "顯示狀態列",
+            "開啟前詢問",
+            "還原上次分頁",
+        ] {
+            window.click_text(text);
+        }
+        let changed = Prefs {
+            theme_mode: ThemeMode::Dark,
+            font_pt: 10.0,
+            line_height_percent: 188,
+            content_width: 0,
+            status_visible: false,
+            auto_reload: false,
+            confirm_links: true,
+            restore_tabs: true,
+            always_on_top: true,
+            ..Prefs::default()
+        };
+        assert_eq!(window.app.prefs, changed);
+        assert_eq!(window.saved(), changed);
+        assert!(window.app.watcher.is_none(), "不監看了");
+
+        // 恢復預設值：錄影排除不在面板上，不動它
+        window.app.prefs.exclude_from_capture = true;
+        window.app.prefs.find.whole_words = true;
+        window.app.settings.set(settings::KEY_OPEN_TABS, "x");
+        window.click_text("恢復預設值");
+        let defaults = Prefs {
+            exclude_from_capture: true,
+            ..Prefs::default()
+        };
+        assert_eq!(window.app.prefs, defaults);
+        assert_eq!(window.saved(), defaults);
+        assert!(window.app.watcher.is_some(), "又開始監看");
+        let tabs = window.app.settings.get(settings::KEY_OPEN_TABS);
+        assert_eq!(tabs, None, "不還原分頁就不留清單");
+        let normal = ViewportCommand::WindowLevel(egui::WindowLevel::Normal);
+        assert!(window.commands.contains(&normal), "取消釘選");
+    }
+
+    #[test]
+    fn following_the_system_again_ignores_the_locked_color() {
+        // 鎖定過深淺色之後，視窗系統回報的是鎖定時的顏色；改回跟隨系統要看系統真正的設定
+        let Some(real) = theme::system_theme() else {
+            return; // 沒有這個設定的系統
+        };
+        let mut window = two_documents("follow");
+        let locked = real.other();
+        window
+            .app
+            .set_theme_mode(&window.ctx.clone(), locked.mode());
+        window.system_theme = Some(match locked {
+            Theme::Dark => egui::Theme::Dark,
+            Theme::Light => egui::Theme::Light,
+        });
+        window.settle();
+        assert_eq!(window.app.theme, locked);
+        window.key(Modifiers::COMMAND, Key::Comma);
+        window.click_text("跟隨系統");
+        assert_eq!(window.app.theme, real);
+    }
+
+    #[test]
+    fn font_buttons_stop_at_the_limits() {
+        let prefs = Prefs {
+            font_pt: config::MAX_FONT_PT,
+            ..Prefs::default()
+        };
+        let mut window = Window::open("font", &[("a.md", "# 甲\n")], &prefs);
+        window.key(Modifiers::COMMAND, Key::Comma);
+        let value = window.find("30 pt").unwrap().center();
+        window.click(value + vec2(41.0, 0.0));
+        assert_eq!(window.app.prefs.font_pt, 30.0);
+        window.click(value - vec2(41.0, 0.0));
+        assert_eq!(window.app.prefs.font_pt, 29.0);
+    }
+
+    #[test]
+    fn external_links_are_confirmed_when_asked_to() {
+        let text = "# 甲\n\n[網站](https://example.invalid/page)\n\n[到乙](b.md)\n";
+        let prefs = Prefs {
+            confirm_links: true,
+            ..Prefs::default()
+        };
+        let files = [("a.md", text), ("b.md", "# 乙\n")];
+        let mut window = Window::open("confirm", &files, &prefs);
+        let question = "要用預設瀏覽器開啟這個連結嗎？";
+        window.click_text("網站");
+        assert!(window.find(question).is_some());
+        assert!(window.find("https://example.invalid/page").is_some());
+        // 對話框開著：底下的連結點不到，快捷鍵也不會動到分頁
+        window.click_text("到乙");
+        window.key(Modifiers::COMMAND, Key::T);
+        assert_eq!(window.names(), ["a.md"]);
+        window.key(Modifiers::NONE, Key::Escape);
+        assert!(window.find(question).is_none());
+        assert_eq!(window.names(), ["a.md"], "Esc 只關對話框");
+        let cancelled = "已取消開啟連結：https://example.invalid/page";
+        assert_eq!(window.app.status_message.as_deref(), Some(cancelled));
+        window.click_text("網站");
+        window.click_text("取消");
+        assert!(window.app.confirm_link.is_none());
+        // 文件之間的連結不問
+        window.click_text("到乙");
+        assert_eq!(window.names(), ["a.md", "b.md"]);
+    }
 
     #[test]
     fn digits_are_grouped_by_thousands() {

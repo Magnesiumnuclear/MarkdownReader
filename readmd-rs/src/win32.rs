@@ -87,6 +87,25 @@ pub fn round_window(hwnd: u64) {
     imp::round_window(hwnd as isize);
 }
 
+/// 錄影、截圖、螢幕分享擷取到的這個視窗是什麼樣子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capture {
+    /// 照常看得到。
+    Visible,
+    /// 完全不在畫面裡，看到的是它後面的東西。
+    Hidden,
+    /// 一塊黑（Windows 10 2004 之前只能做到這樣）。
+    Black,
+}
+
+/// 讓錄影、截圖、螢幕分享擷取不到這個視窗（或恢復）。
+///
+/// 回傳的是設定完再讀回來的實際狀態，讀不到就是 `None`：使用者靠它判斷錄影時安不安全，
+/// 不能只看設定的那個呼叫有沒有報錯。
+pub fn set_capture_hidden(hwnd: u64, hidden: bool) -> Option<Capture> {
+    imp::set_capture_hidden(hwnd as isize, hidden)
+}
+
 /// 程式內部錯誤的對話框（panic hook 用）。
 pub fn error_box(title: &str, text: &str) {
     imp::message_box(title, text);
@@ -137,14 +156,15 @@ mod imp {
         ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HTCAPTION, IsZoomed, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, PostMessageW,
-        SC_MOVE, SC_SIZE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowPos, WM_LBUTTONUP, WM_NCCALCSIZE, WM_SYSCOMMAND, WMSZ_BOTTOM,
-        WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-        WMSZ_TOPRIGHT,
+        GetWindowDisplayAffinity, HTCAPTION, IsZoomed, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+        MessageBoxW, PostMessageW, SC_MOVE, SC_SIZE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
+        SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WM_LBUTTONUP, WM_NCCALCSIZE,
+        WM_SYSCOMMAND, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+        WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
     };
 
-    use super::Grip;
+    use super::{Capture, Grip};
 
     fn wide(text: &OsStr) -> Vec<u16> {
         text.encode_wide().chain(std::iter::once(0)).collect()
@@ -296,6 +316,32 @@ mod imp {
         }
     }
 
+    pub fn set_capture_hidden(hwnd: isize, hidden: bool) -> Option<Capture> {
+        // 舊版 Windows 不認得第一種，才退回第二種
+        let wanted: &[u32] = if hidden {
+            &[WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR]
+        } else {
+            &[WDA_NONE]
+        };
+        for &affinity in wanted {
+            // SAFETY：不帶指標，視窗代碼無效時只會失敗。
+            if unsafe { SetWindowDisplayAffinity(hwnd as HWND, affinity) } != 0 {
+                break;
+            }
+        }
+        let mut actual = 0u32;
+        // SAFETY：`actual` 是區域變數；視窗代碼無效時只會失敗。
+        if unsafe { GetWindowDisplayAffinity(hwnd as HWND, &mut actual) } == 0 {
+            return None;
+        }
+        match actual {
+            WDA_NONE => Some(Capture::Visible),
+            WDA_EXCLUDEFROMCAPTURE => Some(Capture::Hidden),
+            WDA_MONITOR => Some(Capture::Black),
+            _ => None,
+        }
+    }
+
     pub fn active_window() -> isize {
         // SAFETY：沒有參數。
         unsafe { GetActiveWindow() as isize }
@@ -428,6 +474,9 @@ mod imp {
         std::time::Duration::from_millis(500)
     }
     pub fn round_window(_hwnd: isize) {}
+    pub fn set_capture_hidden(_hwnd: isize, _hidden: bool) -> Option<super::Capture> {
+        None
+    }
     pub fn active_window() -> isize {
         0
     }
@@ -451,6 +500,45 @@ mod tests {
         assert!(text.starts_with("2023-11-1"), "{text}");
         assert_eq!(&text[4..5], "-");
         assert_eq!(&text[10..11], " ");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_state_is_read_back_from_the_window() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP,
+        };
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY：類別名稱以 NUL 結尾；沒有顯示的視窗，用完就銷毀。
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!window.is_null());
+        let hwnd = window as u64;
+        let states = [true, false].map(|hidden| set_capture_hidden(hwnd, hidden));
+        // SAFETY：上面自己建立的視窗。
+        unsafe { DestroyWindow(window) };
+        // Windows 10 2004 之前是 Black
+        assert!(
+            matches!(states[0], Some(Capture::Hidden | Capture::Black)),
+            "{states:?}"
+        );
+        assert_eq!(states[1], Some(Capture::Visible));
+        assert_eq!(set_capture_hidden(hwnd, true), None, "視窗已經不在了");
     }
 
     #[test]

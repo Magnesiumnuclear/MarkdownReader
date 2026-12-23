@@ -10,12 +10,15 @@ use crate::search::SearchOptions;
 
 pub const KEY_GEOMETRY: &str = "window/geometry";
 pub const KEY_MAXIMIZED: &str = "window/maximized";
+pub const KEY_ALWAYS_ON_TOP: &str = "window/alwaysOnTop";
+pub const KEY_EXCLUDE_FROM_CAPTURE: &str = "window/excludeFromCapture";
 pub const KEY_THEME_MODE: &str = "view/themeMode";
 pub const KEY_FONT_SIZE: &str = "view/fontPointSize";
 pub const KEY_LINE_HEIGHT: &str = "view/lineHeight";
 pub const KEY_CONTENT_WIDTH: &str = "view/contentWidth";
 pub const KEY_STATUS_VISIBLE: &str = "view/statusBarVisible";
 pub const KEY_AUTO_RELOAD: &str = "behavior/autoReload";
+pub const KEY_CONFIRM_LINKS: &str = "behavior/confirmExternalLinks";
 pub const KEY_RESTORE_TABS: &str = "behavior/restoreTabs";
 pub const KEY_OPEN_TABS: &str = "session/openTabs";
 pub const KEY_ACTIVE_TAB: &str = "session/activeTab";
@@ -190,7 +193,7 @@ impl ThemeMode {
     }
 }
 
-/// 啟動時讀一次的偏好設定（改動時由各 setter 立刻寫回，關閉時不整批回寫）。
+/// 偏好設定：啟動時讀一次，改了就立刻寫回（關閉時不再寫）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prefs {
     pub theme_mode: ThemeMode,
@@ -199,8 +202,19 @@ pub struct Prefs {
     pub content_width: u32,
     pub status_visible: bool,
     pub auto_reload: bool,
+    /// 開外部連結前先問。
+    pub confirm_links: bool,
     pub restore_tabs: bool,
+    pub always_on_top: bool,
+    /// 錄影、截圖擷取不到視窗。
+    pub exclude_from_capture: bool,
     pub find: SearchOptions,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self::read(&Settings::in_memory())
+    }
 }
 
 impl Prefs {
@@ -219,12 +233,34 @@ impl Prefs {
             content_width,
             status_visible: settings.get_bool(KEY_STATUS_VISIBLE, true),
             auto_reload: settings.get_bool(KEY_AUTO_RELOAD, true),
+            confirm_links: settings.get_bool(KEY_CONFIRM_LINKS, false),
             restore_tabs: settings.get_bool(KEY_RESTORE_TABS, false),
+            always_on_top: settings.get_bool(KEY_ALWAYS_ON_TOP, false),
+            exclude_from_capture: settings.get_bool(KEY_EXCLUDE_FROM_CAPTURE, false),
             find: SearchOptions {
                 case_sensitive: settings.get_bool(KEY_FIND_CASE, false),
                 whole_words: settings.get_bool(KEY_FIND_WHOLE, false),
             },
         }
+    }
+
+    /// 全部寫進 `settings`（還沒存檔）。
+    pub fn write(&self, settings: &mut Settings) {
+        settings.set(KEY_THEME_MODE, self.theme_mode.as_str());
+        settings.set(KEY_FONT_SIZE, self.font_pt);
+        settings.set(
+            KEY_LINE_HEIGHT,
+            config::line_height_name(self.line_height_percent),
+        );
+        settings.set(KEY_CONTENT_WIDTH, self.content_width);
+        settings.set(KEY_STATUS_VISIBLE, self.status_visible);
+        settings.set(KEY_AUTO_RELOAD, self.auto_reload);
+        settings.set(KEY_CONFIRM_LINKS, self.confirm_links);
+        settings.set(KEY_RESTORE_TABS, self.restore_tabs);
+        settings.set(KEY_ALWAYS_ON_TOP, self.always_on_top);
+        settings.set(KEY_EXCLUDE_FROM_CAPTURE, self.exclude_from_capture);
+        settings.set(KEY_FIND_CASE, self.find.case_sensitive);
+        settings.set(KEY_FIND_WHOLE, self.find.whole_words);
     }
 }
 
@@ -293,12 +329,14 @@ mod tests {
 
     #[test]
     fn prefs_defaults_and_sanitizing() {
-        let defaults = Prefs::read(&Settings::in_memory());
+        let defaults = Prefs::default();
         assert_eq!(defaults.theme_mode, ThemeMode::System);
         assert_eq!(defaults.font_pt, 11.0);
         assert_eq!(defaults.line_height_percent, 160);
         assert_eq!(defaults.content_width, 900);
         assert!(defaults.status_visible && defaults.auto_reload && !defaults.restore_tabs);
+        assert!(!defaults.confirm_links && !defaults.always_on_top);
+        assert!(!defaults.exclude_from_capture);
         assert_eq!(defaults.find, SearchOptions::default());
 
         let mut settings = Settings::in_memory();
@@ -318,6 +356,39 @@ mod tests {
         assert_eq!(prefs.line_height_percent, 188);
         assert_eq!(prefs.content_width, 900, "不是選項的寬度回預設");
         assert!(prefs.find.case_sensitive && !prefs.status_visible);
+    }
+
+    #[test]
+    fn written_prefs_read_back_the_same() {
+        // 每一項都和預設值不同：漏寫任何一個鍵都會讀回預設值
+        let changed = Prefs {
+            theme_mode: ThemeMode::Dark,
+            font_pt: 14.0,
+            line_height_percent: 188,
+            content_width: 0,
+            status_visible: false,
+            auto_reload: false,
+            confirm_links: true,
+            restore_tabs: true,
+            always_on_top: true,
+            exclude_from_capture: true,
+            find: SearchOptions {
+                case_sensitive: true,
+                whole_words: true,
+            },
+        };
+        let mut settings = Settings::in_memory();
+        changed.write(&mut settings);
+        assert_eq!(Prefs::read(&settings), changed);
+        // 鍵名和值的寫法照原版
+        assert_eq!(settings.get("view/lineHeight"), Some("relaxed"));
+        assert_eq!(settings.get("view/fontPointSize"), Some("14"));
+        assert_eq!(settings.get("window/alwaysOnTop"), Some("true"));
+        assert_eq!(settings.get("window/excludeFromCapture"), Some("true"));
+        let confirm = settings.get("behavior/confirmExternalLinks");
+        assert_eq!(confirm, Some("true"));
+        Prefs::default().write(&mut settings);
+        assert_eq!(Prefs::read(&settings), Prefs::default());
     }
 
     #[test]

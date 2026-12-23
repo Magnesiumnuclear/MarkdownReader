@@ -160,6 +160,7 @@ _DWMWA_CLOAKED = 14
 # DwmSetWindowAttribute：Windows 11 的視窗圓角與外框顏色
 _DWMWA_WINDOW_CORNER_PREFERENCE = 33
 _DWMWA_BORDER_COLOR = 34
+_DWMWCP_DONOTROUND = 1
 _DWMWCP_ROUND = 2
 _DWMWA_COLOR_NONE = 0xFFFFFFFE
 
@@ -248,11 +249,13 @@ def set_capture_excluded(window_id: int, excluded: bool) -> int:
         return -1
 
 
-def round_window(window_id: int) -> bool:
-    """用 Windows 11 的視窗圓角，並去掉系統的 1px 外框線。系統不支援時回 False。
+def round_window(window_id: int, rounded: bool = True) -> bool:
+    """用 Windows 11 的視窗圓角（或改回直角），並去掉系統的 1px 外框線。系統不支援時回 False。
 
     無邊框視窗預設是直角，要自己開口要。圓角是系統合成畫面時裁的，和其他視窗同樣
-    大小、有陰影，最大化時系統會自動改回直角。Windows 10 不認得這兩個設定，維持直角。
+    大小、有陰影。Windows 10 不認得這兩個設定，維持直角。
+    最大化時呼叫端要改成直角：Qt 的無邊框視窗最大化只是把視窗放大到整個工作區，
+    系統不知道它最大化了，不會自己改。
     原生視窗被重建（setWindowFlag）後設定會掉，呼叫端要重套。
     """
     if _dwmapi is None or not window_id:
@@ -261,7 +264,7 @@ def round_window(window_id: int) -> bool:
         handle = wintypes.HWND(int(window_id))
         results = []
         for attribute, value in (
-            (_DWMWA_WINDOW_CORNER_PREFERENCE, _DWMWCP_ROUND),
+            (_DWMWA_WINDOW_CORNER_PREFERENCE, _DWMWCP_ROUND if rounded else _DWMWCP_DONOTROUND),
             (_DWMWA_BORDER_COLOR, _DWMWA_COLOR_NONE),
         ):
             data = wintypes.DWORD(value)

@@ -179,6 +179,73 @@ pub fn plan_open(
     steps
 }
 
+/// 記住的捲動位置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Spot {
+    /// 占可捲動範圍的比例（0–1）：視窗寬度、字級變了之後大致還在同一段。
+    Ratio(f32),
+    /// 離頂端幾點。文件還沒排完時不知道全長，比例會不準，只能記這個。
+    Offset(f32),
+}
+
+impl Spot {
+    /// `settled`：文件排完了，`maximum` 是真正的長度。
+    pub fn new(value: f32, maximum: f32, settled: bool) -> Self {
+        if settled {
+            Self::Ratio(scroll_ratio(value, maximum))
+        } else {
+            Self::Offset(value)
+        }
+    }
+
+    pub fn resolve(self, maximum: f32) -> f32 {
+        match self {
+            Self::Ratio(ratio) => ratio * maximum,
+            Self::Offset(value) => value.min(maximum),
+        }
+    }
+}
+
+/// 點連結之前在哪裡。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Visit {
+    pub path: PathBuf,
+    pub spot: Spot,
+}
+
+/// 「返回」要回去的地方（每個視窗一份，不寫進設定）。
+///
+/// 原版有這顆按鈕但永遠是灰的：連結一律開成新分頁，它的紀錄卻是每個分頁各記各的，新分頁的紀錄都是空的。
+#[derive(Debug, Default)]
+pub struct Visits {
+    stack: Vec<Visit>,
+}
+
+impl Visits {
+    /// 記一筆；太多時刪最舊的。
+    pub fn push(&mut self, visit: Visit) {
+        self.stack.push(visit);
+        if self.stack.len() > config::MAX_VISITS {
+            self.stack.remove(0);
+        }
+    }
+
+    /// 拿出最近一個「不是現在這裡」的地方。途中的（錨點不存在、已經自己捲回去的）直接丟掉，
+    /// 按一次才會真的移動。
+    pub fn back(&mut self, is_here: impl Fn(&Visit) -> bool) -> Option<Visit> {
+        while let Some(visit) = self.stack.pop() {
+            if !is_here(&visit) {
+                return Some(visit);
+            }
+        }
+        None
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+}
+
 /// 捲動比例：`value / maximum`，`maximum` 為 0 時是 0。
 pub fn scroll_ratio(value: f32, maximum: f32) -> f32 {
     if maximum <= 0.0 {
@@ -241,6 +308,43 @@ mod tests {
         assert_eq!((entry.index, at), (10, 10));
         let mut empty = ClosedTabs::default();
         assert!(empty.reopen(1).is_none());
+    }
+
+    #[test]
+    fn spots_survive_a_changed_layout_or_an_unfinished_one() {
+        let finished = Spot::new(300.0, 1000.0, true);
+        assert_eq!(finished.resolve(1000.0), 300.0);
+        assert_eq!(finished.resolve(2000.0), 600.0, "變長了就照比例");
+        // 還沒排完：當時的長度不算數，之後排完了還是回到同一點
+        let early = Spot::new(300.0, 1000.0, false);
+        assert_eq!(early.resolve(50_000.0), 300.0);
+        assert_eq!(early.resolve(200.0), 200.0, "變短了就到底");
+    }
+
+    #[test]
+    fn going_back_skips_places_that_are_already_here() {
+        let at = |name: &str, y: f32| Visit {
+            path: PathBuf::from(name),
+            spot: Spot::Offset(y),
+        };
+        let mut visits = Visits::default();
+        assert!(visits.is_empty() && visits.back(|_| false).is_none());
+        for visit in [at("a.md", 0.0), at("a.md", 80.0), at("a.md", 80.0)] {
+            visits.push(visit);
+        }
+        let here = |v: &Visit| *v == at("a.md", 80.0);
+        assert_eq!(visits.back(here), Some(at("a.md", 0.0)));
+        assert!(visits.is_empty());
+        for i in 0..config::MAX_VISITS + 5 {
+            visits.push(at("a.md", i as f32));
+        }
+        let mut count = 0;
+        let mut last = None;
+        while let Some(visit) = visits.back(|_| false) {
+            count += 1;
+            last = Some(visit);
+        }
+        assert_eq!((count, last), (config::MAX_VISITS, Some(at("a.md", 5.0))));
     }
 
     #[test]

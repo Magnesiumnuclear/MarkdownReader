@@ -25,6 +25,10 @@ QT = ["--test", "layout_qt"]
 TITLE = ["--lib", "title_bar::"]
 ICONS = ["--lib", "icons::"]
 SPACED = ["--lib", "spaced_paths::"]
+APP = ["--lib", "app::tests::"]
+TABS = ["--lib", "tabs::"]
+WIN32 = ["--lib", "win32::"]
+DIALOG = ["--lib", "link_dialog::"]
 
 MUTATIONS = [
     ("W1 全形空白算字首", "src/wrap.rs", "let word_start = prev != Some('\\u{3000}') && matches!", "let word_start = matches!", WRAP,
@@ -264,6 +268,90 @@ MUTATIONS += [
      ["icons_stay_inside_their_box"]),
     ("B10 圖示不對齊像素", "src/icons.rs", "(rect.min.to_vec2() * pixels_per_point).round() / pixels_per_point", "(rect.min.to_vec2() * pixels_per_point) / pixels_per_point", ICONS,
      ["snapping_aligns_to_device_pixels"]),
+    ("B15 返回不能用也接點擊", "src/title_bar.rs", "response.on_hover_text(button.tip).clicked() && button.enabled", "response.on_hover_text(button.tip).clicked()", TITLE,
+     ["switches_light_up_and_back_is_dimmed_when_unusable"]),
+    ("B16 返回不能用沒變淡", "src/title_bar.rs", "_ if !button.enabled => palette.icon.gamma_multiply(DISABLED_OPACITY),", "", TITLE,
+     ["switches_light_up_and_back_is_dimmed_when_unusable"]),
+    ("B17 釘選不亮", "src/title_bar.rs", "_ if button.checked => palette.accent,", "", TITLE,
+     ["switches_light_up_and_back_is_dimmed_when_unusable"]),
+    ("B18 釘選沒有底色", "src/title_bar.rs", "(false, false, _) if button.checked => palette.pressed_bg,", "", TITLE,
+     ["switches_light_up_and_back_is_dimmed_when_unusable"]),
+    ("B19 釘頭少一塊", "src/icons.rs", "Path::at(6.05, 7.3) .to(9.95, 7.3) .to(11.7, 8.85)", "Path::at(6.05, 7.3) .to(9.95, 7.3) .to(11.0, 8.85)", ICONS,
+     ["filled_pieces_are_convex_and_cover_the_outline"]),
+    ("B20 齒輪的齒根往內彎", "src/icons.rs", "[(13.0, 6.7), (14.75, 7.0), (14.75, 8.15), (13.0, 8.45)]", "[(12.0, 6.7), (14.75, 7.0), (14.75, 8.15), (12.0, 8.45)]", ICONS,
+     ["gear_teeth_stick_out_and_valleys_curve_outwards"]),
+
+    # 返回、設定、釘選、錄影排除
+    ("N1 返回不看現在在哪", "src/tabs.rs", "if !is_here(&visit) {", "if !is_here(&visit) || true {", TABS,
+     ["going_back_skips_places_that_are_already_here"]),
+    ("N2 返回紀錄不限筆數", "src/tabs.rs", "if self.stack.len() > config::MAX_VISITS {", "if self.stack.len() > usize::MAX - 1 {", TABS,
+     ["going_back_skips_places_that_are_already_here"]),
+    ("N3 沒排完也記比例", "src/tabs.rs", "if settled {", "if settled || true {", TABS,
+     ["spots_survive_a_changed_layout_or_an_unfinished_one"]),
+    ("N4 跳錨點不記", "src/app.rs", "LinkAction::Anchor(anchor) => { self.remember_place();", "LinkAction::Anchor(anchor) => {", APP,
+     ["back_returns_to_where_the_link_was_clicked"]),
+    ("N5 開文件不記", "src/app.rs", "LinkAction::OpenDocument { path, anchor } => { self.remember_place();", "LinkAction::OpenDocument { path, anchor } => {", APP,
+     ["back_returns_to_where_the_link_was_clicked"]),
+    ("N6 返回不還原捲動", "src/app.rs", "tab.pending_spot = Some(visit.spot);", "", APP,
+     ["back_returns_to_where_the_link_was_clicked"]),
+    ("N7 已經在這裡也算一次返回", "src/app.rs", "&& (visit.spot.resolve(max) - tab.scroll).abs() < 1.0", "&& (visit.spot.resolve(max) - tab.scroll).abs() < -1.0", APP,
+     ["back_ignores_links_that_went_nowhere"]),
+    ("N8 錨點捲過文件底部", "src/app.rs", ".then_some(y.min(max))", ".then_some(y)", APP,
+     ["jumping_near_the_end_stops_at_the_bottom_at_once"]),
+    ("N9 觸控板拉過頭會回彈", "src/app.rs", "rubber_band: false,", "rubber_band: true,", APP,
+     ["trackpads_do_not_pull_the_page_past_its_edge"]),
+    ("N10 釘選沒告訴視窗", "src/app.rs", "egui::WindowLevel::AlwaysOnTop } else {", "egui::WindowLevel::Normal } else {", APP,
+     ["pinning_tells_the_window_and_is_saved"]),
+    ("N11 釘選沒存", "src/app.rs", "self.set_always_on_top(ctx, !self.prefs.always_on_top); self.save_prefs();", "self.set_always_on_top(ctx, !self.prefs.always_on_top);", APP,
+     ["pinning_tells_the_window_and_is_saved"]),
+    ("N12 錄影排除失敗也說成功", "src/app.rs", "(true, Some(Capture::Visible) | None) => (false,", "(true, Some(Capture::Visible) | None) => (true,", APP,
+     ["capture_switch_never_claims_more_than_the_system_did"]),
+    ("N13 錄影排除失敗也寫設定", "src/app.rs", "if hidden == wanted {", "if hidden == wanted || true {", APP,
+     ["capture_switch_never_claims_more_than_the_system_did"]),
+    ("N14 沒真的排除錄影", "src/win32.rs", "&[WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR]", "&[WDA_NONE, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR]", WIN32,
+     ["capture_state_is_read_back_from_the_window"]),
+    ("N15 恢復預設值動到錄影排除", "src/app.rs", "self.prefs = Prefs { exclude_from_capture: self.prefs.exclude_from_capture, ..Prefs::default() };", "self.prefs = Prefs::default();", APP,
+     ["every_setting_applies_and_is_saved"]),
+    ("N16 恢復預設值不重套釘選", "src/app.rs", "self.set_always_on_top(ctx, self.prefs.always_on_top);", "", APP,
+     ["every_setting_applies_and_is_saved"]),
+    ("N17 關掉自動重載還在監看", "src/app.rs", "self.watcher = on.then(|| start_watcher(ctx, &self.sender));", "self.watcher = (on || true).then(|| start_watcher(ctx, &self.sender));", APP,
+     ["every_setting_applies_and_is_saved"]),
+    ("N18 關掉還原分頁留著清單", "src/app.rs", "self.settings.remove(settings::KEY_OPEN_TABS); self.settings.remove(settings::KEY_ACTIVE_TAB);", "self.settings.remove(settings::KEY_ACTIVE_TAB);", APP,
+     ["every_setting_applies_and_is_saved"]),
+    ("N19 行高的名稱找錯", "src/config.rs", ".find(|(_, p)| *p == percent)", ".find(|(_, p)| *p != percent)", SETTINGS,
+     ["written_prefs_read_back_the_same"]),
+    ("N20 有一項沒存", "src/settings.rs", "settings.set(KEY_CONFIRM_LINKS, self.confirm_links);", "", SETTINGS,
+     ["written_prefs_read_back_the_same"]),
+    ("N21 Esc 不先關面板", "src/app.rs", "if self.settings_open { self.settings_open = false; } else if self.find.visible {", "if self.find.visible {", APP,
+     ["settings_panel_covers_the_page_and_closes_again"]),
+    ("N22 面板開著還捲得動文件", "src/app.rs", "let reading = !self.settings_open;", "let reading = true;", APP,
+     ["settings_panel_covers_the_page_and_closes_again"]),
+    ("N23 切分頁不收面板", "src/app.rs", "fn activate(&mut self, index: usize) { self.settings_open = false;", "fn activate(&mut self, index: usize) {", APP,
+     ["settings_panel_covers_the_page_and_closes_again"]),
+    ("N24 開新分頁不收面板", "src/app.rs", "fn add_and_activate(&mut self, tab: Tab) { self.settings_open = false;", "fn add_and_activate(&mut self, tab: Tab) {", APP,
+     ["settings_panel_covers_the_page_and_closes_again"]),
+    ("N25 搜尋不收面板", "src/app.rs", "fn show_find(&mut self, ctx: &egui::Context) { self.settings_open = false;", "fn show_find(&mut self, ctx: &egui::Context) {", APP,
+     ["settings_panel_covers_the_page_and_closes_again"]),
+    ("N26 開面板不收搜尋列", "src/app.rs", "if !self.settings_open && self.find.visible { self.close_find(); }", "", APP,
+     ["settings_panel_covers_the_page_and_closes_again"]),
+    ("N27 跟隨系統時信視窗回報的顏色", "src/app.rs", "theme::system_theme().or(reported)", "reported.or(theme::system_theme())", APP,
+     ["following_the_system_again_ignores_the_locked_color"]),
+    ("N28 對話框開著還收快捷鍵", "src/app.rs", "if self.confirm_link.is_none() {", "if self.confirm_link.is_none() || true {", APP,
+     ["external_links_are_confirmed_when_asked_to"]),
+    ("N29 沒畫出對話框", "src/app.rs", "self.link_dialog(&ctx);", "", APP,
+     ["external_links_are_confirmed_when_asked_to"]),
+    ("N30 Esc 也開啟連結", "src/link_dialog.rs", "(_, true) => Some(false),", "(_, true) => Some(true),", DIALOG,
+     ["enter_opens_and_escape_cancels"]),
+    ("N31 取消鈕也開啟連結", "src/link_dialog.rs", "\"取消\", false).clicked() { answer = Some(false);", "\"取消\", false).clicked() { answer = Some(true);", DIALOG,
+     ["enter_opens_and_escape_cancels"]),
+    ("N32 長網址沒扣省略號", "src/link_dialog.rs", ".take(config::MAX_SHOWN_URL - 3)", ".take(config::MAX_SHOWN_URL)", DIALOG,
+     ["long_urls_are_cut_to_ninety_characters"]),
+    ("N33 減號是放大", "src/settings_panel.rs", "Change::FontStep(-config::FONT_STEP_PT)", "Change::FontStep(config::FONT_STEP_PT)", APP,
+     ["every_setting_applies_and_is_saved", "font_buttons_stop_at_the_limits"]),
+    ("N34 字和字之間的縫不算字", "src/layout.rs", "x < next.max(left + glyphs[i].advance_width)", "x < left + glyphs[i].advance_width", UNIT,
+     ["every_point_inside_a_line_belongs_to_a_character"]),
+    ("N35 最後一個字沒有寬度", "src/layout.rs", "x < next.max(left + glyphs[i].advance_width)", "x < next", UNIT,
+     ["every_point_inside_a_line_belongs_to_a_character"]),
 ]
 
 
@@ -292,7 +380,8 @@ def copy_crate(number):
     copy.mkdir(parents=True, exist_ok=True)
     for name in ("src", "tests"):
         shutil.rmtree(copy / name, ignore_errors=True)
-        shutil.copytree(CRATE / name, copy / name)
+        # 不保留修改時間：時間是舊的，cargo 會以為沒變，拿上次突變的成品來測
+        shutil.copytree(CRATE / name, copy / name, copy_function=shutil.copyfile)
     for name in ("Cargo.toml", "Cargo.lock"):
         shutil.copy(CRATE / name, copy / name)
     # 自成一個 workspace，不往上找

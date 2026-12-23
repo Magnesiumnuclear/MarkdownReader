@@ -3290,8 +3290,8 @@ def section_window(args) -> None:
               resizer._edges_at(geometry.right() - 7, geometry.center().y()) == 0)
 
     # --- 外框：內容貼齊視窗邊緣，角落的那個像素也點得到關閉 --------------------
-    from PyQt6.QtCore import QRect
-    from PyQt6.QtGui import QColor
+    from PyQt6.QtCore import QEvent, QPointF, QRect
+    from PyQt6.QtGui import QColor, QMouseEvent
 
     from app import config, styles, win32
 
@@ -3333,6 +3333,46 @@ def section_window(args) -> None:
     bar.close_button.setDown(False)
     check("關閉鈕的底色填滿到視窗右上角",
           pressed == QColor(colors["close_pressed_bg"]).name(), pressed)
+
+    # 螢幕縮放 150% 時，最右邊那個實體像素換算成 979.33（寬 980），Qt 把事件送給視窗本身
+    gap = QPointF(viewer.width() - 0.67, 0.0)
+    closed = []
+
+    def at_window(kind, pos, held=Qt.MouseButton.NoButton):
+        button = (Qt.MouseButton.NoButton if kind == QEvent.Type.MouseMove
+                  else Qt.MouseButton.LeftButton)
+        app.sendEvent(viewer, QMouseEvent(
+            kind, pos, pos + QPointF(viewer.pos()), button, held, Qt.KeyboardModifier.NoModifier))
+
+    bar.blockSignals(True)  # 只看關閉鈕有沒有被按，不真的關
+    bar.close_button.clicked.connect(lambda: closed.append(1))
+    try:
+        left = Qt.MouseButton.LeftButton
+        at_window(QEvent.Type.MouseMove, gap)
+        check("滑到最角落的像素，關閉鈕變色", bar.close_button.underMouse())
+        at_window(QEvent.Type.MouseButtonPress, gap, left)
+        held_down = bar.close_button.isDown()
+        at_window(QEvent.Type.MouseButtonRelease, gap)
+        check("螢幕有縮放時，最角落的像素也按得到關閉",
+              held_down and not bar.close_button.isDown() and closed == [1],
+              f"{held_down} {closed}")
+        below = QPointF(gap.x(), bar.height() + 5.0)
+        at_window(QEvent.Type.MouseButtonPress, gap, left)
+        at_window(QEvent.Type.MouseButtonRelease, below)
+        at_window(QEvent.Type.MouseButtonPress, below, left)
+        at_window(QEvent.Type.MouseButtonRelease, gap)
+        at_window(QEvent.Type.MouseButtonPress, gap, left)
+        at_window(QEvent.Type.MouseButtonRelease, gap + QPointF(5.0, 0.0))
+        check("按著移開再放、從標題列以下按過來都不算", closed == [1], str(closed))
+        for x in (viewer.width() - 0.33, viewer.width() + 0.2):  # 其他縮放比例、除不盡的寬度
+            at_window(QEvent.Type.MouseButtonPress, QPointF(x, 0.0), left)
+            at_window(QEvent.Type.MouseButtonRelease, QPointF(x, 0.0))
+        check("寬度除不盡時也按得到", closed == [1, 1, 1], str(closed))
+        at_window(QEvent.Type.MouseMove, below)
+        check("移開後關閉鈕恢復原樣", not bar.close_button.underMouse())
+    finally:
+        bar.blockSignals(False)
+
     margins = (viewer.stack.x(), viewer.width() - viewer.stack.width() - viewer.stack.x())
     check("閱讀區左右留的空白不變（內文不會重新折行）",
           margins == (config.READING_SIDE_MARGIN,) * 2 == (2, 2), str(margins))
@@ -3343,19 +3383,36 @@ def section_window(args) -> None:
           panel == QRect(0, bar.height(), viewer.width(), viewer.height() - bar.height()),
           str(panel))
 
-    # 圓角跟著原生視窗走：每次顯示（包含 Qt 重建原生視窗之後）都要重套
-    rounded = []
+    # 圓角跟著原生視窗走：每次顯示（包含 Qt 重建原生視窗之後）都要重套。最大化時要改成
+    # 直角——Qt 的無邊框視窗最大化只是放大，系統不會自己改
+    corners = []
     original_round = win32.round_window
-    win32.round_window = lambda handle: rounded.append(handle)
+    win32.round_window = lambda handle, rounded=True: corners.append((handle, rounded))
+
+    def corners_after(action):
+        corners.clear()
+        action()
+        pump(200)
+        return list(corners)
+
     try:
         viewer.hide()
-        viewer.show()
-        pump(200)
+        shown = corners_after(viewer.show)
+        maximized = corners_after(viewer.showMaximized)
+        viewer.hide()
+        shown_maximized = corners_after(viewer.show)
+        restored = corners_after(viewer.showNormal)
     finally:
         win32.round_window = original_round
-    check("視窗顯示時套用圓角", rounded == [int(viewer.winId())], str(rounded))
+    handle = int(viewer.winId())
+    check("視窗顯示時套用圓角", shown == [(handle, True)], str(shown))
+    check("最大化時改成直角，隱藏再顯示也是",
+          maximized[-1:] == shown_maximized[-1:] == [(handle, False)],
+          f"{maximized} {shown_maximized}")
+    check("還原後改回圓角", restored[-1:] == [(handle, True)], str(restored))
     if sys.getwindowsversion().build >= 22000 and onscreen_only("系統接受圓角與無框線的設定"):
-        check("系統接受圓角與無框線的設定", win32.round_window(int(viewer.winId())))
+        check("系統接受圓角與無框線的設定",
+              win32.round_window(handle, False) and win32.round_window(handle))
 
     # --- 回歸：關閉作用分頁後搜尋列殘留舊文件的比對位置 ----------------------
     tmp = tempfile.mkdtemp()

@@ -35,6 +35,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QDesktopServices,
+    QEnterEvent,
     QGuiApplication,
     QImage,
     QTextCursor,
@@ -303,6 +304,7 @@ class MarkdownViewer(QWidget):
         self.setWindowIcon(icons.app_icon())
         self.setMinimumSize(*config.MIN_WINDOW_SIZE)
         self.setAcceptDrops(True)
+        self._close_gap_pressed = False  # 在右上角那條縫按下，還沒放開
 
         # 唯一的 QSettings 建構點在 resources.make_settings：可攜模式回 ini、否則回登錄式
         self._settings = resources.make_settings()
@@ -2416,7 +2418,7 @@ class MarkdownViewer(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         # winId 必須在原生視窗建立後才有效；Qt 重建原生視窗之後也會再走一次這裡
-        win32.round_window(int(self.winId()))
+        self._apply_corners()
         if self._always_on_top and not win32.set_topmost(int(self.winId()), True):
             # 後備方案會呼叫 show()，不能在 showEvent 裡直接跑
             QTimer.singleShot(0, self._apply_always_on_top)
@@ -2430,14 +2432,75 @@ class MarkdownViewer(QWidget):
         self._resizer.set_drag_controls(self.findChildren(QScrollBar))
         self._position_settings_panel()
 
+    def _apply_corners(self) -> None:
+        """平常是圓角，最大化時是直角（不然螢幕四個角會露出後面的東西）。"""
+        win32.round_window(int(self.winId()), not self.isMaximized())
+
     def changeEvent(self, event) -> None:  # noqa: N802
         if event.type() == QEvent.Type.WindowStateChange:
             self.title_bar.set_maximized(self.isMaximized())
+            # 還沒顯示時不碰 winId（會提早建立原生視窗），等 showEvent 再套
+            if self.isVisible():
+                self._apply_corners()
         elif event.type() == QEvent.Type.ActivationChange:
             if self.isActiveWindow() and self._manager is not None:
                 # 單一實例轉交進來的檔案，開在使用者最後碰過的視窗
                 self._manager.note_activated(self)
         super().changeEvent(event)
+
+    # -- 右上角最外面那個像素 --------------------------------------------------
+    # 螢幕有縮放時（例如 150%），視窗最右邊那個實體像素換算成邏輯座標是 979.33；視窗寬
+    # 980，Qt 卻只把 979 以內算在子元件裡，事件就送到視窗本身，不會到關閉鈕。滑鼠甩到
+    # 角落按下去關不掉，所以標題列高度內的這條縫由視窗轉給關閉鈕。
+    def _in_close_gap(self, position) -> bool:
+        # 視窗的實體寬度除不盡時，Qt 給的寬度會少一點，所以右邊多放半點
+        return (self.width() - 1 < position.x() < self.width() + 0.5
+                and 0 <= position.y() < self.title_bar.height())
+
+    def _over_close_button(self, position) -> bool:
+        button = self.title_bar.close_button
+        # 無條件捨去：四捨五入會把最右邊的點算到按鈕外面
+        point = QPoint(int(position.x()), int(position.y()))
+        return self._in_close_gap(position) or button.rect().contains(button.mapFrom(self, point))
+
+    def _hover_close_button(self, event, inside: bool) -> None:
+        """滑鼠在縫裡時，關閉鈕照樣變成滑過的樣子。"""
+        button = self.title_bar.close_button
+        if inside and not button.underMouse():
+            position = event.position()
+            local = button.mapFrom(self, position.toPoint()).toPointF()
+            QApplication.sendEvent(button, QEnterEvent(local, position, event.globalPosition()))
+        elif not inside and button.underMouse():
+            QApplication.sendEvent(button, QEvent(QEvent.Type.Leave))
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._in_close_gap(event.position()):
+            self.title_bar.close_button.setDown(True)
+            self._close_gap_pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        # 按鈕不處理的移動也會往上傳到這裡，游標就在按鈕上時不要動它
+        self._hover_close_button(event, self._over_close_button(event.position()))
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton or not self._close_gap_pressed:
+            super().mouseReleaseEvent(event)
+            return
+        self._close_gap_pressed = False
+        button = self.title_bar.close_button
+        button.setDown(False)
+        event.accept()
+        # 和一般按鈕一樣：按著移開再放就不算
+        if self._over_close_button(event.position()):
+            button.click()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover_close_button(event, False)
+        super().leaveEvent(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)

@@ -2188,15 +2188,19 @@ pub fn range_rects(galley: &Galley, start: usize, end: usize) -> Vec<Rect> {
 }
 
 /// 指標底下的字元（galley 座標）；不在任何字上回 `None`。
+/// 字的位置會對齊裝置像素，字和字之間可能多出半點的縫，縫算在前一個字裡（不然連結中間會點不到）。
 pub fn char_at(galley: &Galley, pos: Pos2) -> Option<usize> {
     let mut row_start = 0;
     for row in &galley.rows {
         if pos.y >= row.min_y() && pos.y < row.max_y() {
             let x = pos.x - row.pos.x;
-            return row
-                .glyphs
-                .iter()
-                .position(|g| x >= g.pos.x && x < g.pos.x + g.advance_width)
+            let glyphs = &row.glyphs;
+            return (0..glyphs.len())
+                .find(|&i| {
+                    let left = glyphs[i].pos.x;
+                    let next = glyphs.get(i + 1).map_or(left, |g| g.pos.x);
+                    x >= left && x < next.max(left + glyphs[i].advance_width)
+                })
                 .map(|i| row_start + i);
         }
         row_start += row.glyphs.len() + usize::from(row.ends_with_newline);
@@ -2247,6 +2251,8 @@ fn code_jobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use eframe::egui;
 
     use crate::markdown::parse;
 
@@ -2313,6 +2319,46 @@ mod tests {
                 vec![piece("c", 2, true), piece("de", 3, false)],
                 vec![piece("f", 9, false)],
             ]
+        );
+    }
+
+    #[test]
+    fn every_point_inside_a_line_belongs_to_a_character() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::definitions());
+        let mut input = egui::RawInput::default();
+        let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        root.native_pixels_per_point = Some(1.5);
+        let mut galley = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            let mut job = LayoutJob::default();
+            job.append(
+                "網站與字 link",
+                0.0,
+                TextFormat::simple(FontId::proportional(14.67), Color32::WHITE),
+            );
+            galley = Some(ui.fonts_mut(|f| f.layout_job(job)));
+        });
+        output.textures_delta.clear();
+        let galley = galley.unwrap();
+        let row = &galley.rows[0];
+        let (first, last) = (&row.glyphs[0], &row.glyphs[row.glyphs.len() - 1]);
+        let y = row.min_y() + 1.0;
+        let right = last.pos.x + last.advance_width;
+        let mut seen = Vec::new();
+        let mut x = first.pos.x;
+        while x < right {
+            let at = char_at(&galley, pos2(row.pos.x + x, y));
+            seen.push(at.unwrap_or_else(|| panic!("x={x} 不在任何字上")));
+            x += 0.05;
+        }
+        assert!(seen.is_sorted(), "由左到右");
+        seen.dedup();
+        assert_eq!(seen, (0..row.glyphs.len()).collect::<Vec<_>>());
+        assert_eq!(char_at(&galley, pos2(row.pos.x + right + 0.1, y)), None);
+        assert_eq!(
+            char_at(&galley, pos2(row.pos.x + first.pos.x - 0.1, y)),
+            None
         );
     }
 

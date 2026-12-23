@@ -89,6 +89,9 @@ fn native_options(settings: &settings::Settings) -> eframe::NativeOptions {
     if let Some(position) = position {
         viewport = viewport.with_position(position);
     }
+    if settings.get_bool(settings::KEY_ALWAYS_ON_TOP, false) {
+        viewport = viewport.with_always_on_top();
+    }
     if settings.get_bool(settings::KEY_MAXIMIZED, false) {
         viewport = viewport.with_maximized(true);
     }
