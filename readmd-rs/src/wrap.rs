@@ -276,10 +276,20 @@ fn breaks(
     let mut start = 0;
     loop {
         let origin = if found.is_empty() { 0.0 } else { left[start] };
+        // 這一行開頭的空白放得下時，後面至少接一個字：Qt 不讓空白自己占一行
+        let indent = chars[start..].iter().take_while(|&&c| is_space(c)).count();
+        let text = start + indent;
+        let at_least = if indent > 0 && right[text - 1] - origin <= width {
+            text + 1
+        } else {
+            start + 1
+        };
         let mut candidate = None;
         let mut next = None;
         for i in start..chars.len() {
-            if i > start && can_break(i.checked_sub(2).map(|j| chars[j]), chars[i - 1], chars[i]) {
+            if i >= at_least
+                && can_break(i.checked_sub(2).map(|j| chars[j]), chars[i - 1], chars[i])
+            {
                 candidate = Some(i);
             }
             if is_space(chars[i]) || i == start {
@@ -303,7 +313,12 @@ fn breaks(
                 break;
             }
         }
-        let Some(at) = next else { return found };
+        let Some(at) = next.map(|at: usize| at.max(at_least)) else {
+            return found;
+        };
+        if at >= chars.len() {
+            return found;
+        }
         found.push(at);
         start = at;
     }
@@ -555,6 +570,26 @@ mod tests {
     fn trailing_space_may_overflow() {
         // 「abcd 」剛好 4 個字寬 + 一個空白：空白超出不算，下一個字才換行
         assert_eq!(lines("abcd efgh", 40.0), ["abcd ", "efgh"]);
+    }
+
+    #[test]
+    fn leading_spaces_never_get_a_line_of_their_own() {
+        for (text, expected) in [
+            ("  abcdefgh", &["  abc", "defgh"][..]),
+            (
+                "\u{3000}\u{2003}abcdefgh",
+                &["\u{3000}\u{2003}abc", "defgh"],
+            ),
+            // 開頭的空白後面已經有放得下的斷行點：照舊斷在那裡
+            ("  ab cdefgh", &["  ab ", "cdefg", "h"]),
+            ("  aa/bbbbbb", &["  aa/", "bbbbb", "b"]),
+            // 空白剛好放滿：還是接一個字，超出行寬也一樣；空白自己就放不下才在後面換行
+            ("     abc", &["     a", "bc"]),
+            ("     a", &["     a"]),
+            ("      abc", &["      ", "abc"]),
+        ] {
+            assert_eq!(lines(text, 50.0), expected, "{text:?}");
+        }
     }
 
     #[test]

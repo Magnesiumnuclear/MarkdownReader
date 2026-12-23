@@ -45,6 +45,7 @@ markdown.rs    pulldown-cmark 事件 → 自己的區塊模型（Block / Span）
 autolink.rs    裸網址／www／email 掃描與修剪                           ← qt_html.BareUrlTreeprocessor
 slug.rs        標題 id（Unicode slug、重複加 _N）                      ← toc 擴充的 slugify_unicode
 highlight.rs   syntect 高亮（背景執行緒載入語法集）
+powershell.rs  PowerShell 的斷詞（語法集裡的那份不能用）              ← Pygments 的 PowerShellLexer
 layout.rs      區塊模型 → egui Galley；依寬度排版、只畫可見區塊、命中矩形
 search.rs      比對（大小寫、全字、不重疊）、命中清單、目前命中、置中判斷  ← find_bar.py 的純邏輯
 tabs.rs        分頁清單、關閉後焦點、最近關閉堆疊、Ctrl+1..9、open_paths 規則

@@ -26,15 +26,22 @@ import re
 import xml.etree.ElementTree as ET
 
 from markdown.extensions import Extension
-from markdown.inlinepatterns import SimpleTagInlineProcessor
+from markdown.inlinepatterns import (
+    BACKTICK_RE,
+    BacktickInlineProcessor,
+    SimpleTagInlineProcessor,
+)
+from markdown.postprocessors import Postprocessor
 from markdown.preprocessors import Preprocessor
 from markdown.treeprocessors import Treeprocessor
+from markdown.util import AtomicString, code_escape
 
 from . import mermaid
 from .language import t
 
-# 任務清單語法：位於清單項目開頭的 [ ] 或 [x]
-_TASK_RE = re.compile(r"^\[([ xX])\]\s+")
+# 任務清單語法：位於清單項目開頭的 [ ] 或 [x]。後面的全形空白等是內容的縮排，要留著
+# （直接接在方括號後面的才算分隔，會吃掉）。
+_TASK_RE = re.compile(r"^\[([ xX])\](?:[ \t\n]+|\s+)")
 
 # codehilite 產生的外層 div 會把底色寫死在 inline style 上，深色主題下會突兀，
 # 這兩個樣式只出現在最外層的開頭標籤，內容本身已 HTML 轉義，不會被誤傷。
@@ -543,6 +550,96 @@ def _trim_autolink(url: str) -> str:
     return url
 
 
+# ── 固定寬度的空白 ───────────────────────────────────────────────────────────
+# 中文段落常用兩個全形空白縮排，也有人寫 &emsp;&emsp;。有兩個地方會把它們弄丟：
+#   * Python-Markdown 用 str.strip() 去掉段落、標題、清單項目開頭的空白，這些也算。
+#     所以切區塊之前先在它前面擋一個佔位字元，切完就拿掉。寫成 &emsp; 的這時還是
+#     一般文字，不會被去掉。
+#   * Qt 的 HTML 解析器把它們當一般空白，連續的縮成一個半形空白，區塊開頭與換行後
+#     的丟掉。所以交給 Qt 之前包一層 pre-wrap（keep_wide_spaces）。
+_WIDE = "\u2000-\u200a\u3000"  # em、en、細空格這一組，和全形空白
+# Unicode 保留給程式內部用的非字元，文件裡不會有。避開 U+FDD0、U+FDD1：Qt 自己拿來標框架。
+_WIDE_MARK = "\ufdd5"
+
+_WIDE_RE = re.compile(f"[{_WIDE}]")
+# 行首的這些空白，前面可以有引言、清單、定義、標題、註腳的記號。
+_WIDE_LEAD_RE = re.compile(
+    r"((?:[ \t>:*+-]|#{1,6}(?=[ \t])|\d+[.)]|\[\^[^\]]*\]:)*)" + f"[{_WIDE}]"
+)
+_WIDE_ENTITY = r"&(?:e[mn]sp|thinsp|#(?:12288|819[2-9]|820[0-2]|x(?:3000|200[0-9a])));"
+# <pre> 與標籤（含屬性）原樣跳過；沒有收尾的 <pre> 一路算到底，免得每個開頭都重掃一次。
+_WIDE_HTML_RE = re.compile(
+    rf"<pre\b.*?(?:</pre>|\Z)|<[^<>]*>|(?:[{_WIDE}]|{_WIDE_ENTITY})+",
+    re.DOTALL | re.IGNORECASE,
+)
+_HAS_WIDE_RE = re.compile(f"[{_WIDE}]|{_WIDE_ENTITY}", re.IGNORECASE)
+
+
+class _WideSpaceMarkPreprocessor(Preprocessor):
+    """行首有固定寬度的空白時，前面擋一個佔位字元。"""
+
+    def run(self, lines: list[str]) -> list[str]:
+        return [self._mark(line) for line in lines]
+
+    @staticmethod
+    def _mark(line: str) -> str:
+        match = _WIDE_LEAD_RE.match(line)
+        # 後面沒有字的（整行都是空白、只有記號）不算
+        if match is None or not line[match.end():].strip():
+            return line
+        return match[1] + _WIDE_MARK + line[match.end(1):]
+
+
+class _WideSpaceTreeprocessor(Treeprocessor):
+    """區塊切好了，拿掉佔位字元。"""
+
+    def run(self, root: ET.Element) -> None:
+        for element in root.iter():
+            element.text = self._restore(element.text)
+            element.tail = self._restore(element.tail)
+
+    @staticmethod
+    def _restore(text: str | None) -> str | None:
+        if not text:
+            return text
+        if isinstance(text, AtomicString):  # 縮排程式碼，內容不能動
+            return AtomicString(text.replace(_WIDE_MARK, ""))
+        if _WIDE_RE.search(text):
+            # 段落中間整行只有這種空白：當成沒有字，不在句子裡留一段空格
+            text = "\n".join(
+                line if line.strip() else "" for line in text.split("\n")
+            )
+        return text.replace(_WIDE_MARK, "")
+
+
+class _WideSpacePostprocessor(Postprocessor):
+    """不在文件樹裡的（原始 HTML 區塊）最後才拿掉。"""
+
+    def run(self, text: str) -> str:
+        return text.replace(_WIDE_MARK, "")
+
+
+class _CodeSpanProcessor(BacktickInlineProcessor):
+    """行內碼頭尾的固定寬度空白也是內容（例如說明全形空白本身的 `　`）。"""
+
+    def handleMatch(self, m, data):  # noqa: N802 (markdown 套件的命名慣例)
+        element, start, end = super().handleMatch(m, data)
+        if m.group(3) and _WIDE_RE.search(m.group(3)):
+            element.text = AtomicString(code_escape(m.group(3).strip(" \t\n")))
+        return element, start, end
+
+
+def keep_wide_spaces(page: str) -> str:
+    """把固定寬度的空白包起來，讓 Qt 照留，不縮成半形空白。"""
+    if not _HAS_WIDE_RE.search(page):
+        return page
+    return _WIDE_HTML_RE.sub(
+        lambda m: m[0] if m[0][0] == "<"
+        else f'<span style="white-space:pre-wrap">{m[0]}</span>',
+        page,
+    )
+
+
 class QtRichTextExtension(Extension):
     """註冊 QtRichTextTreeprocessor。
 
@@ -559,6 +656,12 @@ class QtRichTextExtension(Extension):
         md.treeprocessors.register(BareUrlTreeprocessor(md), "bare_url", 15)
         # 要在 fenced_code(25) 之前看到圍欄，見 MermaidPreprocessor 的說明
         md.preprocessors.register(MermaidPreprocessor(md), "mermaid_fence", 27)
+        # 固定寬度的空白：圍欄程式碼(25)已經收走之後、原始 HTML(20)之前標記；
+        # 註腳(50)組好之後、縮排程式碼上色(30)與 inline(20)之前拿掉
+        md.preprocessors.register(_WideSpaceMarkPreprocessor(md), "wide_space_mark", 22)
+        md.treeprocessors.register(_WideSpaceTreeprocessor(md), "wide_space_restore", 35)
+        md.postprocessors.register(_WideSpacePostprocessor(md), "wide_space_rest", 5)
+        md.inlinePatterns.register(_CodeSpanProcessor(BACKTICK_RE), "backtick", 190)
         md.treeprocessors.register(
             QtRichTextTreeprocessor(md), "qt_rich_text", 1
         )

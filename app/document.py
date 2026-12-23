@@ -21,7 +21,7 @@ import markdown
 
 from . import config, styles
 from .language import t
-from .qt_html import QtRichTextExtension
+from .qt_html import QtRichTextExtension, keep_wide_spaces
 
 try:  # Pygments 只影響程式碼高亮，缺少時自動降級為純文字區塊
     import pygments  # noqa: F401
@@ -464,7 +464,11 @@ def markdown_to_html(text: str, theme: str) -> str:
 
 
 def _page(body: str) -> str:
-    """包成完整 HTML 文件（樣式另由 setDefaultStyleSheet 提供）。"""
+    """包成完整 HTML 文件（樣式另由 setDefaultStyleSheet 提供）。
+
+    所有頁面（文件、歡迎頁、錯誤頁）都經過這裡，所以全形空白、&emsp; 這類在這裡處理。
+    """
+    body = keep_wide_spaces(body)
     return f'<html><head><meta charset="utf-8"></head><body>{body}</body></html>'
 
 

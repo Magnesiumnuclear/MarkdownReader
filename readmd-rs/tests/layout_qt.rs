@@ -415,6 +415,34 @@ fn inline_images_sit_on_the_baseline_like_qt() {
 }
 
 #[test]
+fn fullwidth_spaces_take_the_same_room_as_in_qt() {
+    // tests/data/fullwidth_spaces.md：各種區塊開頭、句中、換行後的全形空白，換行位置也受影響
+    let text = include_str!("data/fullwidth_spaces.md");
+    for (view_w, font_pt, height) in [
+        (420.0, 11.0, 2279.3),
+        (500.0, 14.0, 2831.1),
+        (970.0, 11.0, 1895.3),
+        (970.0, 24.0, 3982.5),
+    ] {
+        assert_height(&lay_out(text, view_w, font_pt), height);
+    }
+}
+
+#[test]
+fn wide_spaces_take_the_same_room_as_in_qt() {
+    // tests/data/wide_spaces.md：同一份內容換成 `&emsp;`、`&ensp;`、`&thinsp;` 和直接打的 em 空格
+    let text = include_str!("data/wide_spaces.md");
+    for (view_w, font_pt, height) in [
+        (420.0, 11.0, 2598.1),
+        (500.0, 14.0, 3216.5),
+        (833.0, 11.0, 2246.1),
+        (970.0, 24.0, 4556.1),
+    ] {
+        assert_height(&lay_out(text, view_w, font_pt), height);
+    }
+}
+
+#[test]
 fn items_are_ordered_by_their_top() {
     // `visible` 由上往下找，遇到頂端超過畫面下緣的項目就停：後面的項目頂端不能更高
     let layout = lay_out(include_str!("data/inline_images.md"), 970.0, 11.0);

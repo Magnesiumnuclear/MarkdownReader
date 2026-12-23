@@ -45,6 +45,12 @@ pub struct Inline {
     pub images: Vec<(usize, Image)>,
 }
 
+/// 會被縮成一個半形空白的字元：tab、U+2028 等都算。不換行空格照留；全形空白和
+/// `&emsp;` 這一組固定寬度的空白也照留，中文段落常用它們縮排（原版也特別留住，見 `app/qt_html.py`）。
+fn collapses(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{3000}')
+}
+
 /// 行內圖片在文字裡占的字元（U+FFFC，和 Qt 的文件一樣）。
 pub const OBJECT: char = '\u{FFFC}';
 
@@ -74,12 +80,11 @@ impl Inline {
     /// 接一段文字；和前一段同樣式就併在一起。
     ///
     /// 空白照原版：原版把 HTML 交給 Qt，Qt 的剖析器把連續的空白字元縮成一個半形空白，
-    /// 開頭與換行後的空白丟掉。空白字元就是 `char::is_whitespace`（全形空白、tab 都算），
-    /// 只有不換行空格例外。`\n` 是硬換行（`<br>`），照留。
+    /// 開頭與換行後的空白丟掉（哪些字元算，見 [`collapses`]）。`\n` 是硬換行（`<br>`），照留。
     pub fn push(&mut self, text: &str, style: Style) {
         let start = self.text.len();
         for c in text.chars() {
-            if c != '\n' && c != '\u{a0}' && c.is_whitespace() {
+            if c != '\n' && collapses(c) {
                 if !matches!(self.text.chars().next_back(), None | Some(' ' | '\n')) {
                     self.text.push(' ');
                 }
@@ -258,6 +263,18 @@ pub fn parse_fragment(text: &str) -> Document {
     parse_body(text, None)
 }
 
+/// 去掉開頭和結尾的空行（只有半形空白的也算），中間的照留。
+fn without_outer_blank_lines(code: &str) -> String {
+    let blank = |line: &&str| line.bytes().all(|b| b == b' ');
+    let lines: Vec<&str> = code.split('\n').collect();
+    let start = lines.iter().take_while(|line| blank(line)).count();
+    let end = lines.iter().rev().take_while(|line| blank(line)).count();
+    lines
+        .get(start..lines.len() - end)
+        .unwrap_or_default()
+        .join("\n")
+}
+
 /// Python-Markdown 先把整份原始碼 `expandtabs(4)`（`NormalizeWhitespace`）：tab 換成空白，
 /// 補到下一個 4 的倍數欄（欄數以字元算，換行歸零）。程式碼區塊裡的對齊因此和原版一樣。
 fn expand_tabs(text: &str) -> std::borrow::Cow<'_, str> {
@@ -301,7 +318,15 @@ fn parse_body(body: &str, front_matter: Option<FrontMatter>) -> Document {
             }
         }
     }
-    for (event, range) in Parser::new_ext(body, options()).into_offset_iter() {
+    let mut events = Parser::new_ext(body, options())
+        .into_offset_iter()
+        .peekable();
+    let mut line_start = false;
+    while let Some((event, range)) = events.next() {
+        let starts_line = matches!(
+            event,
+            Event::SoftBreak | Event::HardBreak | Event::Start(Tag::Paragraph | Tag::Item)
+        );
         match event {
             // 原版把實體（`&amp;`）與跳脫字元（`\_`）換成佔位符，所以裸網址掃到那裡就停、
             // 佔位符本身也不會被掃成網址。這裡照做：這種文字不併入待掃描的文字。
@@ -314,8 +339,22 @@ fn parse_body(body: &str, front_matter: Option<FrontMatter>) -> Document {
                     builder.event(Event::Text(text[split..].to_owned().into()));
                 }
             }
+            // 整行只有全形空白這類字元：當成沒有字，不在句子中間留一段空格（寫成實體的照留）
+            Event::Text(text)
+                if line_start
+                    && text.trim().is_empty()
+                    && matches!(
+                        events.peek(),
+                        Some((
+                            Event::SoftBreak
+                                | Event::HardBreak
+                                | Event::End(TagEnd::Paragraph | TagEnd::Item),
+                            _
+                        ))
+                    ) => {}
             other => builder.event(other),
         }
+        line_start = starts_line;
     }
     builder.finish(front_matter)
 }
@@ -576,11 +615,8 @@ impl Builder {
                 }
             }
             TagEnd::CodeBlock => {
-                if let Some((lang, mut code)) = self.code.take() {
-                    // 原版把結尾的換行拿掉，避免區塊底部多一行空白
-                    if code.ends_with('\n') {
-                        code.pop();
-                    }
+                if let Some((lang, code)) = self.code.take() {
+                    let code = without_outer_blank_lines(&code);
                     self.has_code = true;
                     self.push_block(Block::Code { lang, code });
                 }
@@ -1158,8 +1194,7 @@ fn html_block_text(html: &str) -> Vec<String> {
             .map_or(rest.len(), |at| at + first_len);
         let current = paragraphs.last_mut().expect("至少一段");
         for c in decode_entities(&rest[..next]).chars() {
-            // 不換行空格不算空白（原版 Qt 也照留）
-            if c.is_whitespace() && c != '\u{a0}' {
+            if collapses(c) {
                 if !current.is_empty() && !current.ends_with([' ', '\n']) {
                     current.push(' ');
                 }
@@ -1173,10 +1208,10 @@ fn html_block_text(html: &str) -> Vec<String> {
         .into_iter()
         .map(|p| {
             p.split('\n')
-                .map(str::trim)
+                .map(|line| line.trim_matches(collapses))
                 .collect::<Vec<_>>()
                 .join("\n")
-                .trim()
+                .trim_matches('\n')
                 .to_owned()
         })
         .filter(|p| !p.is_empty())
@@ -1234,18 +1269,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fullwidth_spaces_are_kept() {
+        let text = |source: &str| first_inline(&parse(source)).text.replace('\u{3000}', "□");
+        for (source, expected) in [
+            ("　　春天", "□□春天"),
+            ("# 　　標題", "□□標題"),
+            ("王　小明　　先生", "王□小明□□先生"),
+            ("甲  \n　　乙", "甲\n□□乙"),
+            ("甲<br>　　乙", "甲\n□□乙"),
+            ("甲\n　　乙", "甲 □□乙"),
+            ("a　 b 　c", "a□ b □c"),
+            ("用 `　` 縮排", "用 □ 縮排"),
+            ("&#12288;&#x3000;甲", "□□甲"),
+            ("　**甲**　\n乙", "□甲□ 乙"),
+            ("<p>　　甲　乙</p>", "□□甲□乙"),
+            ("<p>甲<br> 　乙</p>", "甲\n□乙"),
+        ] {
+            assert_eq!(text(source), expected, "{source:?}");
+        }
+        // 別種固定寬度的空白，直接打的和寫成實體的都一樣
+        for (spelling, c) in [
+            ("\u{2003}", '\u{2003}'),
+            ("\u{2009}", '\u{2009}'),
+            ("&emsp;", '\u{2003}'),
+            ("&ensp;", '\u{2002}'),
+            ("&thinsp;", '\u{2009}'),
+            ("&#8192;", '\u{2000}'),
+            ("&#x200A;", '\u{200a}'),
+        ] {
+            for (source, expected) in [
+                ("□□春天", "□□春天"),
+                ("# □標題", "□標題"),
+                ("甲□乙  \n□丙\n□丁", "甲□乙\n□丙 □丁"),
+                ("<p>□□甲□乙<br>□丙</p>", "□□甲□乙\n□丙"),
+            ] {
+                assert_eq!(
+                    first_inline(&parse(&source.replace('□', spelling))).text,
+                    expected.replace('□', &c.to_string()),
+                    "{spelling} {source:?}"
+                );
+            }
+        }
+        let doc = parse("- 　項目\n\n> 　引文\n\n| 　甲 |\n|---|\n| 　乙 |");
+        let [
+            Block::List { items, .. },
+            Block::Quote(quote),
+            Block::Table { header, rows, .. },
+        ] = &doc.blocks[..]
+        else {
+            panic!("{:?}", doc.blocks)
+        };
+        let first = |blocks: &[Block]| match &blocks[0] {
+            Block::Paragraph { content, .. } => content.text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(first(&items[0].blocks), "　項目");
+        assert_eq!(first(quote), "　引文");
+        assert_eq!([&*header[0].text, &*rows[0][0].text], ["　甲", "　乙"]);
+    }
+
+    #[test]
+    fn lines_with_only_fullwidth_spaces_add_nothing() {
+        for (source, expected) in [
+            ("甲\n\n　\n\n乙", vec!["甲", "乙"]),
+            ("甲\n　　\n乙", vec!["甲 乙"]),
+            ("　\n甲\n　", vec!["甲"]),
+            ("甲\n\n\u{2003}\n\n乙\n\u{2003}\n丙", vec!["甲", "乙 丙"]),
+            ("<p>甲</p><p> \n </p>", vec!["甲"]),
+            // 特地寫出來的是一個空行，和 `&nbsp;` 一樣
+            ("甲\n\n&emsp;\n\n&nbsp;", vec!["甲", "\u{2003}", "\u{a0}"]),
+            (
+                "<p>甲</p><p>　</p><p>&nbsp;</p>",
+                vec!["甲", "　", "\u{a0}"],
+            ),
+        ] {
+            let doc = parse(source);
+            let texts: Vec<&str> = doc
+                .blocks
+                .iter()
+                .map(|block| match block {
+                    Block::Paragraph { content, .. } => content.text.trim_end_matches(' '),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(texts, expected, "{source:?}");
+        }
+    }
+
+    #[test]
     fn whitespace_runs_collapse_like_qt() {
         // 期望值是原版（Qt）實際排出來的文字
         let doc = parse("para a  b \u{3000}\u{3000}c\u{a0}\u{a0}d `x    y` end");
-        assert_eq!(first_inline(&doc).text, "para a b c\u{a0}\u{a0}d x y end");
+        assert_eq!(
+            first_inline(&doc).text,
+            "para a b \u{3000}\u{3000}c\u{a0}\u{a0}d x y end"
+        );
         assert_eq!(
             first_inline(&parse("# head  two  spaces")).text,
             "head two spaces"
-        );
-        assert_eq!(
-            first_inline(&parse("\u{3000}\u{3000}段落開頭")).text,
-            "段落開頭",
-            "段首的全形空白丟掉"
         );
         assert_eq!(
             first_inline(&parse("a  **b**  c  \nd")).text,
@@ -1265,14 +1386,35 @@ mod tests {
     }
 
     #[test]
+    fn blank_lines_around_fenced_code_are_dropped() {
+        for (code, expected) in [
+            ("x = 1\n", "x = 1"),
+            ("\n\nx = 1\n\n\n", "x = 1"),
+            ("   \nx = 1\n    ", "x = 1"),
+            ("\t\nx = 1", "x = 1"),
+            ("\n    x = 1  \n", "    x = 1  "),
+            ("x\n\n\ny", "x\n\n\ny"),
+            ("x\n\u{3000}", "x\n\u{3000}"),
+            ("\n\n", ""),
+        ] {
+            let doc = parse(&format!("```\n{code}\n```\n"));
+            assert!(
+                matches!(&doc.blocks[0], Block::Code { code, .. } if code == expected),
+                "{code:?}：{:?}",
+                doc.blocks[0]
+            );
+        }
+    }
+
+    #[test]
     fn html_block_entities_decode_like_qt() {
         // 期望值是原版 Qt 實際解出來的：HTML 4 的名稱都認得，`&and;` 是 U+22A5（Qt 的值）、
-        // `&emsp;` 是一般空白，不認得的原樣留著
+        // 不認得的原樣留著
         assert_eq!(
             decode_entities(
                 "&copy; &mdash;&hellip;&eacute;&frac12;&trade; &bogus; &and; a&emsp;b &#x41;&#66; &AMP;&percnt;"
             ),
-            "© —…é½™ &bogus; \u{22a5} a b AB &%"
+            "© —…é½™ &bogus; \u{22a5} a\u{2003}b AB &%"
         );
         assert_eq!(
             decode_entities("a &amp b &thetasym; c"),

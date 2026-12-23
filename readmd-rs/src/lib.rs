@@ -18,6 +18,7 @@ pub mod link_dialog;
 pub mod links;
 pub mod markdown;
 pub mod pages;
+pub mod powershell;
 pub mod pytext;
 pub mod search;
 pub mod settings;

@@ -1,0 +1,49 @@
+cc
+ddddddddd
+    cccccc
+dddddddddd cccc
+    cccccccccc cccccccc c ccccc ccc
+dddddd  ccccc
+cc
+c ddddddddd cccc
+c
+cc dddddddd cccccc
+  c ccccccccc cccccccc
+ccccccccc cccccccc ccc
+.kkkkkkkkkkkkk...
+kkkkk.
+    .kkkkkkkkk.kkkkkkkkk . vvvvv. kkkkkkkk....
+    .kkkkkkkkkkk.ssss. sssssss. sss.. tttttttttt vvvvv.
+    ttttttttttttttttttttttttttttttttttttttvvvv . .... ...
+    ttttttttvvvvvv c cccc
+.
+
+kkkkkkkk kkkkkkkfffffffffff .
+    kkkkkkk .
+        kkkkkkk....... . vv..... oooooooo sssssss. seeseeseess .
+        fffffffffffff ..... vvvvvvvvvvvv ....... ..ff . ffffffffffff . vv....... ooo .... oooo oooo vvvvvvvvvvvv .
+        kkkkkkk .vv kk vvvvvv. . kk .vv ooo tttttttt. . kkkkkkkk . kkkk . kkkkkk vvvvv . .
+    .
+.
+
+ff ........ ff
+ff ........ . ffff ...... . ffffff ...... .
+........ .....
+.....
+vv . ss ..vvvvvv....... s ssssss..kk .vv. . sss ..ffffffff ....... ssssss.s . kkkk . sss .. sssss
+vv . sss . ss . ss
+vvvvv . ss
+sss sssss ssss ..ffffffff sss.
+  ss ssssssss
+ss
+vvvvvvv . ss
+sssss sss sss sssss
+ ss
+ss
+fffffffffffffffff vvvvv. ......... ...... oo ooooo . ....
+......... .. .. vvvvvv.. ... .. .. .. vvvvvv
+ttttt tttttttt t tttttt.......... vv... ... ...... ..
+... .. . . . . . . . .... .
+kkk . kkkkk sseessss . kkkkk tttttttttttttt ttttttttttt . . kkkkkkk . .
+............ .........vvvvvv
+..... ...... ... . ....

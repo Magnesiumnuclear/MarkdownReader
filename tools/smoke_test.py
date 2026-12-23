@@ -350,6 +350,139 @@ def last_error(stderr: str) -> str:
 # ===========================================================================
 # 區塊：渲染與閱讀
 # ===========================================================================
+def _check_wide_spaces() -> None:
+    """全形空白與 &emsp; 這類固定寬度的空白照留：中文段落常用它們縮排。
+
+    以前 Python-Markdown 會去掉區塊開頭的，Qt 會把其他的縮成一個半形空白。
+    """
+    import html
+    import time
+
+    from PyQt6.QtGui import QTextCursor, QTextDocument
+
+    from app import document
+
+    space = chr(0x3000)
+
+    def page_of(source):
+        return document.render_document(source, document.meta_for_pasted(source), "light")
+
+    def texts(doc, char=space):
+        """每一段的文字；全形空白（或 char）寫成 □，換行寫成 /，沒有字的段落略過。"""
+        found, block = [], doc.begin()
+        while block.isValid():
+            text = block.text().replace(char, "□").replace(chr(0x2028), "/")
+            if text.strip():
+                found.append(text.strip(" "))
+            block = block.next()
+        return found
+
+    def shown(source, spelling=space):
+        doc = QTextDocument()
+        doc.setHtml(page_of(source.replace("□", spelling)))
+        return texts(doc, html.unescape(spelling))
+
+    def differences(cases, spelling=space):
+        got = {source: shown(source, spelling) for source in cases}
+        return {k: v for k, v in got.items() if v != cases[k]}
+
+    at_start = {
+        "□□春天": ["□□春天"],
+        "甲\n\n□□乙": ["甲", "□□乙"],
+        "# □□標題": ["□□標題"],
+        "□□標題\n===": ["□□標題"],
+        "- □項目\n- 二": ["□項目", "二"],
+        "1. □項目": ["□項目"],
+        "> □□引文": ["□□引文"],
+        "> - □巢狀": ["□巢狀"],
+        "名詞\n:   □定義": ["名詞", "□定義"],
+        "| □甲 |\n|---|\n| □乙□丙 |": ["□甲", "□乙□丙"],
+        "甲[^1]\n\n[^1]: □註腳": ["甲1", "□註腳" + chr(0xA0) + "↩"],
+        "<div markdown=\"1\">\n\n□□裡面\n\n</div>": ["□□裡面"],
+        "<p>\n□□原始</p>": ["□□原始"],
+    }
+    wrong = differences(at_start)
+    check("區塊開頭的全形空白照留（段落、標題、清單、引言、表格、註腳、HTML）",
+          not wrong, str(wrong))
+    inside = {
+        "王□小明□□先生": ["王□小明□□先生"],
+        "甲  \n□□乙": ["甲/□□乙"],
+        "甲<br>□□乙": ["甲/□□乙"],
+        "甲\n□□乙": ["甲 □□乙"],
+        "a□ b □c": ["a□ b □c"],
+        "[□連結](x.md)與**粗**□尾": ["□連結與粗□尾"],
+    }
+    wrong = differences(inside | {
+        "用 `□` 縮排": ["用 □ 縮排"],
+        "&#12288;&#x3000;甲": ["□□甲"],
+    })
+    check("句子裡、換行後、行內碼裡的全形空白照留", not wrong, str(wrong))
+    # 同一組情形，換成別種空白與寫法：直接打的字元、具名實體、數字實體
+    wrong = {}
+    for spelling in (chr(0x2003), chr(0x2002), chr(0x2009), "&emsp;", "&ensp;", "&thinsp;",
+                     "&#12288;", "&#8195;", "&#8192;", "&#8202;", "&#x2003;", "&#X200A;"):
+        if bad := differences(at_start | inside, spelling):
+            wrong[ascii(spelling)] = bad
+    check("&emsp;、&ensp;、&thinsp; 與它們的字元、數字寫法也照留", not wrong, str(wrong))
+    wrong = differences({
+        "甲\n\n□\n\n乙": ["甲", "□", "乙"],
+        "用 `□` 縮排": ["用 &emsp; 縮排"],
+        "```\n□a\n```": ["&emsp;a"],
+    }, "&emsp;")
+    check("單獨一段的 &emsp; 是一個空行（和 &nbsp; 一樣），程式碼裡的照原文字顯示",
+          not wrong, str(wrong))
+    wrong = differences({
+        "甲\n\n□\n\n乙": ["甲", "乙"],
+        "甲\n□□\n乙": ["甲 乙"],
+        "□\n甲": ["甲"],
+    })
+    check("整行只有全形空白的不多出一段，也不在句子裡留空格", not wrong, str(wrong))
+    wrong = differences({
+        "```\n□□a\n```": ["□□a"],
+        "    □*a*\n    □\n    b": ["□*a*", "□", "b"],
+        "`&#12288;`": ["&#12288;"],
+    })
+    check("程式碼裡的全形空白與實體原樣顯示", not wrong, str(wrong))
+    check("程式碼區塊裡不插標籤",
+          "white-space" not in page_of(f"```\n{space}a\n```\n\n    {space}b\n"))
+
+    tasks = page_of(f"- [ ] {space}甲\n- [x]{space}乙")
+    check("任務清單：方括號後面的全形空白可以當分隔，再後面的是內容",
+          tasks.count("taskbox") == 2 and shown("- [ ] □甲") == [chr(0xFFFC) + "□甲"]
+          and shown("- [x]□乙") == [chr(0xFFFC) + "乙"], tasks[-400:])
+    parsed = document.markdown_to_html(
+        f"## {space}甲{space}乙\n\n## 使用{space}`cmd`\n\n"
+        f"{space}* 丙* 丁\n\n戊{space}* 己* 庚\n", "light")
+    check("標題 id 與強調符號的判斷不受影響",
+          'id="甲-乙"' in parsed and 'id="使用-cmd"' in parsed and "<em>" not in parsed,
+          parsed)
+    image = page_of(f'![{space}圖](a.png "{space}題")')
+    check("屬性裡的全形空白不包標籤",
+          document.image_alts(image) == {"a.png": f"{space}圖"}
+          and "white-space" not in image, image)
+    check("沒有這些空白的文件不多出標籤",
+          "white-space" not in page_of("# 甲\n\n乙 &amp; 丙&nbsp;丁 &#8203; &#8211;"))
+
+    # 長文件分段載入：後面的片段走 insertHtml，一樣要留住
+    head, chunks = document.split_for_progressive_render(
+        page_of("\n\n".join(f"{space}{space}第{n}段" for n in range(300))))
+    doc = QTextDocument()
+    doc.setHtml(head)
+    cursor = QTextCursor(doc)
+    for chunk in chunks:
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertHtml(chunk)
+    got = texts(doc)
+    check("分段載入的片段也留住縮排",
+          bool(chunks) and sum(text.count("□□第") for text in got) == 300,
+          f"片段 {len(chunks)} {got[-2:]}")
+
+    started = time.perf_counter()
+    page_of(space * 30000 + "\n\n" + space * 30000 + "甲\n\n" + "# " * 3000 + space + "乙")
+    elapsed = time.perf_counter() - started
+    check("很長的一整行全形空白不會拖慢", elapsed < 0.8, f"{elapsed:.2f} 秒")
+
+
 def section_rendering(args) -> None:
     from PyQt6.QtCore import QEventLoop, QSettings, Qt, QTimer, QUrl
     from PyQt6.QtGui import QColor, QDesktopServices, QImage
@@ -590,6 +723,9 @@ def section_rendering(args) -> None:
     elapsed = _time.perf_counter() - t0
     check("12 MB 純文字讀檔含統計在 0.3 秒內（逐字元迴圈要 0.5 秒以上）",
           elapsed < 0.3, f"{elapsed * 1000:.0f} ms")
+
+    # --- 全形空白、&emsp; ----------------------------------------------------
+    _check_wide_spaces()
 
     # --- 中文標題的錨點 ------------------------------------------------------
     # toc 預設的 slugify 把非 ASCII 全丟掉：`## 表格` 的 id 變成 _1，而手寫的

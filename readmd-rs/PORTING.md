@@ -13,7 +13,7 @@ cargo test                     # 單元測試、差異測試、排版對照
 cargo clippy --all-targets -- -D warnings
 ```
 
-排版測試（`tests/layout_qt.rs`）和斷行對照表需要系統裝有微軟正黑體、Cascadia Code（或 Consolas）、新細明體、Segoe UI Symbol。
+排版測試（`tests/layout_qt.rs`）和斷行對照表需要系統裝有微軟正黑體、Cascadia Code、Consolas、新細明體、Segoe UI Symbol。
 
 ---
 
@@ -29,7 +29,7 @@ cargo clippy --all-targets -- -D warnings
 | `app/styles.py` `build_doc_css` ＋ Qt 的 rich text 排版（`app/browser.py`） | `layout.rs`、`wrap.rs`、`fonts.rs` | 區塊模型 → egui Galley；斷行、行高、邊距、表格照 Qt 實測重現（見第 4 節） |
 | `app/title_bar.py`、`assets/icons/*.svg` | `title_bar.rs`、`icons.rs` | 無邊框視窗的標題列、按鈕、邊緣縮放；圖示照 SVG 的座標用線條畫。程式圖示由 `tools/gen_app_icon.py` 從原版的 SVG 轉成 PNG |
 | Python-Markdown 的「路徑可以有空白」 | `spaced_paths.rs` | 解析前替這種路徑補上 `<>` |
-| Pygments | `highlight.rs` | syntect，語法集用 `two-face`。新開的文件先畫沒上色的程式碼，在背景上色（`Flat::color_in_background`） |
+| Pygments | `highlight.rs`、`powershell.rs` | syntect，語法集用 `two-face`；PowerShell 自己斷詞。新開的文件先畫沒上色的程式碼，在背景上色（`Flat::color_in_background`） |
 | `app/theme.py` | `theme.rs` | 色票照抄（測試逐色比對） |
 | `app/find_bar.py` | `search.rs`（邏輯）＋ `app.rs`（介面） | 比對、去抖、循環、置中判斷可以不開視窗測 |
 | `app/tab_bar.py`、`app/window_manager.py` 的分頁規則 | `tabs.rs` ＋ `app.rs` | 關分頁後的焦點、最近關閉、`Ctrl+1…9`、`Ctrl+Tab`；「返回」的紀錄（`Visits`）也在這裡 |
@@ -43,7 +43,7 @@ cargo clippy --all-targets -- -D warnings
 | QSettings（登錄檔） | `settings.rs` | INI 檔，鍵名沿用（DESIGN 第 34 條） |
 | `app/win32.py` | `win32.rs` | 檔案總管選取、開檔對話框、前景視窗、本地時間、錄影排除（`set_capture_hidden`） |
 
-程式量（不含空行與註解）：Rust 約 14,000 行，其中檔內的測試模組約 3,700 行（不含產生出來的 `html_entities.rs`；
+程式量（不含空行與註解）：Rust 約 14,700 行，其中檔內的測試模組約 3,900 行（不含產生出來的 `html_entities.rs`；
 照 `cargo fmt` 的格式算，沒套用之前行寬較寬、行數較少）；
 上表原版的檔案合計約 6,000 行 Python（標題列、設定面板、Mermaid 的檔案沒算；`viewer.py` 等檔案裡的 Mermaid、拖曳分頁程式碼有算進去）。
 Rust 多出來的主要是 `layout.rs`／`wrap.rs`：
@@ -71,7 +71,7 @@ Rust 多出來的主要是 `layout.rs`／`wrap.rs`：
 | `section_portable` | `settings.rs`：`data_dir_honors_portable_root` | |
 | `section_tab_dnd`、`section_mermaid`、`section_installer`、`section_teardown` | 無 | 不在範圍內（DESIGN 第 1 節「不做」） |
 | （原版沒有，搜尋列的行為散在各 section） | `search.rs` 18 個 | 照 `find_bar.py` 的行為寫的特性測試 |
-| （原版沒有，排版由 Qt 負責） | `wrap.rs` 17 個、`layout.rs` 8 個、`tests/layout_qt.rs` 15 個、`fonts.rs` 8 個 | 期望值都是讓原版實際排版量出來的（見第 4 節） |
+| （原版沒有，排版由 Qt 負責） | `wrap.rs` 17 個、`layout.rs` 8 個、`tests/layout_qt.rs` 17 個、`fonts.rs` 10 個 | 期望值都是讓原版實際排版量出來的（見第 4 節） |
 | `section_window` 的標題列、`section_rendering` 的圖片路徑 | `title_bar.rs` 7 個、`icons.rs` 6 個、`spaced_paths.rs` 3 個 | 視窗的實際動作（拖曳、縮放、最大化）由 `tools/accept_title_bar.py` 實機驗收 |
 | （原版沒有，跟著系統主題） | `theme.rs`：`system_theme_matches_registry` | 直接用 `reg query` 讀同一個登錄值比對 |
 
@@ -93,6 +93,7 @@ repo 內的文件實際碰到的差異，以及差異測試和文件核對時用
 | 標題：`#` 後沒空白、7 個 `#` | `#Title` 是第 1 層標題；7 個 `#` 是第 6 層、標題文字開頭留一個 `#` | 都是一般段落 | 差異測試的允許清單 |
 | 兩段引言中間只隔一個空行 | 併成同一個引言（兩個段落） | 兩個引言（中間多 16px） | 合成的 `mixed.md`（22 處） |
 | 項目之間有空行的任務清單（鬆散清單） | 只有空行兩側的項目包成段落，那些項目的 `[ ]`、`[x]` 照原文字顯示 | 整個清單都是鬆散的（每項都包成段落），一律換成方塊（GFM） | 合成的 `mixed.md`（兩組任務清單只隔一個空行，每處差 3–8px） |
+| 沒有收尾的程式碼圍欄 | 不算程式碼區塊，圍欄記號和內容排成一般段落 | 程式碼區塊，一直到文件結尾（CommonMark） | 原版實測 |
 | HTML5 才有的實體（`&check;` 等）寫在一般段落裡 | Qt 不認得，照原文字顯示 | 解碼成字元（pulldown-cmark） | 極少見；HTML 區塊裡的實體照 Qt 的 258 個表（第 4 節） |
 
 ### 3.2 其他
@@ -114,8 +115,11 @@ repo 內的文件實際碰到的差異，以及差異測試和文件核對時用
   重新載入、換主題、改字級時照舊同步上色，免得閃一下。
 - **語法高亮的語言**：語法集用 `two-face` 0.5.1（bat 整理的 213 種；syntect 內附的是 75 種），多了 TOML、TypeScript、INI、
   Dockerfile、Kotlin、Swift、SCSS、CMake 等。仍然比 Pygments 少，這些程式碼區塊在 Rust 是單色：
-  - 沒有語法檔的：**PowerShell**、VB.NET、HLSL 等。`two-face` 有 PowerShell，但那份語法要用 C 寫的 Oniguruma
-    正規式引擎，配純 Rust 的引擎時會被排除。
+  - 沒有語法檔的：VB.NET、HLSL 等。
+  - PowerShell 有顏色，但不是用語法檔：`two-face` 的那份要用 C 寫的 Oniguruma 正規式引擎，所以 `powershell.rs` 自己斷詞，
+    哪些字算哪一類照 Pygments（怪規則也照抄：`ForEach-Object` 是關鍵字 `ForEach` 接一般文字）。顏色照 Rust 版的配色取，
+    和原版不同色。不跟的兩處：緊接文字的 `%`、`?`（`%H`）原版當成關鍵字，Rust 是一般文字；空的 here-string
+    （`@"` 換行 `"@`）原版不認得、後面整片變成字串，Rust 當成空字串。`pwsh-session`、`ps1con` 當成一般程式碼。
   - 語法集認不得的別名（`shell`、`python3`、`docker`、`csharp`、`objc`、`golang` 等）由 `highlight.rs` 的 `ALIASES` 對照，
     只收 Pygments 認得的名稱。少數借用最接近的語法，顏色會和原版不同：`console`、`pycon`、`irb` 當成一般程式碼
     （原版會分出提示符號和輸出），`jsx` 用 TypeScriptReact，`mysql`、`postgresql`、`tsql` 用一般 SQL，`cuda`、`arduino` 用 C++。
@@ -164,7 +168,9 @@ egui 自己的排版和 Qt 不同，下面這些都是照原版的閱讀元件�
   表格欄的自然寬度也算進去。
 - 只有離行寬不到「字型自己宣告的最大凸出量」（`hhea` 表）時才看凸出多少（`fonts::declared_overhang`）。
   粗體正黑體只宣告 0.08em，所以粗斜體的字通常會超出一點也不換行；這是 Qt 省時間的做法，照搬。
-- 程式碼裡中文用新細明體後備（原版 Cascadia Code 沒有中文時 Qt 選到的字型）。
+- 程式碼裡中文用新細明體後備（原版 Cascadia Code 沒有中文時 Qt 選到的字型）；其他缺字先找 Consolas。
+- 字型的上升、下降照 Windows 的規則：沒設 USE_TYPO_METRICS 的用 OS/2 表的 win 值。egui 用 hhea 值，
+  用到的字型裡只有 Consolas 兩者不同。
 
 **圖片**
 
@@ -205,11 +211,23 @@ egui 自己的排版和 Qt 不同，下面這些都是照原版的閱讀元件�
 
 原版把 Markdown 轉成 HTML 再交給 Qt，Qt 的 HTML 解析器會改動文字；Rust 不經 HTML，所以照做：
 
-- 連續空白（含全形空白 U+3000、tab、U+2028；不含不換行空格 U+00A0）縮成一個半形空白，區塊開頭、強制換行後的空白去掉，
+- 連續空白（tab、U+2028 等；不含不換行空格 U+00A0、全形空白 U+3000、`&emsp;` 那一組 U+2000–U+200A）縮成一個半形空白，區塊開頭、強制換行後的空白去掉，
   跨行內樣式也算連續。程式碼區塊（`pre`）不縮；行內程式碼也縮。
+- 全形空白與 `&emsp;`、`&ensp;`、`&thinsp;` 照留（2026-12-23 起，原版也同時改了；以前兩版都會丟掉區塊開頭的、
+  把句子裡的縮成半形空白）。整行只有這種字元的當成沒有字：不多出一段，也不在句子裡留空格；寫成實體的、
+  和 HTML 區塊裡的則是一個空行，和 `&nbsp;` 一樣。
+- 這些空白的寬度：內文用 Segoe UI 的，程式碼裡用 Consolas 的（原版等寬字型清單的第二個，Cascadia Code 沒有這些字）。
+  細空格 egui 固定當成半個半形空白，用 `thin_space_width` 調成一樣寬。
+  沒對齊的一種：程式碼裡直接打細空格（U+2009）又混中文，某些字級的行高差 1～3px。
+- 一行開頭的空白不會自己占一列（2026-12-23）：一段以空白開頭（程式碼的縮排、內文的全形空白、`&emsp;`），
+  第一個字又長到一行放不下時，接在空白後面排、從字中間斷開，不在空白後面換行。空白剛好放滿一行時也至少接一個字，
+  超出行寬照排。空白自己就比一行寬，或空白後面已經有放得下的斷行點（`    x 長字`、`    aaa/長字`）時照一般規則；
+  不換行空格算一般的字，不套用這條。縮排的長型別名稱、一長串沒有空白的數字會碰到。
 - Python-Markdown 先對整份原文做 `expandtabs(4)`：程式碼區塊裡的 tab 變成補到 4 的倍數的空白。
+- 程式碼圍欄裡開頭和結尾的空行都去掉（2026-12-23；原版 `CodeHilite.hilite` 的 `strip('\n')`）。只有半形空白或 tab 的行也算空行
+  （Python-Markdown 先把它們清成空行），只有全形空白的不算；中間的空行、第一行的縮排、行尾的空白照留，整塊都是空行時剩一個空行。
 - HTML 區塊裡的實體只認 Qt 認得的 258 個（HTML4 的 252 個加 `apos`、`AMP`、`GT`、`LT`、`QUOT`、`percnt`），
-  連 Qt 的怪值也照抄：`&and;` → ⊥、`&or;` → ⊦、`&emsp;`／`&ensp;`／`&thinsp;` → 一般空白。
+  連 Qt 的怪值也照抄：`&and;` → ⊥、`&or;` → ⊦。
   表由 `tools/gen_entities.py` 讓 Qt 逐個解碼產生（`src/html_entities.rs`）。
 - 標題 id：圖片的替代文字不算（`# Logo ![b](b.png) Title` → `logo-title`）；重複時加的編號照 Python 的整數加一
   （`x_007` 的下一個是 `x_8`，超過 64 位元也照算）。
@@ -248,14 +266,19 @@ egui 自己的排版和 Qt 不同，下面這些都是照原版的閱讀元件�
 
 | 項目 | 指令 | 結果 |
 |---|---|---|
-| 建置 | `cargo build --release` | 成功；`readmd.exe` 11,781,120 bytes |
-| 測試 | `cargo test` | 238 個全過（lib 220、差異 3、排版對照 15） |
+| 建置 | `cargo build --release` | 成功；`readmd.exe` 11,812,864 bytes |
+| 測試 | `cargo test` | 251 個全過（lib 231、差異 3、排版對照 17） |
 | clippy | `cargo clippy --all-targets -- -D warnings` | 無警告 |
-| 突變驗證 | `py -3.13 -X utf8 tools/mutate.py . <報告檔>`：一次弄壞一處、跑對應測試，看該測試有沒有失敗。在 `target/mutants/` 的複本上平行跑，不動 `src/` | 150 個全部抓到（2026-12-23 加上返回、設定、釘選、錄影排除之後整組重跑過 148 個，之後補了連結的縫，加跑新的 2 個）。只涵蓋有單元測試的部分（見第 5 節）。把語法集換回 syntect 內附的，`languages_beyond_the_syntect_defaults_get_colors` 會失敗 |
+| 突變驗證 | `py -3.13 -X utf8 tools/mutate.py . <報告檔>`：一次弄壞一處、跑對應測試，看該測試有沒有失敗。在 `target/mutants/` 的複本上平行跑，不動 `src/` | 200 個全部抓到（2026-12-23 修掉兩個排版差異之後整組重跑）。只涵蓋有單元測試的部分（見第 5 節）。把語法集換回 syntect 內附的，`languages_beyond_the_syntect_defaults_get_colors` 會失敗 |
 | 排版對照 | `sample.md`、`README.md`、`docs/01`、`docs/04` × 7 種設定（寬 700／970／1600、字級 8／11／16／24、行高 140／160／200），`tools/cmp_many.sh`，最終程式碼 | 28 組的文件總高度和原版完全相同，配得上的區塊位置也都一致（用每個區塊文字的前 8 個字配對；圖片、分隔線等沒有文字的配不上） |
 | 排版對照 | 根目錄與 `docs/` 的 15 份文件（寬 970、11pt），最終程式碼 | 12 份總高度和原版完全相同。不同的 3 份：`HANDOFF.md`（清單縮排、清單裡的圍欄）、`docs/07`（段落後接清單，80px）、`Mermaid 測試.md`（Mermaid）。`專案架構路徑.md` 有 1 個區塊被比對腳本配錯（兩行開頭都是「→ Window」），總高度相同 |
 | 排版對照 | `tests/data/inline_images.md`（28 張圖片，行內、清單、表格、引言、破圖）× 4 種設定 | 每張圖片的位置和文件總高度都和原版相同 |
+| 排版對照 | `tests/data/fullwidth_spaces.md`（全形空白在各種區塊開頭、句中、換行後）× 10 種設定（寬 420～1300、字級 8～24） | 總高度全部和原版相同；寬 970、11pt 的每一段文字與位置也相同 |
+| 排版對照 | `tests/data/wide_spaces.md`（同一份內容換成 `&emsp;`、`&ensp;`、`&thinsp;`、直接打的 em 空格）× 同樣 10 種設定 | 總高度全部和原版相同；寬 970、11pt 的每一段文字與位置也相同 |
+| PowerShell 的類別 | 這台電腦上 Windows 與 PowerShell 模組、這個專案的 405 個 `.ps1`／`.psm1`，共 400 萬字，逐字和 Pygments 2.21.0 比 | 只有 1 個字不同（`%H` 的 `%`，刻意不跟）。斷詞共 26ms，Pygments 4.5 秒。`tests/data/powershell.ps1` 是濃縮的樣本，期望值由 `tools/gen_powershell.py` 產生 |
+| 排版對照 | `tests/data/powershell.ps1` × 7 種設定，加上 25 個真實腳本（各取前 150 行）× 寬 560、970 | 57 組總高度全部和原版相同（修掉「開頭的空白自己占一列」和「圍欄頭尾的空行」之前有 7 組不同）。上色與否高度一樣 |
+| 排版對照 | 上面兩條規則的邊界情況 87 種（空白的種類與長度、空白後面接什麼、各種區塊；圍欄頭尾的空行、只有空白的行、有無語言、波浪圍欄），寬 420、11pt | 85 種總高度和原版相同；不同的 2 種是沒有收尾的圍欄（3.1）和 Mermaid（不做） |
 | 排版對照 | `tests/data/italics.md` × 6 種字級 × 200 種寬度，挑出「凸出規則會影響結果」的 81 組和原版比 | 81 組總高度全部相同 |
-| 實機驗收 | `tools/accept_title_bar.py --real-mouse`、`tools/accept_minimized.py`、`tools/accept_missing.py`；畫面檢查 | 2026-12-23 在 13:46 建置的執行檔（最終程式碼）上跑，三支全部通過。`accept_title_bar.py` 33 項：內容蓋滿整個視窗、最大化時剛好是工作區、四個角是圓的、邊緣沒有框線、最大化與還原（按鈕、雙擊）、最小化、換主題、開搜尋列、拖曳移動、拉右下角／左邊／上緣、縮放後還能移動、按最右上角那一個像素關閉（結束碼 0）；釘選（系統的最上層狀態、存檔）、錄影排除（系統讀回 0x11，螢幕截圖和視窗截圖都拍不到，關掉後恢復）、兩者下次啟動照舊、設定面板開關、點連結之後按返回回到原來的位置。`accept_minimized.py`：最小化時轉交，0.18 秒內還原並換成新檔。`accept_missing.py`：轉交不存在的路徑，開出錯誤頁分頁、第二個行程結束碼 0。設定面板（深色、淺色、420 點寬）和外部連結對話框的長相，是把程式畫出來的內容算成圖片看的，沒有開視窗。搜尋、字級、分頁、檔案改了自動重新載入是 2026-12-22 在較早的建置上手動看的 |
+| 實機驗收 | `tools/accept_title_bar.py --real-mouse`、`tools/accept_minimized.py`、`tools/accept_missing.py`；畫面檢查 | 2026-12-23 在 19:03 建置的最終執行檔上跑，三支全部通過（後兩支放在另一個桌面上跑，不看畫面也不送滑鼠）。`accept_title_bar.py` 33 項：內容蓋滿整個視窗、最大化時剛好是工作區、四個角是圓的、邊緣沒有框線、最大化與還原（按鈕、雙擊）、最小化、換主題、開搜尋列、拖曳移動、拉右下角／左邊／上緣、縮放後還能移動、按最右上角那一個像素關閉（結束碼 0）；釘選（系統的最上層狀態、存檔）、錄影排除（系統讀回 0x11，螢幕截圖和視窗截圖都拍不到，關掉後恢復）、兩者下次啟動照舊、設定面板開關、點連結之後按返回回到原來的位置。`accept_minimized.py`：最小化時轉交，0.19 秒內還原並換成新檔。`accept_missing.py`：轉交不存在的路徑，開出錯誤頁分頁、第二個行程結束碼 0。設定面板（深色、淺色、420 點寬）和外部連結對話框的長相，是把程式畫出來的內容算成圖片看的，沒有開視窗。搜尋、字級、分頁、檔案改了自動重新載入是 2026-12-22 在較早的建置上手動看的 |
 | 沒驗到 | | 拖曳檔案進視窗、`Ctrl+O` 對話框、選取與複製；錄影排除只用螢幕擷取驗過，沒有用錄影軟體實際錄 |
 | 格式 | `cargo fmt --check` | 符合（預設設定；2026-12-23 整份套用） |

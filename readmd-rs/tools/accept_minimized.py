@@ -36,7 +36,7 @@ def window_of(pid):
     def callback(hwnd, _):
         owner = wt.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value == pid and user32.GetWindowTextLengthW(hwnd) > 0:
+        if owner.value == pid and user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
             found.append(hwnd)
         return True
 

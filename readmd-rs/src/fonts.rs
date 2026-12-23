@@ -1,5 +1,5 @@
 //! 字型（比照原版 zh_TW 介面的字型堆疊）：微軟正黑體 → Segoe UI；粗體用兩者的粗體檔；
-//! 等寬 Cascadia Code → Cascadia Mono → Consolas，缺字（中文）時和原版一樣落到新細明體。
+//! 等寬 Cascadia Code（沒有就 Cascadia Mono）→ Consolas，缺字（中文）時和原版一樣落到新細明體。
 //! 符號（↩、✕、↑ 這類）落到 Segoe UI Symbol，最後才是 egui 內建字型。字型檔用記憶體對映，不整個讀進來。
 
 use std::collections::HashMap;
@@ -11,6 +11,7 @@ use eframe::egui::{FontData, FontDefinitions, FontFamily};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
+use skrifa::raw::tables::os2::SelectionFlags;
 use skrifa::{FontRef, MetadataProvider};
 
 use crate::layout::BOLD;
@@ -22,7 +23,14 @@ struct Face {
     index: u32,
     /// 斜體時每往上一個單位往右移多少。
     slant: f32,
+    /// 細空格（U+2009）的寬度，以 em 為單位，照原版實際用的字型。egui 不看字形，一律當成半個半形空白。
+    thin_space: f32,
 }
+
+/// 原版的內文用 Segoe UI 的細空格。
+const THIN: f32 = 0.2;
+/// 原版的程式碼用 Consolas 的，和其他字一樣寬。
+const MONO_THIN: f32 = 0.55;
 
 /// Windows 替沒有斜體檔的字型模擬斜體時傾斜的量（拿原版的字形寬度算出來的，每個字都一樣）。
 const SIMULATED: f32 = 0.3397;
@@ -33,44 +41,67 @@ const UI: Face = Face {
     files: &["segoeui.ttf"],
     index: 0,
     slant: SIMULATED,
+    thin_space: THIN,
 };
 const CJK: Face = Face {
     files: &["msjh.ttc"],
     index: 0,
     slant: SIMULATED,
+    thin_space: THIN,
 };
 const UI_BOLD: Face = Face {
     files: &["segoeuib.ttf"],
     index: 0,
     slant: SIMULATED,
+    thin_space: THIN,
 };
 const CJK_BOLD: Face = Face {
     files: &["msjhbd.ttc"],
     index: 0,
     slant: SIMULATED,
+    thin_space: THIN,
 };
 const MONO: Face = Face {
     files: &["CascadiaCode.ttf", "CascadiaMono.ttf", "consola.ttf"],
     index: 0,
     slant: MONO_ITALIC,
+    thin_space: MONO_THIN,
+};
+/// 原版等寬字型清單的第二個：Cascadia Code 沒有的字先找它（em 空格這一組）。
+const MONO_SECOND: Face = Face {
+    files: &["consola.ttf"],
+    index: 0,
+    slant: MONO_ITALIC,
+    thin_space: MONO_THIN,
 };
 /// 原版的等寬字型沒有中文字，Qt 會落到新細明體（mingliu.ttc 裡的第 2 個字型 PMingLiU）。
 const MONO_CJK: Face = Face {
     files: &["mingliu.ttc"],
     index: 1,
     slant: SIMULATED,
+    thin_space: THIN,
 };
 const SYMBOL: Face = Face {
     files: &["seguisym.ttf"],
     index: 0,
     slant: SIMULATED,
+    thin_space: THIN,
 };
-const ALL: [&Face; 7] = [&UI, &CJK, &UI_BOLD, &CJK_BOLD, &MONO, &MONO_CJK, &SYMBOL];
+const ALL: [&Face; 8] = [
+    &UI,
+    &CJK,
+    &UI_BOLD,
+    &CJK_BOLD,
+    &MONO,
+    &MONO_SECOND,
+    &MONO_CJK,
+    &SYMBOL,
+];
 
 /// 每個字型家族依序找字的字型（後面還有 egui 內建的）。
 const PROPORTIONAL_CHAIN: &[&Face] = &[&CJK, &UI, &SYMBOL];
 const BOLD_CHAIN: &[&Face] = &[&CJK_BOLD, &UI_BOLD, &CJK, &UI, &SYMBOL];
-const MONOSPACE_CHAIN: &[&Face] = &[&MONO, &MONO_CJK, &CJK, &SYMBOL];
+const MONOSPACE_CHAIN: &[&Face] = &[&MONO, &MONO_SECOND, &MONO_CJK, &CJK, &SYMBOL];
 
 fn fonts_dir() -> PathBuf {
     let windows =
@@ -104,10 +135,11 @@ fn loaded(face: &Face) -> Option<&'static (&'static Face, String, Blob)> {
 pub fn definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     for (face, name, blob) in LOADED.iter() {
-        defs.font_data.insert(
-            name.clone(),
-            Arc::new(FontData::from_blob(Arc::clone(blob), face.index)),
-        );
+        let mut data = FontData::from_blob(Arc::clone(blob), face.index);
+        if let Some(space) = space_width((**blob).as_ref(), face.index) {
+            data.tweak.thin_space_width = face.thin_space / space;
+        }
+        defs.font_data.insert(name.clone(), Arc::new(data));
     }
     let mut chain = |family: FontFamily, faces: &[&Face], built_in: &FontFamily| {
         let ours = faces
@@ -132,6 +164,16 @@ pub fn definitions() -> FontDefinitions {
         &FontFamily::Monospace,
     );
     defs
+}
+
+/// 半形空白的寬度，以 em 為單位。
+fn space_width(data: &[u8], index: u32) -> Option<f32> {
+    let font = FontRef::from_index(data, index).ok()?;
+    let (size, location) = (Size::unscaled(), LocationRef::default());
+    let em = f32::from(font.metrics(size, location).units_per_em);
+    let glyph = font.charmap().map(' ')?;
+    let width = font.glyph_metrics(size, location).advance_width(glyph)? / em;
+    (width > 0.0).then_some(width)
 }
 
 // ---------------------------------------------------------------- 字形往右凸出的量
@@ -286,7 +328,7 @@ impl VerticalMetrics {
     }
 }
 
-/// 讀字型檔的垂直度量。規則和 egui（以及原版的 Qt）相同：OS/2 設了 USE_TYPO_METRICS 就用
+/// 讀字型檔的垂直度量。規則和 egui 相同：OS/2 設了 USE_TYPO_METRICS 就用
 /// typo 值，否則用 hhea。`index` 是 TTC 檔裡第幾個字型，單一字型檔給 0。
 pub fn vertical_metrics(data: &[u8], index: u32) -> Option<VerticalMetrics> {
     let u16_at = |at: usize| {
@@ -337,26 +379,54 @@ pub fn vertical_metrics(data: &[u8], index: u32) -> Option<VerticalMetrics> {
     })
 }
 
-/// 上面那些字型的度量。
-static METRICS: LazyLock<Vec<VerticalMetrics>> = LazyLock::new(|| {
+/// 原版（Windows）用的度量：沒設 USE_TYPO_METRICS 的字型用 OS/2 的 win 值，行距是 `own`（egui 的值）比它多出來的部分。
+/// 用到的字型裡只有 Consolas 和 egui 的不同。
+fn windows_metrics(data: &[u8], index: u32, own: VerticalMetrics) -> Option<VerticalMetrics> {
+    let font = FontRef::from_index(data, index).ok()?;
+    let os2 = font.os2().ok()?;
+    if os2
+        .fs_selection()
+        .contains(SelectionFlags::USE_TYPO_METRICS)
+    {
+        return Some(own);
+    }
+    let em = f32::from(font.head().ok()?.units_per_em());
+    let ascent = f32::from(os2.us_win_ascent()) / em;
+    let descent = f32::from(os2.us_win_descent()) / em;
+    Some(VerticalMetrics {
+        ascent,
+        descent,
+        gap: (own.height() - ascent - descent).max(0.0),
+    })
+}
+
+/// 上面那些字型的度量：[egui 的, 原版的]。
+static METRICS: LazyLock<Vec<[VerticalMetrics; 2]>> = LazyLock::new(|| {
     LOADED
         .iter()
-        .filter_map(|(face, _, blob)| vertical_metrics((**blob).as_ref(), face.index))
+        .filter_map(|(face, _, blob)| {
+            let own = vertical_metrics((**blob).as_ref(), face.index)?;
+            let windows = windows_metrics((**blob).as_ref(), face.index, own);
+            Some([own, windows.unwrap_or(own)])
+        })
         .collect()
 });
 
 /// egui 排好的字只帶「這個字用的字型」的上升高度和列高（上升＋下降＋行距），不分開給下降和
-/// 行距。拿這兩個值（以 em 為單位）比對已知字型，找回它完整的度量；找不到就是 `None`。
+/// 行距。拿這兩個值（以 em 為單位）比對已知字型，換成原版用的完整度量；找不到就是 `None`。
 pub fn find_metrics(ascent: f32, height: f32) -> Option<VerticalMetrics> {
     closest(&METRICS, ascent, height)
 }
 
-fn closest(table: &[VerticalMetrics], ascent: f32, height: f32) -> Option<VerticalMetrics> {
+fn closest(table: &[[VerticalMetrics; 2]], ascent: f32, height: f32) -> Option<VerticalMetrics> {
     // egui 的度量四捨五入到 1/32 點，換成 em 的誤差遠小於這個門檻
     const TOLERANCE: f32 = 0.02;
     table
         .iter()
-        .map(|m| (m, (m.ascent - ascent).abs() + (m.height() - height).abs()))
+        .map(|[own, windows]| {
+            let distance = (own.ascent - ascent).abs() + (own.height() - height).abs();
+            (windows, distance)
+        })
         .filter(|(_, distance)| *distance < TOLERANCE)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(m, _)| *m)
@@ -540,9 +610,50 @@ mod tests {
             descent: 0.199,
             gap: 0.199,
         };
-        let table = [mono, ming];
+        let table = [[mono, mono], [ming, ming]];
         assert_eq!(closest(&table, 0.80, 1.20), Some(ming));
         assert_eq!(closest(&table, 0.93, 1.16), Some(mono));
         assert_eq!(closest(&table, 1.10, 1.30), None);
+        assert_eq!(
+            closest(&[[ming, mono]], 0.80, 1.20),
+            Some(mono),
+            "用 egui 的值找，回原版的值"
+        );
+    }
+
+    #[test]
+    fn thin_spaces_are_as_wide_as_in_qt() {
+        // 原版的 QFontMetricsF.horizontalAdvance，字級 100px
+        let defs = definitions();
+        for (family, qt) in [
+            (FontFamily::Proportional, 20.0),
+            (FontFamily::Name(BOLD.into()), 20.0),
+            (FontFamily::Monospace, 55.0),
+        ] {
+            let data = &defs.font_data[&defs.families[&family][0]];
+            let space = space_width((*data.font).as_ref(), data.index).expect("半形空白");
+            let ours = data.tweak.thin_space_width * space * 100.0;
+            assert!((ours - qt).abs() < 0.1, "{family:?}：{ours}，原版 {qt}");
+        }
+    }
+
+    #[test]
+    fn line_metrics_match_qt() {
+        // 原版的 QRawFont.ascent、descent、leading，字級 1000px
+        for (face, qt) in [
+            (&UI, [1.0791, 0.2510, 0.0]),
+            (&CJK, [1.0757, 0.2544, 0.0]),
+            (&MONO, [0.9277, 0.2344, 0.0]),
+            (&MONO_SECOND, [0.9199, 0.2510, 0.0]),
+            (&MONO_CJK, [0.8008, 0.1992, 0.1992]),
+            (&SYMBOL, [1.0791, 0.2510, 0.0]),
+        ] {
+            let (_, name, blob) = loaded(face).expect("系統字型");
+            let own = vertical_metrics((**blob).as_ref(), face.index).expect("度量");
+            let m = find_metrics(own.ascent, own.height()).expect("認得的字型");
+            for (ours, qt) in [m.ascent, m.descent, m.gap].into_iter().zip(qt) {
+                assert!((ours - qt).abs() < 0.0001, "{name}：{m:?}，原版 {qt}");
+            }
+        }
     }
 }

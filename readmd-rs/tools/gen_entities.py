@@ -3,7 +3,7 @@
 原版的 Markdown 裡如果有 HTML 區塊（例如 `<p align="center">… &copy; …</p>`），
 原樣交給 Qt 的 HTML 剖析器，實體由 Qt 解。Qt 認得的是 HTML 4 的 252 個名稱，
 加上 `apos`、`AMP`、`GT`、`LT`、`QUOT`、`percnt`，而且有幾個解出來的字和標準不同
-（`&and;` 是 U+22A5、`&or;` 是 U+22A6；`&emsp;`、`&ensp;`、`&thinsp;` 是一般空白）。
+（`&and;` 是 U+22A5、`&or;` 是 U+22A6）。
 這裡逐一試過 HTML5 的全部名稱，只收 Qt 真的會解的，值照 Qt 的結果。
 
 執行（要能 import PyQt6，用原版的環境）：py -3.13 -X utf8 readmd-rs/tools/gen_entities.py，再跑一次 cargo fmt。
@@ -27,7 +27,8 @@ def qt_decodes() -> dict[str, str]:
     for name in sorted(names):
         # 一個名稱一份文件：解出換行之類的名稱不會把後面的結果錯開
         doc = QTextDocument()
-        doc.setHtml(f"<p>x&{name};x</p>")
+        # pre-wrap：不然 &emsp; 這類解出來之後會被縮成半形空白
+        doc.setHtml(f'<p style="white-space:pre-wrap">x&{name};x</p>')
         text = doc.begin().text()
         if text != f"x&{name};x":
             assert text.startswith("x") and text.endswith("x"), (name, text)
