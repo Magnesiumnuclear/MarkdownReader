@@ -2537,26 +2537,26 @@ fn draw_items(
                 );
             }
             Paint::Text(text) => {
+                let mut galley = Arc::clone(&text.galley);
                 if let Some(unit) = text.unit {
                     let start = dc.matches.partition_point(|m| m.unit < unit);
-                    for (k, m) in dc
+                    let marks = dc
                         .matches
                         .iter()
                         .enumerate()
                         .skip(start)
                         .take_while(|(_, m)| m.unit == unit)
-                    {
-                        let color = if Some(k) == dc.current {
-                            dc.palette.find_current_bg
-                        } else {
-                            dc.palette.find_match_bg
-                        };
-                        for r in layout::range_rects(&text.galley, m.start, m.start + m.len) {
-                            painter.rect_filled(r.translate(rect.min.to_vec2()), 0.0, color);
-                        }
-                    }
+                        .map(|(k, m)| {
+                            let color = if Some(k) == dc.current {
+                                dc.palette.find_current_bg
+                            } else {
+                                dc.palette.find_match_bg
+                            };
+                            (m.start..m.start + m.len, color)
+                        });
+                    layout::mark_ranges(&mut galley, marks);
                 }
-                let label = egui::Label::new(WidgetText::Galley(Arc::clone(&text.galley)))
+                let label = egui::Label::new(WidgetText::Galley(galley))
                     .selectable(true)
                     .sense(Sense::click());
                 let response = ui
@@ -3179,6 +3179,75 @@ mod tests {
         assert_eq!(window.names(), ["b.md", "a.md"]);
         window.key(Modifiers::ALT, Key::ArrowLeft);
         assert_eq!(window.current(), ("a.md".to_owned(), 0.0), "再往前一個");
+    }
+
+    /// 這段文字的網格裡，字形以外的三角形依畫的順序排出來的顏色（同一塊的兩個三角形併成一個），
+    /// 分成（字形之前、字形之後）。
+    fn fills_around_glyphs(window: &Window, text: &str) -> (Vec<Color32>, Vec<Color32>) {
+        let galley = window
+            .shapes
+            .iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(&t.galley),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("畫面上沒有「{text}」"));
+        let visuals = &galley.rows[0].visuals;
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut seen_glyph = false;
+        for quad in visuals.mesh.indices.chunks(6) {
+            let vertex = quad[0] as usize;
+            if visuals.glyph_vertex_range.contains(&vertex) {
+                seen_glyph = true;
+            } else if seen_glyph {
+                after.push(visuals.mesh.vertices[vertex].color);
+            } else {
+                before.push(visuals.mesh.vertices[vertex].color);
+            }
+        }
+        (before, after)
+    }
+
+    #[test]
+    fn find_marks_cover_inline_code_backgrounds_but_not_text_or_selection() {
+        let files = [("a.md", "見 `CMakeLists.txt` 與 txt\n")];
+        let mut window = Window::open("find-code", &files, &Prefs::default());
+        let palette = window.app.theme.palette();
+        let text = "見 CMakeLists.txt 與 txt";
+        assert_eq!(
+            fills_around_glyphs(&window, text),
+            (vec![palette.code_inline_bg], vec![])
+        );
+
+        window.app.show_find(&window.ctx.clone());
+        window.app.win.find.text = "txt".to_owned();
+        window.app.win.find.state.set_input("txt", Instant::now());
+        window.app.recompute_find(true);
+        window.settle();
+        let marked = vec![
+            palette.code_inline_bg,
+            palette.find_current_bg,
+            palette.find_match_bg,
+        ];
+        assert_eq!(fills_around_glyphs(&window, text), (marked.clone(), vec![]));
+
+        // 用滑鼠選一段：反白疊在搜尋高亮上面
+        let rect = window.find(text).unwrap();
+        let from = rect.left_center() + vec2(2.0, 0.0);
+        let to = rect.right_center() - vec2(2.0, 0.0);
+        window.step(vec![egui::Event::PointerMoved(from)]);
+        window.step(vec![egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        window.step(vec![egui::Event::PointerMoved(to)]);
+        window.step(vec![]);
+        let (before, after) = fills_around_glyphs(&window, text);
+        assert_eq!(before.len(), 4, "{before:?}");
+        assert_eq!(before[..3], marked);
+        assert!(after.is_empty(), "{after:?}");
     }
 
     #[test]

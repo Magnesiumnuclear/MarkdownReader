@@ -8,7 +8,7 @@
 //!
 //! 尺寸照原版的樣式表（`styles.py`）：字級 pt × 4/3 = px，邊距用 em。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -2165,19 +2165,23 @@ pub fn resolve_image(src: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
 
 /// 字元範圍 `[start, end)` 在 galley 裡占的矩形（跨行時每行一塊；galley 座標）。
 pub fn range_rects(galley: &Galley, start: usize, end: usize) -> Vec<Rect> {
+    let rects = row_rects(galley, start, end);
+    rects.into_iter().map(|(_, rect)| rect).collect()
+}
+
+/// 同 `range_rects`，連同每一塊在第幾行。
+fn row_rects(galley: &Galley, start: usize, end: usize) -> Vec<(usize, Rect)> {
     let mut rects = Vec::new();
     let mut row_start = 0;
-    for row in &galley.rows {
+    for (index, row) in galley.rows.iter().enumerate() {
         let count = row.glyphs.len();
         let row_end = row_start + count;
         let (s, e) = (start.max(row_start), end.min(row_end));
         if s < e {
             let x0 = row.pos.x + row.x_offset(CharIndex(s - row_start));
             let x1 = row.pos.x + row.x_offset(CharIndex(e - row_start));
-            rects.push(Rect::from_min_max(
-                pos2(x0, row.min_y()),
-                pos2(x1, row.max_y()),
-            ));
+            let rect = Rect::from_min_max(pos2(x0, row.min_y()), pos2(x1, row.max_y()));
+            rects.push((index, rect));
         }
         row_start = row_end + usize::from(row.ends_with_newline);
         if row_start >= end {
@@ -2185,6 +2189,42 @@ pub fn range_rects(galley: &Galley, start: usize, end: usize) -> Vec<Rect> {
         }
     }
     rects
+}
+
+/// 替幾段字元範圍塗上底色（搜尋高亮），畫在字的後面、行內程式碼的底色前面。
+///
+/// 行內程式碼的底色在 galley 自己的網格裡，先畫在 galley 底下的東西會被它蓋住，
+/// 所以要插進網格：底色之後、字形之前，和 egui 畫選取反白的位置一樣。
+pub fn mark_ranges(
+    galley: &mut Arc<Galley>,
+    marks: impl IntoIterator<Item = (Range<usize>, Color32)>,
+) {
+    let mut by_row: BTreeMap<usize, Vec<(Rect, Color32)>> = BTreeMap::new();
+    for (range, color) in marks {
+        for (row, rect) in row_rects(galley, range.start, range.end) {
+            by_row.entry(row).or_default().push((rect, color));
+        }
+    }
+    if by_row.is_empty() {
+        return;
+    }
+    let galley = Arc::make_mut(galley);
+    for (index, rects) in by_row {
+        let placed = &mut galley.rows[index];
+        let origin = placed.pos.to_vec2();
+        let visuals = &mut Arc::make_mut(&mut placed.row).visuals;
+        let old_len = visuals.mesh.indices.len();
+        for (rect, color) in rects {
+            visuals
+                .mesh
+                .add_colored_rect(rect.translate(-origin), color);
+        }
+        let added = visuals.mesh.indices.len() - old_len;
+        visuals.mesh.indices[visuals.glyph_index_start..].rotate_right(added);
+        // 選取反白插在這個位置：往後移，反白才會疊在這些底色上面
+        visuals.glyph_index_start += added;
+        visuals.mesh_bounds = visuals.mesh.calc_bounds();
+    }
 }
 
 /// 指標底下的字元（galley 座標）；不在任何字上回 `None`。
@@ -2360,6 +2400,41 @@ mod tests {
             char_at(&galley, pos2(row.pos.x + first.pos.x - 0.1, y)),
             None
         );
+    }
+
+    #[test]
+    fn marks_land_on_their_characters_in_every_row() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::definitions());
+        let mut galley = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = 60.0;
+            let format = TextFormat::simple(FontId::proportional(14.67), Color32::WHITE);
+            job.append("一二三四五六七八九十", 0.0, format);
+            galley = Some(ui.fonts_mut(|f| f.layout_job(job)));
+        });
+        output.textures_delta.clear();
+        let plain = galley.unwrap();
+        assert!(plain.rows.len() >= 3);
+        let mut marked = Arc::clone(&plain);
+        mark_ranges(&mut marked, [(2..9, Color32::RED)]);
+
+        let mut got = Vec::new();
+        for row in &marked.rows {
+            let mesh = &row.visuals.mesh;
+            for quad in mesh.indices.chunks(6) {
+                if mesh.vertices[quad[0] as usize].color == Color32::RED {
+                    let corners = quad.iter().map(|&i| mesh.vertices[i as usize].pos);
+                    let corners: Vec<Pos2> = corners.collect();
+                    let rect = Rect::from_points(&corners);
+                    assert!(row.visuals.mesh_bounds.contains_rect(rect));
+                    got.push(rect.translate(row.pos.to_vec2()));
+                }
+            }
+        }
+        assert_eq!(got, range_rects(&plain, 2, 9));
+        assert!(got.len() >= 3, "跨行時每行一塊：{got:?}");
     }
 
     #[test]

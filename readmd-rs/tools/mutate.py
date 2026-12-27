@@ -652,6 +652,16 @@ MUTATIONS += [
     ('U5 拿掉標題列樣式後沒叫系統重算', 'src/win32.rs',
      'SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, flags);\n DwmSetWindowAttribute', 'DwmSetWindowAttribute', ['--lib', 'win32::'],
      ['a_ghost_has_no_native_frame_left_to_draw']),
+    ("N36 搜尋高亮畫在字上面", "src/layout.rs", "visuals.mesh.indices[visuals.glyph_index_start..].rotate_right(added);", "", APP,
+     ["find_marks_cover_inline_code_backgrounds_but_not_text_or_selection"]),
+    ("N37 搜尋高亮被行內程式碼的底色蓋住", "src/layout.rs", "visuals.mesh.indices[visuals.glyph_index_start..].rotate_right(added);", "visuals.mesh.indices.rotate_right(added);", APP,
+     ["find_marks_cover_inline_code_backgrounds_but_not_text_or_selection"]),
+    ("N38 選取反白被搜尋高亮蓋住", "src/layout.rs", "visuals.glyph_index_start += added;", "", APP,
+     ["find_marks_cover_inline_code_backgrounds_but_not_text_or_selection"]),
+    ("N39 換行後的高亮位置沒扣掉行的位置", "src/layout.rs", "add_colored_rect(rect.translate(-origin), color)", "add_colored_rect(rect.translate(-origin * 0.0), color)", UNIT,
+     ["marks_land_on_their_characters_in_every_row"]),
+    ("N40 加了高亮沒更新網格範圍", "src/layout.rs", "visuals.mesh_bounds = visuals.mesh.calc_bounds();", "", UNIT,
+     ["marks_land_on_their_characters_in_every_row"]),
 ]
 
 
