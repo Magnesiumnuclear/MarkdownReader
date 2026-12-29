@@ -414,6 +414,8 @@ def _check_wide_spaces() -> None:
     }
     wrong = differences(inside | {
         "用 `□` 縮排": ["用 □ 縮排"],
+        "用 ``□a`b□`` 示範": ["用 □a`b□ 示範"],
+        "未配對的 `□": ["未配對的 `□"],
         "&#12288;&#x3000;甲": ["□□甲"],
     })
     check("句子裡、換行後、行內碼裡的全形空白照留", not wrong, str(wrong))
@@ -1306,6 +1308,11 @@ def section_rendering(args) -> None:
     check("front matter 區塊清單與行內清單都以「、」併呈",
           "python、qt" in fm_block and "zh、en" in fm_inline,
           f"block={('python、qt' in fm_block)} inline={('zh、en' in fm_inline)}")
+
+    fm_commas = _doc_probe.markdown_to_html(
+        "---\nauthors: [\"Lee, Mei\", 'Chen, Yu', O'Brien, Sam]\n---\nx\n", "light")
+    check("front matter 行內清單保留引號內的逗號，姓名中的撇號不影響下一項",
+          "Lee, Mei、Chen, Yu、O&#x27;Brien、Sam" in fm_commas, fm_commas[:300])
 
     fm_quote = _doc_probe.markdown_to_html(
         '---\ntitle: "帶引號"\n---\nx\n', "light")

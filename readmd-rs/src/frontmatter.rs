@@ -79,14 +79,42 @@ fn strip_quotes(s: &str) -> &str {
     }
 }
 
+/// 只在項目開頭認引號，保留引號內的逗號與跳脫字元原文。
+fn inline_items(text: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut at_start = true;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if (q == '"' && ch == '\\')
+                || (q == '\'' && ch == '\'' && chars.peek().is_some_and(|&(_, c)| c == '\''))
+            {
+                chars.next();
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == ',' {
+            items.push(strip_quotes(&text[start..i]));
+            start = i + 1;
+            at_start = true;
+        } else if at_start && !is_py_space(ch) {
+            at_start = false;
+            if matches!(ch, '\'' | '"') {
+                quote = Some(ch);
+            }
+        }
+    }
+    items.push(strip_quotes(&text[start..]));
+    items
+}
+
 fn render_value(v: &str) -> String {
     let v = py_strip(v);
     if v.len() >= 2 && v.starts_with('[') && v.ends_with(']') {
-        let items: Vec<&str> = v[1..v.len() - 1]
-            .split(',')
-            .map(strip_quotes)
-            .filter(|x| !x.is_empty())
-            .collect();
+        let mut items = inline_items(&v[1..v.len() - 1]);
+        items.retain(|x| !x.is_empty());
         return items.join("、");
     }
     strip_quotes(v).to_owned()
@@ -186,6 +214,18 @@ mod tests {
         assert_eq!(
             rows("---\nlangs: [zh, en]\n---\nx\n"),
             vec![pair("langs", "zh、en")]
+        );
+    }
+
+    #[test]
+    fn commas_inside_quoted_list_items_are_literal() {
+        assert_eq!(
+            rows("---\nk: [a, \"b, c\", 'Lee, Mei', O'Brien, z]\n---\n"),
+            vec![pair("k", "a、b, c、Lee, Mei、O'Brien、z")]
+        );
+        assert_eq!(
+            render_value(r#"["a\", b", 'c''d, e', f]"#),
+            r#"a\", b、c''d, e、f"#
         );
     }
 
@@ -305,11 +345,6 @@ mod tests {
         assert_eq!(
             rows("---\nk:\nj: 2\n---\n"),
             vec![pair("k", ""), pair("j", "2")]
-        );
-        // 引號內的逗號會被切壞
-        assert_eq!(
-            rows("---\nk: [a, \"b, c\"]\n---\n"),
-            vec![pair("k", "a、\"b、c\"")]
         );
         // 重複鍵各保留一列
         assert_eq!(
