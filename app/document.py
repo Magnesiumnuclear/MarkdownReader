@@ -306,16 +306,42 @@ def _strip_quotes(s: str) -> str:
     return s
 
 
+def _inline_items(text: str) -> list[str]:
+    """只在項目開頭認引號，避免把 O'Brien 裡的撇號當成引號。"""
+    items = []
+    start = 0
+    quote = ""
+    at_start = True
+    chars = iter(enumerate(text))
+    for i, char in chars:
+        if quote:
+            if (quote == '"' and char == "\\") or (
+                quote == "'" and text.startswith("''", i)
+            ):
+                next(chars, None)  # 跳過跳脫字元，保留原文的寫法
+            elif char == quote:
+                quote = ""
+        elif char == ",":
+            items.append(_strip_quotes(text[start:i]))
+            start = i + 1
+            at_start = True
+        elif at_start and not char.isspace():
+            at_start = False
+            if char in ("'", '"'):
+                quote = char
+    items.append(_strip_quotes(text[start:]))
+    return items
+
+
 def _render_value(v: str) -> str:
     """把頂層 `key: value` 的 value 轉成儲存格內容（已 HTML escape）。
 
     行內清單 `[a, b]` 以「、」併呈；其餘當純量。值裡的 Markdown／HTML 一律
-    escape、不解析（front matter 的值是 metadata，不是內文）。含逗號的引號項
-    （如 `[a, "b, c"]`）會被天真的 split(',') 拆錯，屬最小解析的已知簡化。
+    escape、不解析（front matter 的值是 metadata，不是內文）。引號內的逗號保留。
     """
     v = v.strip()
     if len(v) >= 2 and v[0] == "[" and v[-1] == "]":
-        items = [_strip_quotes(x) for x in v[1:-1].split(",")]
+        items = _inline_items(v[1:-1])
         return "、".join(html.escape(x) for x in items if x != "")
     return html.escape(_strip_quotes(v))
 

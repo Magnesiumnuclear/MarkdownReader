@@ -42,7 +42,7 @@ pub const FRONT_MATTER_CASES: &[FrontMatterCase] = &[
     ("---\u{d}\u{a}title: crlf\u{d}\u{a}---\u{d}\u{a}body\u{d}\u{a}", Some(&[("title", "crlf")]), "body\u{d}\u{a}"),
     ("+++\u{a}title = \"toml\"\u{a}+++\u{a}", None, "+++\u{a}title = \"toml\"\u{a}+++\u{a}"),
     ("---\u{a}title: a # \u{8a3b}\u{89e3}\u{a}list: [a, , b]\u{a}---\u{a}", Some(&[("title", "a # \u{8a3b}\u{89e3}"), ("list", "a\u{3001}b")]), ""),
-    ("---\u{a}q: [\"a, b\", c]\u{a}---\u{a}", Some(&[("q", "\"a\u{3001}b\"\u{3001}c")]), ""),
+    ("---\u{a}q: [\"a, b\", c]\u{a}---\u{a}", Some(&[("q", "a, b\u{3001}c")]), ""),
     ("---\u{a}dup: 1\u{a}dup: 2\u{a}---\u{a}", Some(&[("dup", "1"), ("dup", "2")]), ""),
     ("---\u{a}url: http://example.com/a:b\u{a}---\u{a}", Some(&[("url", "http://example.com/a:b")]), ""),
     ("---\u{a}- \u{53ea}\u{6709}\u{6e05}\u{55ae}\u{a}- \u{6c92}\u{6709}\u{9375}\u{a}---\u{a}x", None, "---\u{a}- \u{53ea}\u{6709}\u{6e05}\u{55ae}\u{a}- \u{6c92}\u{6709}\u{9375}\u{a}---\u{a}x"),
