@@ -23,7 +23,7 @@ CRATE = HERE.parent
 REPO = CRATE.parent
 sys.path.insert(0, str(REPO))
 
-from app import document  # noqa: E402
+from app import document, language  # noqa: E402
 
 OUT = CRATE / "tests" / "data" / "differential_cases.rs"
 
@@ -155,7 +155,9 @@ MARKDOWN_INPUTS: list[str] = [
 def decode_cases() -> str:
     rows = []
     for raw in DECODE_INPUTS:
-        text, encoding = document._decode(raw)
+        text, encoding, uncertain = document._decode(raw)
+        if uncertain:
+            encoding = language.t("encoding.latin1Uncertain")
         rows.append(f"    ({rs_bytes(raw)}, {rs_str(text)}, {rs_str(encoding)}),")
     return "pub const DECODE_CASES: &[(&[u8], &str, &str)] = &[\n" + "\n".join(rows) + "\n];\n"
 
@@ -196,7 +198,8 @@ def markdown_cases() -> str:
     for text in MARKDOWN_INPUTS:
         out = document.markdown_to_html(text, "light")
         ids = [html.unescape(m) for m in HEADING_ID.findall(out)]
-        hrefs = [html.unescape(m) for m in HREF.findall(out)]
+        # 勾選框的內部操作和下方的 mdres: 圖示一樣，不是原文裡的連結。
+        hrefs = [html.unescape(m) for m in HREF.findall(out) if not m.startswith("mdtask:")]
         images = []
         for attrs in IMG.findall(out):
             parsed = {k: html.unescape(v) for k, v in ATTR.findall(attrs)}
@@ -217,12 +220,16 @@ def markdown_cases() -> str:
 
 
 def main() -> None:
+    language.set_current("zh_TW")  # 與 Rust 解碼器的保底標籤一致
     header = (
         "// 由 tools/gen_differential.py 用原版（app/）產生，不要手改。\n"
         f"// 輸入：編碼 {len(DECODE_INPUTS)} 筆、front matter {len(FRONT_MATTER_INPUTS)} 筆、"
         f"Markdown {len(MARKDOWN_INPUTS)} 筆。\n\n"
     )
-    OUT.write_text(header + decode_cases() + "\n" + front_matter_cases() + "\n" + markdown_cases(), encoding="utf-8")
+    OUT.write_text(
+        header + decode_cases() + "\n" + front_matter_cases() + "\n" + markdown_cases(),
+        encoding="utf-8", newline="\n",
+    )
     print(f"寫入 {OUT}（{len(DECODE_INPUTS) + len(FRONT_MATTER_INPUTS) + len(MARKDOWN_INPUTS)} 筆）")
 
 

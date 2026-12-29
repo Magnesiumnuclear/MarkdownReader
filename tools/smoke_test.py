@@ -414,6 +414,8 @@ def _check_wide_spaces() -> None:
     }
     wrong = differences(inside | {
         "用 `□` 縮排": ["用 □ 縮排"],
+        "用 ``□a`b□`` 示範": ["用 □a`b□ 示範"],
+        "未配對的 `□": ["未配對的 `□"],
         "&#12288;&#x3000;甲": ["□□甲"],
     })
     check("句子裡、換行後、行內碼裡的全形空白照留", not wrong, str(wrong))

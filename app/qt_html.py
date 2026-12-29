@@ -886,8 +886,14 @@ class _CodeSpanProcessor(BacktickInlineProcessor):
 
     def handleMatch(self, m, data):  # noqa: N802 (markdown 套件的命名慣例)
         element, start, end = super().handleMatch(m, data)
-        if m.group(3) and _WIDE_RE.search(m.group(3)):
-            element.text = AtomicString(code_escape(m.group(3).strip(" \t\n")))
+        # 新版 Python-Markdown 只用正規式找起點，不再提供第 3 組。
+        # 依父類別配好的範圍取內容，反斜線與未配對的反引號照原樣回傳。
+        if isinstance(element, ET.Element):
+            span = data[start:end]
+            width = len(span) - len(span.rstrip("`"))
+            content = span[width:-width]
+            if _WIDE_RE.search(content):
+                element.text = AtomicString(code_escape(content.strip(" \t\n")))
         return element, start, end
 
 
